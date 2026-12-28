@@ -324,12 +324,22 @@ pub fn CompiledProgram(comptime Language: type) type {
             }
             const owned_vars = try var_regs.toOwnedSlice(allocator);
 
+            // Non-linear patterns (containing a `.compare` instruction, e.g. `sub(?a, ?a)`)
+            // can newly match when two child variable classes merge, requiring `total_depth` hops!
+            var effective_hops = non_var_depth;
+            for (owned_insts) |inst| {
+                if (inst == .compare) {
+                    effective_hops = total_depth;
+                    break;
+                }
+            }
+
             return .{
                 .instructions = owned_insts,
                 .lookup_terms = owned_lookup,
                 .var_regs = owned_vars,
                 .root_op_tag = root_op_tag,
-                .non_var_depth = non_var_depth,
+                .non_var_depth = effective_hops,
                 .total_depth = total_depth,
                 .num_regs = next_reg,
             };

@@ -984,5 +984,395 @@ pub fn main(init: std.process.Init) !void {
     }
 
     try out.print("Peak RSS (After XL Parallel): {} KB\n", .{peakRssKb()});
+
+    // =========================================================================
+    // G6 Benchmarks: Naive vs Semi-Naive, Colored E-Graphs & Multi-Root Exact DAG
+    // =========================================================================
+    try out.print("\n--- G6 Semi-Naive vs Naive, Colored E-Graphs & Multi-Root Exact DAG ---\n", .{});
+
+    // G6a: Deep 10-Iteration Algebraic/SSA Cascade (3,000-node IR) — Naive vs Semi-Naive
+    {
+        const v0: Id = .fromIndex(0);
+        const v1: Id = .fromIndex(1);
+        const v2: Id = .fromIndex(2);
+        const rules = [_]Rewrite(Math, ConstantFold){
+            // Peeling cascade: ((?a + 0) * 1) -> ?a, (?a - ?a) -> 0, (?a + 10) -> (?a + 9) + 1 ...
+            Rewrite(Math, ConstantFold).init("add-zero", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .enode = .{ .num = 0 } }, .{ .enode = .{ .add = .{ v0, v1 } } } }), Pattern(Math).fromSlice(&.{.{ .variable = .fromIndex(0) }})),
+            Rewrite(Math, ConstantFold).init("mul-one", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .enode = .{ .num = 1 } }, .{ .enode = .{ .mul = .{ v0, v1 } } } }), Pattern(Math).fromSlice(&.{.{ .variable = .fromIndex(0) }})),
+            Rewrite(Math, ConstantFold).init("sub-self", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .enode = .{ .sub = .{ v0, v0 } } } }), Pattern(Math).fromSlice(&.{.{ .enode = .{ .num = 0 } }})),
+            Rewrite(Math, ConstantFold).init("div-self", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .enode = .{ .div = .{ v0, v0 } } } }), Pattern(Math).fromSlice(&.{.{ .enode = .{ .num = 1 } }})),
+            Rewrite(Math, ConstantFold).init("add-assoc", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .add = .{ v1, v2 } } }, .{ .enode = .{ .add = .{ v0, .fromIndex(3) } } } }), Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .add = .{ v0, v1 } } }, .{ .enode = .{ .add = .{ .fromIndex(3), v2 } } } })),
+            Rewrite(Math, ConstantFold).init("sub-add-cancel", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .enode = .{ .add = .{ v0, v1 } } }, .{ .enode = .{ .sub = .{ .fromIndex(2), v1 } } } }), Pattern(Math).fromSlice(&.{.{ .variable = .fromIndex(0) }})),
+            Rewrite(Math, ConstantFold).init("mul-two-shl", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .enode = .{ .num = 2 } }, .{ .enode = .{ .mul = .{ v0, v1 } } } }), Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .enode = .{ .num = 1 } }, .{ .enode = .{ .shl = .{ v0, v1 } } } })),
+            Rewrite(Math, ConstantFold).init("mul-zero", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .enode = .{ .num = 0 } }, .{ .enode = .{ .mul = .{ v0, v1 } } } }), Pattern(Math).fromSlice(&.{.{ .enode = .{ .num = 0 } }})),
+        };
+
+        var naive_ms: f64 = 0;
+        var semi_ms: f64 = 0;
+        var naive_matches: usize = 0;
+        var semi_matches: usize = 0;
+        var last_iters: usize = 0;
+        for ([_]bool{ false, true }) |semi| {
+            const runs: usize = 5;
+            var total_ns: u64 = 0;
+            var last_matches: usize = 0;
+            for (0..runs) |_| {
+                var g = EGraph(Math, ConstantFold).init(gpa);
+                defer g.deinit();
+                const x = try g.add(.{ .sym = 'x' });
+                const sy = try g.add(.{ .sym = 'y' });
+                const sz = try g.add(.{ .sym = 'z' });
+                // 3,000-node static background IR (e.g. unrelated basic blocks in a compiler module)
+                for (0..1_500) |j| {
+                    const k = try g.add(.{ .num = @intCast(j + 50) });
+                    const a = try g.add(.{ .add = .{ sy, k } });
+                    _ = try g.add(.{ .mul = .{ a, sz } });
+                }
+                // 10-iteration strictly sequential peeling cascade:
+                // div(sub(cur, cur) + x, x) -> div(0 + x, x) -> div(x, x) -> 1 -> mul(next, 1) -> next!
+                var cur = x;
+                for (0..12) |i| {
+                    const k = try g.add(.{ .num = @intCast(i + 3) });
+                    const z_expr = try g.add(.{ .sub = .{ cur, cur } }); // -> 0 (iter k)
+                    const add_z = try g.add(.{ .add = .{ x, z_expr } }); // -> x (iter k+1)
+                    const one_e = try g.add(.{ .div = .{ add_z, x } }); // -> 1 (iter k+2)
+                    const next_v = try g.add(.{ .add = .{ sy, k } });
+                    cur = try g.add(.{ .mul = .{ next_v, one_e } }); // -> next_v (iter k+3)
+                }
+
+                const t0 = Io.Clock.awake.now(io);
+                var rep = try Runner(Math, ConstantFold).init(.{
+                    .iter_limit = 16,
+                    .node_limit = 50_000,
+                    .scheduler = .simple,
+                    .semi_naive = semi,
+                }).run(&g, &rules);
+                defer rep.deinit(gpa);
+                total_ns += elapsedNs(t0, Io.Clock.awake.now(io));
+                last_matches = rep.total_matches;
+                last_iters = rep.iterations;
+            }
+            const ms = @as(f64, @floatFromInt(total_ns)) / @as(f64, @floatFromInt(runs)) / 1e6;
+            if (semi) {
+                semi_ms = ms;
+                semi_matches = last_matches;
+            } else {
+                naive_ms = ms;
+                naive_matches = last_matches;
+            }
+        }
+        try out.print("G6a.Algebra E-Machine Naive vs SemiNaive: {d:8.3} ms vs {d:8.3} ms  ({d:.2}x, iters={}, matches {} -> {})\n", .{
+            naive_ms, semi_ms, naive_ms / semi_ms, last_iters, naive_matches, semi_matches,
+        });
+    }
+
+    // G6b: 16-Layer ML Transformer Fusion Saturation — Naive vs Semi-Naive
+    {
+        var pb_attn_l = PatternBuilder(TensorNode).init(gpa);
+        defer pb_attn_l.deinit();
+        const pq = try pb_attn_l.variable(0);
+        const pk = try pb_attn_l.variable(1);
+        const pv = try pb_attn_l.variable(2);
+        const pkt = try pb_attn_l.node(TensorNode.make(.transpose, &.{pk}));
+        const pqk = try pb_attn_l.node(TensorNode.make(.matmul, &.{ pq, pkt }));
+        const psm = try pb_attn_l.node(TensorNode.make(.softmax, &.{pqk}));
+        _ = try pb_attn_l.node(TensorNode.make(.matmul, &.{ psm, pv }));
+        var attn_lhs = try pb_attn_l.buildOwned();
+        defer attn_lhs.deinit(gpa);
+
+        var pb_attn_r = PatternBuilder(TensorNode).init(gpa);
+        defer pb_attn_r.deinit();
+        const rq = try pb_attn_r.variable(0);
+        const rk = try pb_attn_r.variable(1);
+        const rv = try pb_attn_r.variable(2);
+        _ = try pb_attn_r.node(TensorNode.make(.flash_attention, &.{ rq, rk, rv }));
+        var attn_rhs = try pb_attn_r.buildOwned();
+        defer attn_rhs.deinit(gpa);
+
+        var pb_rl_l = PatternBuilder(TensorNode).init(gpa);
+        defer pb_rl_l.deinit();
+        const px = try pb_rl_l.variable(0);
+        const pwn = try pb_rl_l.variable(1);
+        const pwl = try pb_rl_l.variable(2);
+        const pn = try pb_rl_l.node(TensorNode.make(.rms_norm, &.{ px, pwn }));
+        _ = try pb_rl_l.node(TensorNode.make(.linear, &.{ pn, pwl }));
+        var rl_lhs = try pb_rl_l.buildOwned();
+        defer rl_lhs.deinit(gpa);
+
+        var pb_rl_r = PatternBuilder(TensorNode).init(gpa);
+        defer pb_rl_r.deinit();
+        const rx = try pb_rl_r.variable(0);
+        const rwn = try pb_rl_r.variable(1);
+        const rwl = try pb_rl_r.variable(2);
+        _ = try pb_rl_r.node(TensorNode.make(.fused_rms_linear, &.{ rx, rwn, rwl }));
+        var rl_rhs = try pb_rl_r.buildOwned();
+        defer rl_rhs.deinit(gpa);
+
+        var pb_lbs_l = PatternBuilder(TensorNode).init(gpa);
+        defer pb_lbs_l.deinit();
+        const ph = try pb_lbs_l.variable(0);
+        const pw2 = try pb_lbs_l.variable(1);
+        const pb2 = try pb_lbs_l.variable(2);
+        const pl2 = try pb_lbs_l.node(TensorNode.make(.linear, &.{ ph, pw2 }));
+        const pba2 = try pb_lbs_l.node(TensorNode.make(.bias_add, &.{ pl2, pb2 }));
+        _ = try pb_lbs_l.node(TensorNode.make(.silu, &.{pba2}));
+        var lbs_lhs = try pb_lbs_l.buildOwned();
+        defer lbs_lhs.deinit(gpa);
+
+        var pb_lbs_r = PatternBuilder(TensorNode).init(gpa);
+        defer pb_lbs_r.deinit();
+        const rh = try pb_lbs_r.variable(0);
+        const rw2 = try pb_lbs_r.variable(1);
+        const rb2 = try pb_lbs_r.variable(2);
+        _ = try pb_lbs_r.node(TensorNode.make(.fused_linear_bias_silu, &.{ rh, rw2, rb2 }));
+        var lbs_rhs = try pb_lbs_r.buildOwned();
+        defer lbs_rhs.deinit(gpa);
+
+        const rules = [_]Rewrite(TensorNode, NoAnalysis){
+            Rewrite(TensorNode, NoAnalysis).init("flash-attn", attn_lhs.asPattern(), attn_rhs.asPattern()),
+            Rewrite(TensorNode, NoAnalysis).init("fused-rms-linear", rl_lhs.asPattern(), rl_rhs.asPattern()),
+            Rewrite(TensorNode, NoAnalysis).init("fused-linear-bias-silu", lbs_lhs.asPattern(), lbs_rhs.asPattern()),
+        };
+
+        var naive_ms: f64 = 0;
+        var semi_ms: f64 = 0;
+        for ([_]bool{ false, true }) |semi| {
+            const runs: usize = 30;
+            var total_ns: u64 = 0;
+            for (0..runs) |_| {
+                var g = EGraph(TensorNode, NoAnalysis).init(gpa);
+                defer g.deinit();
+                var h = try g.add(TensorNode.leaf(0));
+                for (0..16) |layer| {
+                    const base: u16 = @intCast(layer * 10 + 1);
+                    const wn = try g.add(TensorNode.leaf(base + 0));
+                    const wg = try g.add(TensorNode.leaf(base + 1));
+                    const wu = try g.add(TensorNode.leaf(base + 2));
+                    const bg = try g.add(TensorNode.leaf(base + 3));
+                    const q = try g.add(TensorNode.leaf(base + 4));
+                    const k = try g.add(TensorNode.leaf(base + 5));
+                    const v = try g.add(TensorNode.leaf(base + 6));
+                    const norm = try g.add(TensorNode.make(.rms_norm, &.{ h, wn }));
+                    const gate_lin = try g.add(TensorNode.make(.linear, &.{ norm, wg }));
+                    const gate_bias = try g.add(TensorNode.make(.bias_add, &.{ gate_lin, bg }));
+                    const gate = try g.add(TensorNode.make(.silu, &.{gate_bias}));
+                    const up = try g.add(TensorNode.make(.linear, &.{ norm, wu }));
+                    const mlp = try g.add(TensorNode.make(.mul, &.{ gate, up }));
+                    const kt = try g.add(TensorNode.make(.transpose, &.{k}));
+                    const qk = try g.add(TensorNode.make(.matmul, &.{ q, kt }));
+                    const sm = try g.add(TensorNode.make(.softmax, &.{qk}));
+                    const attn = try g.add(TensorNode.make(.matmul, &.{ sm, v }));
+                    h = try g.add(TensorNode.make(.residual_add, &.{ attn, mlp }));
+                }
+                const t0 = Io.Clock.awake.now(io);
+                var rep = try Runner(TensorNode, NoAnalysis).init(.{
+                    .iter_limit = 10,
+                    .node_limit = 10_000,
+                    .scheduler = .simple,
+                    .semi_naive = semi,
+                }).run(&g, &rules);
+                defer rep.deinit(gpa);
+                total_ns += elapsedNs(t0, Io.Clock.awake.now(io));
+            }
+            const ms = @as(f64, @floatFromInt(total_ns)) / @as(f64, @floatFromInt(runs)) / 1e6;
+            if (semi) semi_ms = ms else naive_ms = ms;
+        }
+        try out.print("G6b.16L ML Fusion Naive vs SemiNaive:     {d:8.3} ms vs {d:8.3} ms  ({d:.2}x)\n", .{
+            naive_ms, semi_ms, naive_ms / semi_ms,
+        });
+    }
+
+    // G6c: Relational W4b Transitive Closure (100v, 11 iters) — Naive vs Semi-Naive + TrieCache!
+    {
+        var naive_ms: f64 = 0;
+        var semi_ms: f64 = 0;
+        var naive_matches: usize = 0;
+        var semi_matches: usize = 0;
+        var cache_hits: usize = 0;
+
+        for ([_]bool{ false, true }) |semi| {
+            const runs: usize = 5;
+            var total_ns: u64 = 0;
+            var last_m: usize = 0;
+            var last_hits: usize = 0;
+            for (0..runs) |_| {
+                const t0 = Io.Clock.awake.now(io);
+                var db = rel.Database.init(gpa);
+                defer db.deinit();
+                const edge_tbl = try db.addTable(.{ .name = "Edge", .arity = 2, .n_keys = 2 });
+                const path_tbl = try db.addTable(.{ .name = "Path", .arity = 2, .n_keys = 2 });
+                const n_verts: rel.Value = 100;
+                for (0..n_verts) |u_us| {
+                    const u: rel.Value = @intCast(u_us);
+                    for ([_]rel.Value{ (u + 1) % n_verts, (u + 7) % n_verts, (u + 13) % n_verts }) |v| {
+                        _ = try db.insert(edge_tbl, &.{ u, v });
+                        _ = try db.insert(path_tbl, &.{ u, v });
+                    }
+                }
+                const rules = [_]rel.RelationalRule{.{
+                    .name = "tc-step",
+                    .query = .{ .atoms = &.{
+                        .{ .table = path_tbl, .terms = &.{ .{ .variable = 0 }, .{ .variable = 1 } } },
+                        .{ .table = edge_tbl, .terms = &.{ .{ .variable = 1 }, .{ .variable = 2 } } },
+                    } },
+                    .actions = &.{.{ .insert = .{ .table = path_tbl, .args = &.{ .{ .variable = 0 }, .{ .variable = 2 } } } }},
+                }};
+                const st = if (semi) try db.runRules(&rules, 50) else try db.runRulesNaive(&rules, 50);
+                total_ns += elapsedNs(t0, Io.Clock.awake.now(io));
+                last_m = st.total_matches;
+                last_hits = db.trie_cache.hits;
+            }
+            const ms = @as(f64, @floatFromInt(total_ns)) / @as(f64, @floatFromInt(runs)) / 1e6;
+            if (semi) {
+                semi_ms = ms;
+                semi_matches = last_m;
+                cache_hits = last_hits;
+            } else {
+                naive_ms = ms;
+                naive_matches = last_m;
+            }
+        }
+        try out.print("G6c.W4b Datalog TC Naive vs SemiNaive:    {d:8.3} ms vs {d:8.3} ms  ({d:.2}x, matches {} -> {}, cache_hits={})\n", .{
+            naive_ms, semi_ms, naive_ms / semi_ms, naive_matches, semi_matches, cache_hits,
+        });
+    }
+
+    // G6d: ColoredEGraph (4 Scoped Assumption Branches + Guarded Rewrites + Scoped Extraction)
+    {
+        const v0: Id = .fromIndex(0);
+        const v1: Id = .fromIndex(1);
+        const guarded_rules = [_]eg.ColoredEGraph(Math, NoAnalysis).GuardedRule{
+            .{ .rule = Rewrite(Math, NoAnalysis).init("mul-zero", Pattern(Math).fromSlice(&.{ .{ .enode = .{ .num = 0 } }, .{ .variable = .fromIndex(0) }, .{ .enode = .{ .mul = .{ v0, v1 } } } }), Pattern(Math).fromSlice(&.{.{ .enode = .{ .num = 0 } }})) },
+            .{ .rule = Rewrite(Math, NoAnalysis).init("mul-one", Pattern(Math).fromSlice(&.{ .{ .enode = .{ .num = 1 } }, .{ .variable = .fromIndex(0) }, .{ .enode = .{ .mul = .{ v0, v1 } } } }), Pattern(Math).fromSlice(&.{.{ .variable = .fromIndex(0) }})) },
+            .{ .rule = Rewrite(Math, NoAnalysis).init("add-zero", Pattern(Math).fromSlice(&.{ .{ .enode = .{ .num = 0 } }, .{ .variable = .fromIndex(0) }, .{ .enode = .{ .add = .{ v0, v1 } } } }), Pattern(Math).fromSlice(&.{.{ .variable = .fromIndex(0) }})) },
+        };
+        const runs: usize = 50;
+        var total_ns: u64 = 0;
+        const ast = AstSize(Math){};
+        for (0..runs) |_| {
+            const t0 = Io.Clock.awake.now(io);
+            var base = EGraph(Math, NoAnalysis).init(gpa);
+            defer base.deinit();
+            const x = try base.add(.{ .sym = 'x' });
+            const y = try base.add(.{ .sym = 'y' });
+            const z = try base.add(.{ .sym = 'z' });
+            const zero = try base.add(.{ .num = 0 });
+            const one = try base.add(.{ .num = 1 });
+            const xy = try base.add(.{ .mul = .{ x, y } });
+            const expr = try base.add(.{ .add = .{ xy, z } });
+            _ = try base.rebuild();
+
+            var cg = try eg.ColoredEGraph(Math, NoAnalysis).init(gpa, &base);
+            defer cg.deinit();
+            const ca = try cg.createColor(.base, .{ .label = "x==0", .eq_lhs = x, .eq_rhs = zero });
+            const cb = try cg.createColor(.base, .{ .label = "x==1", .eq_lhs = x, .eq_rhs = one });
+            const ca1 = try cg.createColor(ca, .{ .label = "z==0", .eq_lhs = z, .eq_rhs = zero });
+            _ = try cg.saturateColor(ca, &guarded_rules, 4);
+            _ = try cg.saturateColor(cb, &guarded_rules, 4);
+            _ = try cg.saturateColor(ca1, &guarded_rules, 4);
+
+            var ea = try cg.extractBestInColor(AstSize(Math), gpa, ca, expr, &ast);
+            ea.expr.deinit(gpa);
+            var eb = try cg.extractBestInColor(AstSize(Math), gpa, cb, expr, &ast);
+            eb.expr.deinit(gpa);
+            total_ns += elapsedNs(t0, Io.Clock.awake.now(io));
+        }
+        const avg_ms = @as(f64, @floatFromInt(total_ns)) / @as(f64, @floatFromInt(runs)) / 1e6;
+        try out.print("G6d.ColoredEGraph (3 Scoped Colors+Ext):  {d:8.3} ms\n", .{avg_ms});
+    }
+
+    // G6e: 8-Layer Multi-Root ML Trunk (3 Output Roots) Exact `extractMultiRootOptimal`
+    {
+        var pb_rl_l = PatternBuilder(TensorNode).init(gpa);
+        defer pb_rl_l.deinit();
+        const px = try pb_rl_l.variable(0);
+        const pwn = try pb_rl_l.variable(1);
+        const pwl = try pb_rl_l.variable(2);
+        const pn = try pb_rl_l.node(TensorNode.make(.rms_norm, &.{ px, pwn }));
+        _ = try pb_rl_l.node(TensorNode.make(.linear, &.{ pn, pwl }));
+        var rl_lhs = try pb_rl_l.buildOwned();
+        defer rl_lhs.deinit(gpa);
+
+        var pb_rl_r = PatternBuilder(TensorNode).init(gpa);
+        defer pb_rl_r.deinit();
+        const rx = try pb_rl_r.variable(0);
+        const rwn = try pb_rl_r.variable(1);
+        const rwl = try pb_rl_r.variable(2);
+        _ = try pb_rl_r.node(TensorNode.make(.fused_rms_linear, &.{ rx, rwn, rwl }));
+        var rl_rhs = try pb_rl_r.buildOwned();
+        defer rl_rhs.deinit(gpa);
+
+        const rules = [_]Rewrite(TensorNode, NoAnalysis){
+            Rewrite(TensorNode, NoAnalysis).init("fused-rms-linear", rl_lhs.asPattern(), rl_rhs.asPattern()),
+        };
+
+        var measured = MeasuredCost(TensorNode).init(gpa, 100.0);
+        defer measured.deinit();
+        const cost_cb = struct {
+            fn f(_: ?*anyopaque, node: *const TensorNode) f64 {
+                return switch (node.op) {
+                    .input => 0.0,
+                    .rms_norm => 12.0,
+                    .linear => 6.0,
+                    .bias_add => 4.0,
+                    .silu => 5.0,
+                    .residual_add => 3.0,
+                    .fused_rms_linear => 14.0,
+                    else => 10.0,
+                };
+            }
+        };
+        measured.setFallback(cost_cb.f, null);
+
+        const runs: usize = 20;
+        var total_ns: u64 = 0;
+        var last_cost: f64 = 0;
+        var last_exact: bool = false;
+        var last_cuts: usize = 0;
+        var last_shared: usize = 0;
+        for (0..runs) |_| {
+            const t0 = Io.Clock.awake.now(io);
+            var g = EGraph(TensorNode, NoAnalysis).init(gpa);
+            defer g.deinit();
+            var h = try g.add(TensorNode.leaf(0));
+            var skip_root: Id = h;
+            for (0..8) |layer| {
+                const b: u16 = @intCast(layer * 8 + 1);
+                const wn = try g.add(TensorNode.leaf(b + 0));
+                const wl = try g.add(TensorNode.leaf(b + 1));
+                const bg = try g.add(TensorNode.leaf(b + 2));
+                const nm = try g.add(TensorNode.make(.rms_norm, &.{ h, wn }));
+                const ln = try g.add(TensorNode.make(.linear, &.{ nm, wl }));
+                const ba = try g.add(TensorNode.make(.bias_add, &.{ ln, bg }));
+                const ac = try g.add(TensorNode.make(.silu, &.{ba}));
+                h = try g.add(TensorNode.make(.residual_add, &.{ ac, h }));
+                if (layer == 3) skip_root = h;
+            }
+            const wh1 = try g.add(TensorNode.leaf(90));
+            const wh2 = try g.add(TensorNode.leaf(91));
+            const head1 = try g.add(TensorNode.make(.linear, &.{ h, wh1 }));
+            const head2 = try g.add(TensorNode.make(.linear, &.{ h, wh2 }));
+            var rep = try Runner(TensorNode, NoAnalysis).init(.{
+                .iter_limit = 5,
+                .node_limit = 5_000,
+                .scheduler = .simple,
+            }).run(&g, &rules);
+            defer rep.deinit(gpa);
+
+            const roots = [_]Id{ skip_root, head1, head2 };
+            var res = try eg.extractMultiRootOptimal(TensorNode, NoAnalysis, MeasuredCost(TensorNode), gpa, &g, &measured, &roots, .{});
+            defer res.deinit(gpa);
+            total_ns += elapsedNs(t0, Io.Clock.awake.now(io));
+            last_cost = res.cost;
+            last_exact = res.is_exact;
+            last_cuts = res.cuts_solved;
+            last_shared = res.shared_classes;
+        }
+        const avg_ms = @as(f64, @floatFromInt(total_ns)) / @as(f64, @floatFromInt(runs)) / 1e6;
+        try out.print("G6e.8L 3-Root extractMultiRootOptimal:    {d:8.3} ms  (cost={d:.1}, exact={}, cuts={}, shared={})\n", .{
+            avg_ms, last_cost, last_exact, last_cuts, last_shared,
+        });
+    }
+
     try out.flush();
 }

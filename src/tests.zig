@@ -2812,3 +2812,444 @@ fn oomScenarioG5OptimalDagAndSimdHashcons(allocator: Allocator) !void {
 test "OOM safety: zero leaks in G5 SIMD FlatHashcons & Exact OptimalDagExtractor" {
     try testing.checkAllAllocationFailures(testing.allocator, oomScenarioG5OptimalDagAndSimdHashcons, .{});
 }
+
+// ============================================================================
+// Test 21: G6 True Semi-Naive Delta Free-Join & E-Machine Parity + TrieCache
+// ============================================================================
+
+test "Semi-Naive DeltaPlan, TrieCache & E-Machine: exact parity vs Naive with fewer matches" {
+    // 1. Verify DeltaPlan compiles exact non-overlapping branches and skips empty deltas.
+    const plan0 = eg.DeltaPlan.compile(3, 0, &.{ true, true, true });
+    try testing.expectEqual(@as(usize, 1), plan0.len); // prev_ep == 0 => only branch 0 runs!
+    try testing.expectEqual(@as(usize, 0), plan0.slice()[0].delta_atom_idx);
+
+    const plan1 = eg.DeltaPlan.compile(3, 1, &.{ true, false, true });
+    try testing.expectEqual(@as(usize, 2), plan1.len); // skips atom 1 (no delta)!
+    try testing.expectEqual(eg.DeltaPartition.Mode.delta, plan1.slice()[0].modeOf(0));
+    try testing.expectEqual(eg.DeltaPartition.Mode.all, plan1.slice()[0].modeOf(1));
+    try testing.expectEqual(eg.DeltaPartition.Mode.old, plan1.slice()[1].modeOf(0));
+    try testing.expectEqual(eg.DeltaPartition.Mode.old, plan1.slice()[1].modeOf(1));
+    try testing.expectEqual(eg.DeltaPartition.Mode.delta, plan1.slice()[1].modeOf(2));
+
+    // 2. Relational Transitive Closure: Naive vs Semi-Naive + TrieCache exact parity!
+    const rel = eg.relational;
+    const runTC = struct {
+        fn go(semi: bool) !struct { rows: u32, matches: usize, cache_hits: usize } {
+            var db = rel.Database.init(testing.allocator);
+            defer db.deinit();
+            const edge = try db.addTable(.{ .name = "Edge", .arity = 2, .n_keys = 2 });
+            const path = try db.addTable(.{ .name = "Path", .arity = 2, .n_keys = 2 });
+            const n: u32 = 40;
+            for (0..n) |i| {
+                const u: u32 = @intCast(i);
+                const v: u32 = @intCast((i + 1) % n);
+                _ = try db.insert(edge, &.{ u, v });
+                _ = try db.insert(path, &.{ u, v });
+                const v2: u32 = @intCast((i + 3) % n);
+                _ = try db.insert(edge, &.{ u, v2 });
+                _ = try db.insert(path, &.{ u, v2 });
+            }
+            const rules = [_]rel.RelationalRule{.{
+                .name = "tc",
+                .query = .{ .atoms = &.{
+                    .{ .table = path, .terms = &.{ .{ .variable = 0 }, .{ .variable = 1 } } },
+                    .{ .table = edge, .terms = &.{ .{ .variable = 1 }, .{ .variable = 2 } } },
+                } },
+                .actions = &.{
+                    .{ .insert = .{ .table = path, .args = &.{ .{ .variable = 0 }, .{ .variable = 2 } } } },
+                },
+            }};
+            const st = if (semi) try db.runRules(&rules, 30) else try db.runRulesNaive(&rules, 30);
+            try testing.expect(st.saturated);
+            return .{
+                .rows = db.getTable(path).live_rows,
+                .matches = st.total_matches,
+                .cache_hits = db.trie_cache.hits,
+            };
+        }
+    }.go;
+
+    const r_naive = try runTC(false);
+    const r_semi = try runTC(true);
+    try testing.expectEqual(r_naive.rows, r_semi.rows);
+    try testing.expectEqual(@as(u32, 40 * 40), r_semi.rows);
+    try testing.expect(r_semi.matches < r_naive.matches);
+    try testing.expect(r_semi.cache_hits > 0); // Immutable Edge trie reused across iterations!
+
+    // 3. E-Machine Runner: Naive vs Semi-Naive exact parity on multi-iteration algebra!
+    const v0: Id = .fromIndex(0);
+    const v1: Id = .fromIndex(1);
+    const rules = [_]Rewrite(Math, ConstantFold){
+        Rewrite(Math, ConstantFold).init("add-zero", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .enode = .{ .num = 0 } }, .{ .enode = .{ .add = .{ v0, v1 } } } }), Pattern(Math).fromSlice(&.{.{ .variable = .fromIndex(0) }})),
+        Rewrite(Math, ConstantFold).init("mul-one", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .enode = .{ .num = 1 } }, .{ .enode = .{ .mul = .{ v0, v1 } } } }), Pattern(Math).fromSlice(&.{.{ .variable = .fromIndex(0) }})),
+        Rewrite(Math, ConstantFold).init("add-comm", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .enode = .{ .add = .{ v0, v1 } } } }), Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .enode = .{ .add = .{ v1, v0 } } } })),
+        Rewrite(Math, ConstantFold).init("sub-self", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .enode = .{ .sub = .{ v0, v0 } } } }), Pattern(Math).fromSlice(&.{.{ .enode = .{ .num = 0 } }})),
+    };
+
+    const runEg = struct {
+        fn go(semi: bool, rws: []const Rewrite(Math, ConstantFold)) !struct { nodes: usize, classes: usize, matches: usize } {
+            var g = EGraph(Math, ConstantFold).init(testing.allocator);
+            defer g.deinit();
+            const x = try g.add(.{ .sym = 'x' });
+            const zero = try g.add(.{ .num = 0 });
+            const one = try g.add(.{ .num = 1 });
+            // Untouched static sub-forest (Naive rescans all 200+ nodes every iteration; Semi-Naive skips them on iter >= 2!)
+            const sy = try g.add(.{ .sym = 'y' });
+            for (0..120) |j| {
+                const k = try g.add(.{ .num = @intCast(100 + j) });
+                const ab = try g.add(.{ .add = .{ sy, k } });
+                _ = try g.add(.{ .mul = .{ ab, k } });
+            }
+            // Multi-step cascade requiring >= 4 iterations to saturate:
+            var cur = x;
+            for (0..12) |i| {
+                const k = try g.add(.{ .num = @intCast(20 + i) });
+                const t1 = try g.add(.{ .add = .{ cur, zero } });
+                const t2 = try g.add(.{ .mul = .{ t1, one } });
+                const t3 = try g.add(.{ .sub = .{ t2, t1 } }); // after t1==cur & t2==t1, sub(cur, cur) -> 0!
+                cur = try g.add(.{ .add = .{ k, t3 } });
+            }
+            var rep = try Runner(Math, ConstantFold).init(.{
+                .iter_limit = 8,
+                .node_limit = 20_000,
+                .scheduler = .simple,
+                .semi_naive = semi,
+            }).run(&g, rws);
+            defer rep.deinit(testing.allocator);
+            try g.checkInvariants();
+            return .{ .nodes = rep.egraph_nodes, .classes = rep.egraph_classes, .matches = rep.total_matches };
+        }
+    }.go;
+
+    const eg_naive = try runEg(false, &rules);
+    const eg_semi = try runEg(true, &rules);
+    try testing.expectEqual(eg_naive.nodes, eg_semi.nodes);
+    try testing.expectEqual(eg_naive.classes, eg_semi.classes);
+    try testing.expect(eg_semi.matches < eg_naive.matches);
+}
+
+// ============================================================================
+// Test 22: G6 ColoredEGraph — Sibling Isolation, Hierarchical Inheritance & Base Immutability
+// ============================================================================
+
+test "ColoredEGraph: sibling isolation (x == 0 vs x == 1), hierarchical inheritance (A -> A1) & base immutability" {
+    var base = EGraph(Math, NoAnalysis).init(testing.allocator);
+    defer base.deinit();
+
+    const x = try base.add(.{ .sym = 'x' });
+    const y = try base.add(.{ .sym = 'y' });
+    const z = try base.add(.{ .sym = 'z' });
+    const zero = try base.add(.{ .num = 0 });
+    const one = try base.add(.{ .num = 1 });
+    const xy = try base.add(.{ .mul = .{ x, y } });
+    const expr = try base.add(.{ .add = .{ xy, z } });
+    _ = try base.rebuild();
+    const base_nodes_before = base.nodeCount();
+    const base_classes_before = base.classCount();
+
+    var cg = try eg.ColoredEGraph(Math, NoAnalysis).init(testing.allocator, &base);
+    defer cg.deinit();
+
+    // Create two sibling assumption branches: Color A (x == 0) vs Color B (x == 1)
+    const color_a = try cg.createColor(.base, .{ .label = "x == 0", .eq_lhs = x, .eq_rhs = zero });
+    const color_b = try cg.createColor(.base, .{ .label = "x == 1", .eq_lhs = x, .eq_rhs = one });
+
+    const v0: Id = .fromIndex(0);
+    const v1: Id = .fromIndex(1);
+    const rules = [_]eg.ColoredEGraph(Math, NoAnalysis).GuardedRule{
+        .{ .rule = Rewrite(Math, NoAnalysis).init("mul-zero", Pattern(Math).fromSlice(&.{ .{ .enode = .{ .num = 0 } }, .{ .variable = .fromIndex(0) }, .{ .enode = .{ .mul = .{ v0, v1 } } } }), Pattern(Math).fromSlice(&.{.{ .enode = .{ .num = 0 } }})) },
+        .{ .rule = Rewrite(Math, NoAnalysis).init("mul-one", Pattern(Math).fromSlice(&.{ .{ .enode = .{ .num = 1 } }, .{ .variable = .fromIndex(0) }, .{ .enode = .{ .mul = .{ v0, v1 } } } }), Pattern(Math).fromSlice(&.{.{ .variable = .fromIndex(0) }})) },
+        .{ .rule = Rewrite(Math, NoAnalysis).init("add-zero-l", Pattern(Math).fromSlice(&.{ .{ .enode = .{ .num = 0 } }, .{ .variable = .fromIndex(0) }, .{ .enode = .{ .add = .{ v0, v1 } } } }), Pattern(Math).fromSlice(&.{.{ .variable = .fromIndex(0) }})) },
+    };
+
+    _ = try cg.saturateColor(color_a, &rules, 5);
+    _ = try cg.saturateColor(color_b, &rules, 5);
+
+    // 1. Sibling isolation: Color A proves `expr == z`, Color B proves `expr == y + z` (and NOT `z`!)
+    try testing.expect(cg.areEquivalentInColor(color_a, x, zero));
+    try testing.expect(!cg.areEquivalentInColor(color_a, x, one));
+    try testing.expect(cg.areEquivalentInColor(color_a, expr, z));
+
+    try testing.expect(cg.areEquivalentInColor(color_b, x, one));
+    try testing.expect(!cg.areEquivalentInColor(color_b, x, zero));
+    try testing.expect(!cg.areEquivalentInColor(color_b, expr, z));
+
+    // 2. Hierarchical child Color A1 (under Color A) adds `z == 0`: inherits `expr == z`, derives `expr == 0`!
+    const color_a1 = try cg.createColor(color_a, .{ .label = "z == 0", .eq_lhs = z, .eq_rhs = zero });
+    try testing.expect(cg.areEquivalentInColor(color_a1, x, zero)); // inherited from A
+    try testing.expect(cg.areEquivalentInColor(color_a1, expr, zero)); // transitive A + A1!
+    // Parent Color A must NOT see child Color A1's extra assumption!
+    try testing.expect(!cg.areEquivalentInColor(color_a, z, zero));
+    try testing.expect(!cg.areEquivalentInColor(color_a, expr, zero));
+
+    // 3. Base e-graph remained 100% immutable & unpolluted!
+    try testing.expectEqual(base_nodes_before, base.nodeCount());
+    try testing.expectEqual(base_classes_before, base.classCount());
+    try testing.expect(!cg.areEquivalentInColor(.base, x, zero));
+    try testing.expect(!cg.areEquivalentInColor(.base, x, one));
+    try testing.expect(!cg.areEquivalentInColor(.base, expr, z));
+
+    // 4. Scoped optimal extraction chooses distinct optimal expressions per color!
+    const ast = AstSize(Math){};
+    var ext_base = try cg.extractBestInColor(AstSize(Math), testing.allocator, .base, expr, &ast);
+    defer ext_base.expr.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 5), ext_base.cost); // (x * y) + z
+
+    var ext_a = try cg.extractBestInColor(AstSize(Math), testing.allocator, color_a, expr, &ast);
+    defer ext_a.expr.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), ext_a.cost); // z
+
+    var ext_b = try cg.extractBestInColor(AstSize(Math), testing.allocator, color_b, expr, &ast);
+    defer ext_b.expr.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 3), ext_b.cost); // y + z
+}
+
+// ============================================================================
+// Test 23: G6 ColoredEGraph — Domain-Guarded IEEE-754 & Shape-Specialized Rewrites
+// ============================================================================
+
+test "ColoredEGraph: domain-guarded rewrites (NON_NEGATIVE, ALIGNED_128) fire only in matching colors" {
+    const GuardLang = union(enum) {
+        sym: u8,
+        mul: [2]Id,
+        sqrt: [1]Id,
+        gemm: [2]Id,
+        gemm_aligned_128: [2]Id,
+
+        pub fn children(self: *const @This()) []const Id {
+            return switch (self.*) {
+                .sym => &.{},
+                .mul => |*c| c,
+                .sqrt => |*c| c,
+                .gemm => |*c| c,
+                .gemm_aligned_128 => |*c| c,
+            };
+        }
+
+        pub fn childrenMut(self: *@This()) []Id {
+            return switch (self.*) {
+                .sym => &.{},
+                .mul => |*c| c,
+                .sqrt => |*c| c,
+                .gemm => |*c| c,
+                .gemm_aligned_128 => |*c| c,
+            };
+        }
+    };
+
+    const NON_NEGATIVE: u32 = 1;
+    const ALIGNED_128: u32 = 2;
+
+    var base = EGraph(GuardLang, NoAnalysis).init(testing.allocator);
+    defer base.deinit();
+    const x = try base.add(.{ .sym = 'x' });
+    const w = try base.add(.{ .sym = 'w' });
+    const xx = try base.add(.{ .mul = .{ x, x } });
+    const sq = try base.add(.{ .sqrt = .{xx} });
+    const mm = try base.add(.{ .gemm = .{ sq, w } });
+    _ = try base.rebuild();
+
+    var cg = try eg.ColoredEGraph(GuardLang, NoAnalysis).init(testing.allocator, &base);
+    defer cg.deinit();
+
+    const c_pos = try cg.createColor(.base, .{ .label = "x >= +0.0", .tag = NON_NEGATIVE });
+    const c_pos_aligned = try cg.createColor(c_pos, .{ .label = "M % 128 == 0", .tag = ALIGNED_128 });
+    const c_unknown = try cg.createColor(.base, .{ .label = "unknown", .tag = 99 });
+
+    try testing.expect(cg.hasAssumption(c_pos, NON_NEGATIVE));
+    try testing.expect(!cg.hasAssumption(c_pos, ALIGNED_128));
+    try testing.expect(cg.hasAssumption(c_pos_aligned, NON_NEGATIVE)); // inherited!
+    try testing.expect(cg.hasAssumption(c_pos_aligned, ALIGNED_128));
+    try testing.expect(!cg.hasAssumption(c_unknown, NON_NEGATIVE));
+
+    const v0: Id = .fromIndex(0);
+    const v1: Id = .fromIndex(1);
+    const guarded = [_]eg.ColoredEGraph(GuardLang, NoAnalysis).GuardedRule{
+        .{
+            .required_tag = NON_NEGATIVE,
+            .rule = Rewrite(GuardLang, NoAnalysis).init(
+                "sqrt-sq-nonneg",
+                Pattern(GuardLang).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .enode = .{ .mul = .{ v0, v0 } } }, .{ .enode = .{ .sqrt = .{v1} } } }),
+                Pattern(GuardLang).fromSlice(&.{.{ .variable = .fromIndex(0) }}),
+            ),
+        },
+        .{
+            .required_tag = ALIGNED_128,
+            .rule = Rewrite(GuardLang, NoAnalysis).init(
+                "gemm-aligned",
+                Pattern(GuardLang).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .enode = .{ .gemm = .{ v0, v1 } } } }),
+                Pattern(GuardLang).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .enode = .{ .gemm_aligned_128 = .{ v0, v1 } } } }),
+            ),
+        },
+    };
+
+    // Unknown color: neither guarded rule fires!
+    try testing.expectEqual(@as(usize, 0), try cg.saturateColor(c_unknown, &guarded, 4));
+    try testing.expect(!cg.areEquivalentInColor(c_unknown, sq, x));
+
+    // NON_NEGATIVE color: sqrt(x*x) -> x fires, but aligned GEMM does NOT!
+    try testing.expect(try cg.saturateColor(c_pos, &guarded, 4) >= 1);
+    try testing.expect(cg.areEquivalentInColor(c_pos, sq, x));
+
+    // Child NON_NEGATIVE + ALIGNED_128: BOTH fire and compose into `gemm_aligned_128(x, w)`!
+    try testing.expect(try cg.saturateColor(c_pos_aligned, &guarded, 4) >= 1);
+    const fast_mm = try cg.addInColor(c_pos_aligned, .{ .gemm_aligned_128 = .{ x, w } });
+    try testing.expect(cg.areEquivalentInColor(c_pos_aligned, mm, fast_mm));
+    // Parent `c_pos` and `.base` remain isolated from `ALIGNED_128`!
+    try testing.expect(!cg.areEquivalentInColor(.base, sq, x));
+}
+
+// ============================================================================
+// Test 24: G6 Multi-Root & Cost-Parameterized Exact `extractMultiRootOptimal`
+// ============================================================================
+
+test "extractMultiRootOptimal: 8L multi-root trunk + tapped skip head & dual hardware cost profiles" {
+    const MultiLang = union(enum) {
+        input: u16,
+        norm: [1]Id,
+        lin: [2]Id,
+        act: [1]Id,
+        fused_norm_lin: [2]Id,
+        head_a: [1]Id,
+        head_b: [1]Id,
+        res: [2]Id,
+
+        pub fn children(self: *const @This()) []const Id {
+            return switch (self.*) {
+                .input => &.{},
+                .norm => |*c| c,
+                .lin => |*c| c,
+                .act => |*c| c,
+                .fused_norm_lin => |*c| c,
+                .head_a => |*c| c,
+                .head_b => |*c| c,
+                .res => |*c| c,
+            };
+        }
+
+        pub fn childrenMut(self: *@This()) []Id {
+            return switch (self.*) {
+                .input => &.{},
+                .norm => |*c| c,
+                .lin => |*c| c,
+                .act => |*c| c,
+                .fused_norm_lin => |*c| c,
+                .head_a => |*c| c,
+                .head_b => |*c| c,
+                .res => |*c| c,
+            };
+        }
+    };
+
+    // Parameterized hardware cost model (can switch latency-fusion vs reg-pressure profile!).
+    const ProfileCost = struct {
+        pub const Cost = f64;
+        fused_cost: f64,
+        pub fn nodeCost(self: *const @This(), n: *const MultiLang) f64 {
+            return switch (n.*) {
+                .input => 0.0,
+                .norm => 8.0,
+                .lin => 10.0,
+                .act => 4.0,
+                .fused_norm_lin => self.fused_cost,
+                .head_a, .head_b => 3.0,
+                .res => 2.0,
+            };
+        }
+    };
+
+    var g = EGraph(MultiLang, NoAnalysis).init(testing.allocator);
+    defer g.deinit();
+
+    var h = try g.add(.{ .input = 0 });
+    var skip_root: Id = h;
+    for (0..8) |layer| {
+        const w = try g.add(.{ .input = @intCast(layer + 1) });
+        const nm = try g.add(.{ .norm = .{h} });
+        const ln = try g.add(.{ .lin = .{ nm, w } });
+        const fused = try g.add(.{ .fused_norm_lin = .{ h, w } });
+        _ = try g.union_(ln, fused);
+        const ac = try g.add(.{ .act = .{ln} });
+        h = try g.add(.{ .res = .{ ac, h } });
+        if (layer == 3) skip_root = h; // Intermediate skip-connection output tapped at layer 4!
+    }
+    const root_a = try g.add(.{ .head_a = .{h} });
+    const root_b = try g.add(.{ .head_b = .{h} });
+    _ = try g.rebuild();
+
+    const roots = [_]Id{ skip_root, root_a, root_b };
+
+    // Profile 1: Fusion-favorable hardware (fused_norm_lin = 12 < 8 + 10 = 18) -> saves 6/layer!
+    // Expected exact cost: 8 * (12 + 4 + 2) + 3 + 3 = 144 + 6 = 150.0!
+    const prof_fused = ProfileCost{ .fused_cost = 12.0 };
+    var res_fused = try eg.extractMultiRootOptimal(MultiLang, NoAnalysis, ProfileCost, testing.allocator, &g, &prof_fused, &roots, .{});
+    defer res_fused.deinit(testing.allocator);
+    try testing.expect(res_fused.is_exact);
+    try testing.expectApproxEqAbs(@as(f64, 150.0), res_fused.cost, 1e-6);
+    try testing.expectEqual(@as(usize, 3), res_fused.dag.rootSlice().len);
+    try testing.expect(res_fused.cuts_solved >= 8);
+    try testing.expect(res_fused.shared_classes >= 1);
+
+    // Profile 2: Register-pressure profile (fused_norm_lin = 25 > 18) -> unfused wins!
+    // Expected exact cost: 8 * (8 + 10 + 4 + 2) + 3 + 3 = 192 + 6 = 198.0!
+    const prof_unfused = ProfileCost{ .fused_cost = 25.0 };
+    const ext = eg.OptimalDagExtractor(MultiLang, NoAnalysis, ProfileCost).init(testing.allocator, &g, &prof_fused, .{});
+    var res_unfused = try ext.extractWithCost(ProfileCost, &prof_unfused, &roots);
+    defer res_unfused.deinit(testing.allocator);
+    try testing.expect(res_unfused.is_exact);
+    try testing.expectApproxEqAbs(@as(f64, 198.0), res_unfused.cost, 1e-6);
+    try testing.expect(res_fused.cost < res_unfused.cost);
+}
+
+fn oomScenarioG6AllPillars(allocator: Allocator) !void {
+    // 1. ColoredEGraph OOM check
+    var base = EGraph(Math, NoAnalysis).init(allocator);
+    defer base.deinit();
+    const x = try base.add(.{ .sym = 'x' });
+    const y = try base.add(.{ .sym = 'y' });
+    const zero = try base.add(.{ .num = 0 });
+    const xy = try base.add(.{ .mul = .{ x, y } });
+    _ = try base.rebuild();
+
+    var cg = try eg.ColoredEGraph(Math, NoAnalysis).init(allocator, &base);
+    defer cg.deinit();
+    const ca = try cg.createColor(.base, .{ .label = "x==0", .tag = 1, .eq_lhs = x, .eq_rhs = zero });
+    const v0: Id = .fromIndex(0);
+    const v1: Id = .fromIndex(1);
+    const gr = [_]eg.ColoredEGraph(Math, NoAnalysis).GuardedRule{
+        .{ .required_tag = 1, .rule = Rewrite(Math, NoAnalysis).init("mz", Pattern(Math).fromSlice(&.{ .{ .enode = .{ .num = 0 } }, .{ .variable = .fromIndex(0) }, .{ .enode = .{ .mul = .{ v0, v1 } } } }), Pattern(Math).fromSlice(&.{.{ .enode = .{ .num = 0 } }})) },
+    };
+    _ = try cg.saturateColor(ca, &gr, 2);
+    const ast = AstSize(Math){};
+    var ce = try cg.extractBestInColor(AstSize(Math), allocator, ca, xy, &ast);
+    defer ce.expr.deinit(allocator);
+
+    // 2. Multi-root OptimalDagExtractor OOM check
+    const r2 = try base.add(.{ .add = .{ xy, y } });
+    _ = try base.rebuild();
+    var mres = try eg.extractMultiRootOptimal(Math, NoAnalysis, AstSize(Math), allocator, &base, &ast, &.{ xy, r2 }, .{});
+    defer mres.deinit(allocator);
+
+    // 3. Semi-Naive TrieCache OOM check
+    const rel = eg.relational;
+    var db = rel.Database.init(allocator);
+    defer db.deinit();
+    const e_tbl = try db.addTable(.{ .name = "E", .arity = 2, .n_keys = 2 });
+    const p_tbl = try db.addTable(.{ .name = "P", .arity = 2, .n_keys = 2 });
+    _ = try db.insert(e_tbl, &.{ 0, 1 });
+    _ = try db.insert(e_tbl, &.{ 1, 2 });
+    _ = try db.insert(p_tbl, &.{ 0, 1 });
+    const tc_rules = [_]rel.RelationalRule{.{
+        .name = "tc",
+        .query = .{ .atoms = &.{
+            .{ .table = p_tbl, .terms = &.{ .{ .variable = 0 }, .{ .variable = 1 } } },
+            .{ .table = e_tbl, .terms = &.{ .{ .variable = 1 }, .{ .variable = 2 } } },
+        } },
+        .actions = &.{.{ .insert = .{ .table = p_tbl, .args = &.{ .{ .variable = 0 }, .{ .variable = 2 } } } }},
+    }};
+    _ = try db.runRules(&tc_rules, 5);
+}
+
+test "OOM safety: zero leaks in G6 ColoredEGraph, Semi-Naive TrieCache & Multi-Root OptimalDagExtractor" {
+    try testing.checkAllAllocationFailures(testing.allocator, oomScenarioG6AllPillars, .{});
+}

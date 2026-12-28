@@ -48,6 +48,9 @@ pub const RunnerConfig = struct {
     /// `0` = auto-detect CPU count). Apply + Rebuild always run sequentially in deterministic
     /// rule order, guaranteeing bit-for-bit identical saturation results across thread counts.
     num_threads: usize = 1,
+    /// Enable semi-naive delta-driven E-Machine matching on iterations >= 1 (default: true).
+    /// Set to false to force naive full-graph scans (e.g. for benchmarking).
+    semi_naive: bool = true,
 };
 
 pub const IterationStats = struct {
@@ -357,14 +360,30 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
                             var used_delta = false;
                             var d_span: DeltaSpan = .{ .start = 0, .len = 0 };
 
-                            if (rule_states[r_idx].last_complete_epoch) |last_ep| {
+                            if (self.config.semi_naive) if (rule_states[r_idx].last_complete_epoch) |last_ep| {
                                 const raw_mod = egraph.modifiedSinceEpoch(last_ep);
                                 if (raw_mod.len == 0) {
                                     par_spans[b_idx] = .{ .rule_idx = r_idx, .task_start = t_start, .task_end = t_start };
                                     continue;
                                 }
-                                if (op_slice.len > 32) {
-                                    const hops: u16 = if (rule.condition != null) prog.total_depth else prog.non_var_depth;
+                                const hops: u16 = if (rule.condition != null) prog.total_depth else prog.non_var_depth;
+                                if (op_slice.len > 32 and hops == 0 and rule.condition == null and prog.root_op_tag != null) {
+                                    const use_op_d = try egraph.delta_nodes.collectDeltaClassesForOp(
+                                        allocator,
+                                        @intCast(last_ep),
+                                        @intCast(prog.root_op_tag.?),
+                                        @max(op_slice.len / 2, 16),
+                                        egraph,
+                                        &delta_candidates,
+                                        &delta_stamp,
+                                        &delta_gen,
+                                    );
+                                    if (use_op_d) {
+                                        used_delta = true;
+                                        d_span = .{ .start = delta_pool.items.len, .len = delta_candidates.items.len };
+                                        try delta_pool.appendSlice(allocator, delta_candidates.items);
+                                    }
+                                } else if (op_slice.len > 32) {
                                     const use_d = try collectDeltaCandidates(
                                         allocator,
                                         egraph,
@@ -383,7 +402,7 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
                                         try delta_pool.appendSlice(allocator, delta_candidates.items);
                                     }
                                 }
-                            }
+                            };
 
                             const cand_len = if (used_delta) d_span.len else op_slice.len;
                             if (cand_len == 0) {
@@ -542,18 +561,37 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
                         batch.hit_limit = false;
 
                         if (compiled[r_idx]) |*prog| {
-                            if (rule_states[r_idx].last_complete_epoch) |last_ep| {
+                            if (self.config.semi_naive and rule_states[r_idx].last_complete_epoch != null) {
+                                const last_ep = rule_states[r_idx].last_complete_epoch.?;
                                 const raw_mod = egraph.modifiedSinceEpoch(last_ep);
                                 if (raw_mod.len > 0) {
                                     const op_slice: []const Id = if (prog.root_op_tag) |tag|
                                         egraph.classesForOp(tag) orelse egraph.classIds()
                                     else
                                         egraph.classIds();
+                                    const hops: u16 = if (rule.condition != null) prog.total_depth else prog.non_var_depth;
 
                                     if (op_slice.len <= 32) {
                                         try prog.runOnClasses(allocator, egraph, op_slice, &batch.matches, search_limit);
+                                    } else if (hops == 0 and rule.condition == null and prog.root_op_tag != null) {
+                                        const use_op_delta = try egraph.delta_nodes.collectDeltaClassesForOp(
+                                            allocator,
+                                            @intCast(last_ep),
+                                            @intCast(prog.root_op_tag.?),
+                                            op_slice.len / 2,
+                                            egraph,
+                                            &delta_candidates,
+                                            &delta_stamp,
+                                            &delta_gen,
+                                        );
+                                        if (use_op_delta) {
+                                            if (delta_candidates.items.len > 0) {
+                                                try prog.runOnClasses(allocator, egraph, delta_candidates.items, &batch.matches, search_limit);
+                                            }
+                                        } else {
+                                            try prog.runOnClasses(allocator, egraph, op_slice, &batch.matches, search_limit);
+                                        }
                                     } else {
-                                        const hops: u16 = if (rule.condition != null) prog.total_depth else prog.non_var_depth;
                                         const fallback_threshold = op_slice.len / 2;
 
                                         const use_delta = try collectDeltaCandidates(

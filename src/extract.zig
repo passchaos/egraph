@@ -1473,6 +1473,10 @@ pub fn OptimalDagExtractor(comptime Language: type, comptime Analysis: type, com
             states_explored: usize,
             /// Number of dominated / self-loop e-nodes pruned before Branch-and-Bound.
             nodes_pruned: usize,
+            /// Number of unique emitted DAG nodes shared across >= 2 parent references or output roots.
+            shared_classes: usize = 0,
+            /// Number of exact Mandatory-Cut subproblems decomposed and cached bottom-up.
+            cuts_solved: usize = 0,
 
             pub fn deinit(self: *Result, allocator: Allocator) void {
                 self.dag.deinit(allocator);
@@ -1507,6 +1511,31 @@ pub fn OptimalDagExtractor(comptime Language: type, comptime Analysis: type, com
         /// Alias matching `DagExtractor.extractMulti`.
         pub fn extractMulti(self: *const Self, roots: []const Id) ExtractError!Result {
             return self.extractMany(roots);
+        }
+
+        /// Extracts the provably globally optimal shared-subexpression DAG across multiple
+        /// output `roots` simultaneously, caching shared sub-DAGs across all roots via
+        /// bottom-up Mandatory-Cut Exact Decomposition.
+        pub fn extractMultiRootOptimal(self: *const Self, roots: []const Id) ExtractError!Result {
+            return self.extractMany(roots);
+        }
+
+        /// Re-extracts a provably optimal multi-root DAG from the same saturated e-graph
+        /// under a different parameterized cost model `CustomCostFn` (e.g. hardware latency
+        /// vs register-pressure profile).
+        pub fn extractWithCost(
+            self: *const Self,
+            comptime CustomCostFn: type,
+            custom_cost_fn: *const CustomCostFn,
+            roots: []const Id,
+        ) ExtractError!OptimalDagExtractor(Language, Analysis, CustomCostFn).Result {
+            const ext = OptimalDagExtractor(Language, Analysis, CustomCostFn).init(
+                self.allocator,
+                self.egraph,
+                custom_cost_fn,
+                self.config,
+            );
+            return ext.extractMultiRootOptimal(roots);
         }
 
         /// Extracts the provably minimum-cost shared-node DAG serving all `roots` simultaneously.
@@ -2233,6 +2262,7 @@ pub fn OptimalDagExtractor(comptime Language: type, comptime Analysis: type, com
             };
 
             var total_states: usize = 0;
+            var cuts_solved: usize = 0;
             var any_exhausted = (self.config.state_budget == 0);
 
             if (self.config.state_budget > 0) {
@@ -2308,7 +2338,7 @@ pub fn OptimalDagExtractor(comptime Language: type, comptime Analysis: type, com
                         if (!isolated) continue;
 
                         for (local_roots) |r| {
-                            if (r != m and in_sub[r] == sub_gen) {
+                            if (!frozen[r] and r != m and in_sub[r] == sub_gen) {
                                 isolated = false;
                                 break;
                             }
@@ -2417,6 +2447,7 @@ pub fn OptimalDagExtractor(comptime Language: type, comptime Analysis: type, com
                         }
 
                         for (sub_nodes.items) |u| frozen[u] = true;
+                        cuts_solved += 1;
                         cut_progressed = true;
                     }
                 }
@@ -2589,12 +2620,27 @@ pub fn OptimalDagExtractor(comptime Language: type, comptime Analysis: type, com
                 verified_cost = Ops.add(verified_cost, sc);
             }
 
+            // Count shared emitted DAG nodes (referenced by >= 2 distinct parents/roots).
+            const ref_counts = try allocator.alloc(u32, dag.nodes.items.len);
+            defer allocator.free(ref_counts);
+            @memset(ref_counts, 0);
+            for (dag.roots.items) |rid| ref_counts[rid.index()] +|= 1;
+            for (dag.nodes.items) |*dn| {
+                for (dn.children()) |ch| ref_counts[ch.index()] +|= 1;
+            }
+            var shared_classes: usize = 0;
+            for (ref_counts) |rc| {
+                if (rc >= 2) shared_classes += 1;
+            }
+
             return .{
                 .dag = dag,
                 .cost = verified_cost,
                 .is_exact = !any_exhausted,
                 .states_explored = total_states,
                 .nodes_pruned = nodes_pruned,
+                .shared_classes = shared_classes,
+                .cuts_solved = cuts_solved,
             };
         }
 
@@ -2637,4 +2683,21 @@ pub fn OptimalDagExtractor(comptime Language: type, comptime Analysis: type, com
             }
         }
     };
+}
+
+/// Top-level convenience helper for exact multi-root shared-cost DAG extraction
+/// via `OptimalDagExtractor` (caches shared sub-DAGs across all output `roots` and
+/// proves global optimality when `result.is_exact == true`).
+pub fn extractMultiRootOptimal(
+    comptime Language: type,
+    comptime Analysis: type,
+    comptime CostFn: type,
+    allocator: Allocator,
+    egraph: *const egraph_mod.EGraph(Language, Analysis),
+    cost_fn: *const CostFn,
+    roots: []const Id,
+    config: OptimalDagExtractorConfig,
+) ExtractError!OptimalDagExtractor(Language, Analysis, CostFn).Result {
+    const ext = OptimalDagExtractor(Language, Analysis, CostFn).init(allocator, egraph, cost_fn, config);
+    return ext.extractMultiRootOptimal(roots);
 }

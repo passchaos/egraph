@@ -16,6 +16,8 @@ pub const relational = @import("relational.zig");
 pub const parallel = @import("parallel.zig");
 pub const serialize = @import("serialize.zig");
 pub const schedule = @import("schedule.zig");
+pub const semi_naive = @import("semi_naive.zig");
+pub const colored = @import("colored.zig");
 
 pub const Justification = explain.Justification;
 pub const ProofStep = explain.ProofStep;
@@ -68,6 +70,17 @@ pub const DagExtractorConfig = extract.DagExtractorConfig;
 pub const DagExtractor = extract.DagExtractor;
 pub const OptimalDagExtractorConfig = extract.OptimalDagExtractorConfig;
 pub const OptimalDagExtractor = extract.OptimalDagExtractor;
+pub const extractMultiRootOptimal = extract.extractMultiRootOptimal;
+
+pub const DeltaNodeTracker = semi_naive.DeltaNodeTracker;
+pub const DeltaPartition = semi_naive.DeltaPartition;
+pub const DeltaPlan = semi_naive.DeltaPlan;
+pub const TrieCacheKey = semi_naive.TrieCacheKey;
+pub const TrieCache = semi_naive.TrieCache;
+
+pub const ColorId = colored.ColorId;
+pub const Assumption = colored.Assumption;
+pub const ColoredEGraph = colored.ColoredEGraph;
 
 test {
     _ = @import("tests.zig");

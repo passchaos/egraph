@@ -5,6 +5,7 @@ const lang_mod = @import("language.zig");
 const analysis_mod = @import("analysis.zig");
 const explain_mod = @import("explain.zig");
 const hashcons_mod = @import("hashcons.zig");
+const DeltaNodeTracker = @import("semi_naive.zig").DeltaNodeTracker;
 
 pub const Id = id_mod.Id;
 pub const UnionFind = id_mod.UnionFind;
@@ -221,6 +222,7 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
         current_epoch: u64 = 0,
         modified_log: std.ArrayList(Id) = .empty,
         epoch_starts: std.ArrayList(usize) = .empty,
+        delta_nodes: DeltaNodeTracker = .empty,
 
         // Optional zero-overhead explanation forest (`null` by default = 0 allocations, 0 ns).
         explanations: ?*ExplanationForest(Language) = null,
@@ -277,6 +279,7 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
             self.op_index.deinit(self.allocator);
             self.modified_log.deinit(self.allocator);
             self.epoch_starts.deinit(self.allocator);
+            self.delta_nodes.deinit(self.allocator);
 
             if (self.explanations) |ex| {
                 ex.deinit(self.allocator);
@@ -571,6 +574,7 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
             self.current_epoch = 0;
             self.modified_log.clearRetainingCapacity();
             self.epoch_starts.clearRetainingCapacity();
+            self.delta_nodes.reset();
             try self.epoch_starts.append(self.allocator, 0);
         }
 
@@ -579,6 +583,7 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
             if (!self.epoch_tracking) return;
             self.current_epoch += 1;
             try self.epoch_starts.append(self.allocator, self.modified_log.items.len);
+            try self.delta_nodes.sealEpoch(self.allocator);
         }
 
         /// Returns all class IDs modified at or after `since_epoch`.
@@ -701,6 +706,7 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
 
             if (self.epoch_tracking) {
                 try self.modified_log.ensureUnusedCapacity(self.allocator, 1);
+                try self.delta_nodes.ensureUnusedCapacity(self.allocator, 1);
             }
 
             const slab_idx = self.slab_len;
@@ -813,6 +819,7 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
             self.memo_version += 1;
             if (self.epoch_tracking) {
                 self.modified_log.appendAssumeCapacity(id);
+                self.delta_nodes.recordAssumeCapacity(@intCast(lang_mod.opTag(Language, slab_slot)), id);
             }
 
             if (comptime @hasDecl(Analysis, "modify")) {
@@ -964,6 +971,7 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
             self.memo_version += 1;
             if (self.epoch_tracking) {
                 self.modified_log.appendAssumeCapacity(id);
+                self.delta_nodes.recordAssumeCapacity(@intCast(lang_mod.opTag(Language, slab_slot)), id);
             }
 
             try analysis_mod.callModify(Analysis, &self.analysis, self, id);
@@ -1281,6 +1289,7 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
                         }
                         if (self.epoch_tracking) {
                             try self.modified_log.append(self.allocator, cid);
+                            try self.delta_nodes.record(self.allocator, @intCast(lang_mod.opTag(Language, node)), cid);
                         }
                         continue;
                     }
@@ -1316,6 +1325,16 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
                     self.total_nodes -= (old_len - write_idx);
                     if (self.epoch_tracking) {
                         try self.modified_log.append(self.allocator, cid);
+                        var seen_tags: u64 = 0;
+                        for (eclass.nodes.items) |*dn| {
+                            const tag: u16 = @intCast(lang_mod.opTag(Language, dn));
+                            if (tag < 64) {
+                                const bit = @as(u64, 1) << @as(u6, @intCast(tag));
+                                if ((seen_tags & bit) != 0) continue;
+                                seen_tags |= bit;
+                            }
+                            try self.delta_nodes.record(self.allocator, tag, cid);
+                        }
                     }
                 }
                 self.dirty_classes.clearRetainingCapacity();

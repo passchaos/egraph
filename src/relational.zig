@@ -13,6 +13,7 @@ const id_mod = @import("id.zig");
 const lang_mod = @import("language.zig");
 const ParallelPool = @import("parallel.zig").ParallelPool;
 const schedule_mod = @import("schedule.zig");
+const semi_naive = @import("semi_naive.zig");
 pub const RulesetId = schedule_mod.RulesetId;
 pub const Schedule = schedule_mod.Schedule;
 
@@ -177,6 +178,8 @@ pub const Relation = struct {
     num_rows: u32 = 0,
     live_rows: u32 = 0,
     subsumed_rows: u32 = 0,
+    /// Monotonic mutation counter invalidating cached PackedTrie snapshots on any change.
+    version: u64 = 0,
 
     /// Monotonic row counts at epoch boundaries: rows inserted during epoch `e`
     /// lie in `epoch_offsets[e] .. epoch_offsets[e + 1]`.
@@ -438,6 +441,7 @@ pub const Relation = struct {
                 self.key_slots[insert_idx] = row_id;
                 self.key_hashes[insert_idx] = h32;
                 self.key_count += 1;
+                self.version +|= 1;
                 return true;
             }
             if (slot == tombstone_slot) {
@@ -501,6 +505,7 @@ pub const Relation = struct {
                 }
                 self.num_rows += 1;
                 self.key_slots[idx] = row_id;
+                self.version +|= 1;
                 return true;
             }
             idx = (idx + 1) & mask;
@@ -516,6 +521,7 @@ pub const Relation = struct {
         self.clearAlive(row);
         self.clearSubsumed(row);
         self.live_rows -= 1;
+        self.version +|= 1;
         return true;
     }
 
@@ -541,6 +547,7 @@ pub const Relation = struct {
         }
         self.subsumed_bits.items[word] |= (@as(u64, 1) << @as(u6, @intCast(row & 63)));
         self.subsumed_rows += 1;
+        self.version +|= 1;
         return true;
     }
 
@@ -555,6 +562,7 @@ pub const Relation = struct {
     /// while preserving exact monotonic `epoch_offsets`, `subsumed_bits`, and `key_slots`.
     pub fn compact(self: *Relation) void {
         if (self.live_rows == self.num_rows) return;
+        self.version +|= 1;
 
         const arity = self.spec.arity;
         const old_num = self.num_rows;
@@ -780,6 +788,7 @@ pub const Relation = struct {
             if (sub) self.clearSubsumed(r);
             self.live_rows -= 1;
         }
+        self.version +|= 1;
 
         var changed = false;
         for (scratch_dirty_rows.items, 0..) |r, idx| {
@@ -1113,8 +1122,11 @@ pub const Database = struct {
     tables: std.ArrayList(Relation) = .empty,
     epoch: usize = 0,
 
-    // Reusable arena for packed tries built during a single saturation iteration (zero steady-state mallocs!).
+    // Reusable arena for ephemeral delta tries built during a single query (zero steady-state mallocs!).
     query_arena: std.heap.ArenaAllocator,
+    /// Persistent version-validated PackedTrie cache eliminating repeated sorting of unchanged
+    /// relations (e.g. static lookup/Edge tables) across semi-naive saturation iterations!
+    trie_cache: semi_naive.TrieCache(PackedTrie),
     scratch_dirty_rows: std.ArrayList(RowId) = .empty,
 
     // Staged mutation buffers for batched semi-naive rule application.
@@ -1127,6 +1139,7 @@ pub const Database = struct {
         return .{
             .allocator = allocator,
             .query_arena = std.heap.ArenaAllocator.init(allocator),
+            .trie_cache = semi_naive.TrieCache(PackedTrie).init(allocator),
         };
     }
 
@@ -1137,6 +1150,7 @@ pub const Database = struct {
         self.tables.deinit(self.allocator);
         self.uf.deinit(self.allocator);
         self.query_arena.deinit();
+        self.trie_cache.deinit(self.allocator);
         self.scratch_dirty_rows.deinit(self.allocator);
         self.staged_inserts.deinit(self.allocator);
         self.staged_deletes.deinit(self.allocator);
@@ -1291,7 +1305,7 @@ pub const Database = struct {
     }
 
     fn queryFreeJoinWithArena(
-        self: *const Database,
+        self: *Database,
         arena: Allocator,
         q: Query,
         ctx: anytype,
@@ -1424,11 +1438,13 @@ pub const Database = struct {
                 atom_vars[j] = key;
             }
 
-            // Direct key-probe check: if `epoch == .all`, `n_keys == arity` (set relation),
-            // and ALL variables of this atom are already covered by OTHER atoms at earlier/equal depths,
-            // we can skip building a trie completely and just O(1) probe `rel.lookupKey(...)`!
+            // Direct key-probe check: if the atom's resolved range covers the entire live table,
+            // `n_keys == arity` (set relation), and ALL variables are bound by other atoms,
+            // skip trie construction completely and O(1) probe `rel.lookupKey(...)`!
+            const resolved_range = rel.resolveEpochRange(atom.epoch_filter);
+            const is_full_table = (resolved_range.start == 0 and resolved_range.end == rel.num_rows);
             const can_probe = blk: {
-                if (atom.epoch_filter != .all) break :blk false;
+                if (!is_full_table) break :blk false;
                 if (rel.spec.n_keys != rel.spec.arity) break :blk false;
                 if (n_av == 0 or n_atoms < 2) break :blk false;
                 for (0..n_av) |k| {
@@ -1452,15 +1468,50 @@ pub const Database = struct {
                 plan.depth_to_level[atom_vars[k].rank] = @intCast(k);
             }
 
-            plan.trie = try buildPackedTrie(
-                arena,
-                rel,
-                proj_cols[0..n_av],
-                const_cols[0..n_const],
-                const_vals[0..n_const],
-                same_pairs[0..n_same],
-                atom.epoch_filter,
-            );
+            // Check persistent version-validated TrieCache for full/prefix spans (e.g. unchanged
+            // lookup/Edge tables across semi-naive fixpoint iterations)!
+            const cache_eligible = (resolved_range.start == 0 and (resolved_range.end - resolved_range.start) >= 64);
+            const maybe_key = if (cache_eligible)
+                semi_naive.TrieCacheKey.make(
+                    @intFromEnum(atom.table),
+                    rel.version,
+                    resolved_range.start,
+                    resolved_range.end,
+                    proj_cols[0..n_av],
+                    const_cols[0..n_const],
+                    const_vals[0..n_const],
+                    same_pairs[0..n_same],
+                )
+            else
+                null;
+
+            if (maybe_key) |ck| {
+                if (self.trie_cache.get(ck)) |cached_trie| {
+                    plan.trie = cached_trie;
+                } else {
+                    const built = try buildPackedTrie(
+                        self.trie_cache.allocator(),
+                        rel,
+                        proj_cols[0..n_av],
+                        const_cols[0..n_const],
+                        const_vals[0..n_const],
+                        same_pairs[0..n_same],
+                        atom.epoch_filter,
+                    );
+                    try self.trie_cache.put(self.allocator, ck, built);
+                    plan.trie = built;
+                }
+            } else {
+                plan.trie = try buildPackedTrie(
+                    arena,
+                    rel,
+                    proj_cols[0..n_av],
+                    const_cols[0..n_const],
+                    const_vals[0..n_const],
+                    same_pairs[0..n_same],
+                    atom.epoch_filter,
+                );
+            }
             if (plan.trie.is_empty) return;
             plans[ai] = plan;
         }
@@ -2034,13 +2085,68 @@ pub const Database = struct {
     }
 
     /// Runs a set of relational rules to fixpoint using automatic **semi-naive
-    /// delta decomposition**, batched action staging, and congruence closure rebuild.
+    /// delta decomposition**, persistent `TrieCache`, batched action staging,
+    /// and congruence closure rebuild.
     pub fn runRules(
         self: *Database,
         rules: []const RelationalRule,
         max_iters: usize,
     ) Allocator.Error!RunStats {
         return self.runRulesWithPool(rules, max_iters, null);
+    }
+
+    /// Naive (full-relation every iteration, no delta partitioning) fixpoint evaluator.
+    /// Useful as a correctness oracle and for apples-to-apples Naive vs Semi-Naive benchmarking.
+    pub fn runRulesNaive(
+        self: *Database,
+        rules: []const RelationalRule,
+        max_iters: usize,
+    ) Allocator.Error!RunStats {
+        var stats = RunStats{};
+        _ = try self.rebuild();
+        if (self.epoch == 0) try self.advanceEpoch();
+
+        var iter: usize = 0;
+        while (iter < max_iters) : (iter += 1) {
+            self.staged_inserts.clearRetainingCapacity();
+            self.staged_deletes.clearRetainingCapacity();
+            self.staged_subsumes.clearRetainingCapacity();
+            self.staged_unions.clearRetainingCapacity();
+
+            for (rules) |rule| {
+                if (rule.query.atoms.len == 0) continue;
+                var stage_ctx = StageCtx{
+                    .db = self,
+                    .actions = rule.actions,
+                    .matches = &stats.total_matches,
+                };
+                _ = self.query_arena.reset(.retain_capacity);
+                try self.queryFreeJoinWithArena(self.query_arena.allocator(), rule.query, &stage_ctx, stageRuleActions, null);
+            }
+
+            var any_mutated = false;
+            for (self.staged_unions.items) |u| {
+                if (try self.union_(u[0], u[1])) any_mutated = true;
+            }
+            for (self.staged_inserts.items) |ins| {
+                if (try self.insert(ins.table, ins.row[0..ins.arity])) any_mutated = true;
+            }
+            for (self.staged_deletes.items) |del| {
+                if (self.deleteKey(del.table, del.keys[0..del.n_keys])) any_mutated = true;
+            }
+            for (self.staged_subsumes.items) |sub| {
+                if (try self.subsumeKey(sub.table, sub.keys[0..sub.n_keys])) any_mutated = true;
+            }
+            if (try self.rebuild()) any_mutated = true;
+            if (any_mutated) try self.advanceEpoch();
+
+            stats.iterations = iter + 1;
+            if (!any_mutated) {
+                stats.saturated = true;
+                break;
+            }
+        }
+        return stats;
     }
 
     /// Multi-threaded semi-naive fixpoint evaluation across `num_threads` workers.
@@ -2180,29 +2286,25 @@ pub const Database = struct {
                 .matches = total_matches,
             };
 
+            var atom_has_delta: [max_arity]bool = undefined;
             for (0..m) |d| {
                 const delta_rel = self.getTable(rule.query.atoms[d].table);
                 const delta_range = delta_rel.resolveEpochRange(.{
                     .range = .{ .start_epoch = prev_ep, .end_epoch = cur_ep },
                 });
-                if (delta_range.start >= delta_range.end) continue;
+                atom_has_delta[d] = (delta_range.start < delta_range.end);
+            }
 
-                var skip = false;
+            const delta_plan = semi_naive.DeltaPlan.compile(m, prev_ep, atom_has_delta[0..m]);
+            for (delta_plan.slice()) |part| {
                 for (0..m) |j| {
                     atom_buf[j] = rule.query.atoms[j];
-                    if (j == d) {
-                        atom_buf[j].epoch_filter = .{ .range = .{ .start_epoch = prev_ep, .end_epoch = cur_ep } };
-                    } else if (j < d) {
-                        if (prev_ep == 0) {
-                            skip = true;
-                            break;
-                        }
-                        atom_buf[j].epoch_filter = .{ .range = .{ .start_epoch = 0, .end_epoch = prev_ep } };
-                    } else {
-                        atom_buf[j].epoch_filter = .{ .range = .{ .start_epoch = 0, .end_epoch = cur_ep } };
-                    }
+                    atom_buf[j].epoch_filter = switch (part.modeOf(j)) {
+                        .delta => .{ .range = .{ .start_epoch = prev_ep, .end_epoch = cur_ep } },
+                        .old => .{ .range = .{ .start_epoch = 0, .end_epoch = prev_ep } },
+                        .all => .{ .range = .{ .start_epoch = 0, .end_epoch = cur_ep } },
+                    };
                 }
-                if (skip) continue;
 
                 const subq = Query{
                     .atoms = atom_buf[0..m],
