@@ -1,15 +1,16 @@
-//! Min-Fill Elimination Tree Decomposition & Exact Treewidth DP DAG Extractor (`src/treewidth.zig`).
+//! Min-Fill Elimination Tree Decomposition & Parallel Exact Treewidth DP DAG Extractor (`src/treewidth.zig`).
 //!
 //! Guarantees polynomial-time `O(N * 2^tw)` exact optimal shared-cost DAG extraction
-//! independent of DAG depth (`64L–128L` deep compiler IR / diamond graphs) for e-graphs
-//! of bounded treewidth (`tw <= max_treewidth`, default `10`):
+//! independent of DAG depth (`64L–512L` deep compiler IR / multi-branch diamond graphs)
+//! for e-graphs of bounded treewidth (`tw <= max_treewidth`, default `10`):
 //! 1. Builds the undirected primal graph `G_primal` (cliquifying every `{u} U children(cand)`
 //!    hyperedge so every e-node lies completely inside a unique tree-decomposition bag).
-//! 2. Computes a **Min-Fill Elimination Ordering** and rooted **Elimination Tree** of bags
-//!    satisfying the running-intersection property (`O(N * deg^2)`).
-//! 3. Executes a **Sparse 3-State Bottom-Up Bag DP** (`{0: inactive, 1: need_node, 2: has_node}`)
-//!    in elimination post-order with O(1) trace-arena backpointers, enforcing multi-root
-//!    coverage at each root's forget boundary without inflating treewidth!
+//! 2. Computes a **Heap-Accelerated Incremental Min-Fill Elimination Ordering** (`O(N * tw^3 + N log N)`)
+//!    and rooted **Elimination Tree** of bags satisfying the running-intersection property.
+//! 3. Executes a **Compact Sparse 3-State Bottom-Up Bag DP** (`{0: inactive, 1: need_node, 2: has_node}`)
+//!    backed by dense `AutoArrayHashMapUnmanaged` tables and per-bag trace arenas, with
+//!    optional **level-synchronous `ParallelPool` evaluation** of independent sub-tree bags
+//!    delivering bit-exact `1T == 4T == 8T` determinism!
 //! 4. Provides `extractOptimalAuto`, which runs `TreewidthDagExtractor` when `tw <= max_treewidth`
 //!    and seamlessly falls back to `OptimalDagExtractor` (BnB) on high-treewidth or cyclic graphs.
 
@@ -19,12 +20,15 @@ const Id = @import("id.zig").Id;
 const lang_mod = @import("language.zig");
 const egraph_mod = @import("egraph.zig");
 const extract_mod = @import("extract.zig");
+const ParallelPool = @import("parallel.zig").ParallelPool;
 
 pub const TreewidthConfig = struct {
     /// Maximum allowed treewidth (`bag_size - 1`, max `11` for 2-bit packed `u32` keys).
     max_treewidth: u8 = 10,
     /// Maximum sparse DP states per bag before falling back with `error.StateBudgetExceeded`.
     max_bag_states: usize = 65_536,
+    /// Optional thread pool for deterministic level-synchronous parallel sub-tree bag DP.
+    pool: ?*ParallelPool = null,
 };
 
 pub const TreewidthError = extract_mod.ExtractError || error{
@@ -35,6 +39,263 @@ pub const TreewidthError = extract_mod.ExtractError || error{
 };
 
 const invalid_u32: u32 = std.math.maxInt(u32);
+
+const HeapItem = struct {
+    score: u64,
+    v: u32,
+};
+
+const MinHeap = struct {
+    items: std.ArrayList(HeapItem) = .empty,
+
+    fn deinit(self: *MinHeap, allocator: Allocator) void {
+        self.items.deinit(allocator);
+    }
+
+    fn push(self: *MinHeap, allocator: Allocator, item: HeapItem) Allocator.Error!void {
+        try self.items.append(allocator, item);
+        var i = self.items.items.len - 1;
+        while (i > 0) {
+            const p = (i - 1) >> 1;
+            if (self.items.items[p].score <= self.items.items[i].score) break;
+            std.mem.swap(HeapItem, &self.items.items[p], &self.items.items[i]);
+            i = p;
+        }
+    }
+
+    fn pop(self: *MinHeap) ?HeapItem {
+        if (self.items.items.len == 0) return null;
+        const top = self.items.items[0];
+        const last = self.items.pop().?;
+        if (self.items.items.len > 0) {
+            self.items.items[0] = last;
+            var i: usize = 0;
+            const len = self.items.items.len;
+            while (true) {
+                const l = (i << 1) + 1;
+                const r = l + 1;
+                var smallest = i;
+                if (l < len and self.items.items[l].score < self.items.items[smallest].score) smallest = l;
+                if (r < len and self.items.items[r].score < self.items.items[smallest].score) smallest = r;
+                if (smallest == i) break;
+                std.mem.swap(HeapItem, &self.items.items[i], &self.items.items[smallest]);
+                i = smallest;
+            }
+        }
+        return top;
+    }
+};
+
+const TraceRef = packed struct(u64) {
+    bag: u32,
+    idx: u32,
+
+    const empty: TraceRef = .{ .bag = invalid_u32, .idx = 0 };
+};
+
+const TraceNode = union(enum) {
+    merge: struct { left: TraceRef, right: TraceRef },
+    decide: struct { prev: TraceRef, u: u32, node_idx: u32 },
+};
+
+const DpEntry = struct {
+    cost: f64,
+    trace: TraceRef,
+};
+
+const BagTable = std.AutoArrayHashMapUnmanaged(u32, DpEntry);
+
+inline fn getState(key: u32, pos: usize) u2 {
+    return @truncate(key >> @as(u5, @intCast(pos * 2)));
+}
+
+inline fn setState(key: u32, pos: usize, st: u2) u32 {
+    const sh: u5 = @intCast(pos * 2);
+    return (key & ~(@as(u32, 3) << sh)) | (@as(u32, st) << sh);
+}
+
+const Cand = struct {
+    u: u32,
+    node_idx: u32,
+    cost: f64,
+    ch_start: u32,
+    ch_len: u16,
+};
+
+fn solveSingleBag(
+    allocator: Allocator,
+    t: usize,
+    bverts: []const u32,
+    child_list: []const u32,
+    cands: []const Cand,
+    ch_pool: []const u32,
+    is_root_t: bool,
+    max_bag_states: usize,
+    proj_tables: []BagTable,
+    proj_verts: [][]u32,
+    bag_traces: []std.ArrayList(TraceNode),
+    cur_dp: *BagTable,
+    next_dp: *BagTable,
+    peak_out: *usize,
+) TreewidthError!void {
+    const bsize = bverts.len;
+    const t_u32: u32 = @intCast(t);
+
+    cur_dp.clearRetainingCapacity();
+    try cur_dp.put(allocator, 0, .{ .cost = 0.0, .trace = TraceRef.empty });
+
+    // 4a. Merge every child bag's projected table (`B_c \ {c} subseteq B_t`) into `cur_dp`!
+    for (child_list) |c| {
+        const cverts = proj_verts[c];
+        var c_to_t: [16]u8 = undefined;
+        for (cverts, 0..) |cv, ci| {
+            const pos = std.mem.indexOfScalar(u32, bverts, cv).?;
+            c_to_t[ci] = @intCast(pos);
+        }
+
+        const l_keys = cur_dp.keys();
+        const l_vals = cur_dp.values();
+        const r_keys = proj_tables[c].keys();
+        const r_vals = proj_tables[c].values();
+
+        next_dp.clearRetainingCapacity();
+        for (l_keys, l_vals) |kl, vl| {
+            for (r_keys, r_vals) |kr, vr| {
+                var combined = kl;
+                var valid = true;
+                for (0..cverts.len) |ci| {
+                    const sr = getState(kr, ci);
+                    if (sr == 0) continue;
+                    const tpos: usize = c_to_t[ci];
+                    const sl = getState(kl, tpos);
+                    if (sl == 2 and sr == 2) {
+                        valid = false;
+                        break;
+                    }
+                    const merged: u2 = if (sl == 2 or sr == 2) 2 else 1;
+                    combined = setState(combined, tpos, merged);
+                }
+                if (!valid) continue;
+                const ncost = vl.cost + vr.cost;
+                const gop = try next_dp.getOrPut(allocator, combined);
+                if (!gop.found_existing or ncost + 1e-12 < gop.value_ptr.cost) {
+                    const tidx: u32 = @intCast(bag_traces[t].items.len);
+                    try bag_traces[t].append(allocator, .{ .merge = .{ .left = vl.trace, .right = vr.trace } });
+                    gop.value_ptr.* = .{ .cost = ncost, .trace = .{ .bag = t_u32, .idx = tidx } };
+                }
+                if (next_dp.count() > max_bag_states) return error.StateBudgetExceeded;
+            }
+        }
+
+        std.mem.swap(BagTable, cur_dp, next_dp);
+        if (cur_dp.count() > peak_out.*) peak_out.* = cur_dp.count();
+    }
+
+    // 4b. Expand all candidates whose unique home bag is `t` until fixpoint!
+    if (cands.len > 0) {
+        const MappedCand = struct {
+            u: u32,
+            u_pos: u8,
+            node_idx: u32,
+            cost: f64,
+            ch_pos: [16]u8 = undefined,
+            ch_len: u8 = 0,
+        };
+        var stack_mc: [32]MappedCand = undefined;
+        const heap_mc: ?[]MappedCand = if (cands.len > stack_mc.len)
+            try allocator.alloc(MappedCand, cands.len)
+        else
+            null;
+        defer if (heap_mc) |hm| allocator.free(hm);
+        const mcands = if (heap_mc) |hm| hm else stack_mc[0..cands.len];
+
+        for (cands, 0..) |cand, mi| {
+            var mc = MappedCand{
+                .u = cand.u,
+                .u_pos = @intCast(std.mem.indexOfScalar(u32, bverts, cand.u).?),
+                .node_idx = cand.node_idx,
+                .cost = cand.cost,
+            };
+            const chs = ch_pool[cand.ch_start .. cand.ch_start + cand.ch_len];
+            mc.ch_len = @intCast(@min(chs.len, 16));
+            for (chs[0..mc.ch_len], 0..) |cv, ci| {
+                mc.ch_pos[ci] = @intCast(std.mem.indexOfScalar(u32, bverts, cv).?);
+            }
+            mcands[mi] = mc;
+        }
+
+        // Dense insertion-order sweep over `cur_dp` until fixpoint (no snapshot alloc needed!).
+        for (0..bsize + 1) |_| {
+            var improved = false;
+            const cur_count = cur_dp.count();
+            var si: usize = 0;
+            while (si < cur_count) : (si += 1) {
+                const k = cur_dp.keys()[si];
+                const v = cur_dp.values()[si];
+                for (mcands) |mc| {
+                    const su = getState(k, mc.u_pos);
+                    if (su == 2) continue;
+                    var nk = setState(k, mc.u_pos, 2);
+                    for (mc.ch_pos[0..mc.ch_len]) |cp| {
+                        if (getState(nk, cp) == 0) nk = setState(nk, cp, 1);
+                    }
+                    const ncost = v.cost + mc.cost;
+                    const gop = try cur_dp.getOrPut(allocator, nk);
+                    if (!gop.found_existing or ncost + 1e-12 < gop.value_ptr.cost) {
+                        const tidx: u32 = @intCast(bag_traces[t].items.len);
+                        try bag_traces[t].append(allocator, .{ .decide = .{
+                            .prev = v.trace,
+                            .u = mc.u,
+                            .node_idx = mc.node_idx,
+                        } });
+                        gop.value_ptr.* = .{ .cost = ncost, .trace = .{ .bag = t_u32, .idx = tidx } };
+                        improved = true;
+                    }
+                    if (cur_dp.count() > max_bag_states) return error.StateBudgetExceeded;
+                }
+            }
+            if (cur_dp.count() > peak_out.*) peak_out.* = cur_dp.count();
+            if (!improved) break;
+        }
+    }
+
+    // 4c. Forget vertex `t`: enforce root constraint & forbid unresolved `need_node`!
+    const t_pos = std.mem.indexOfScalar(u32, bverts, t_u32).?;
+    const p_len = bsize - 1;
+    if (p_len > 0) {
+        const pv = try allocator.alloc(u32, p_len);
+        var w: usize = 0;
+        for (bverts, 0..) |bv, bi| {
+            if (bi != t_pos) {
+                pv[w] = bv;
+                w += 1;
+            }
+        }
+        proj_verts[t] = pv;
+    }
+
+    const f_keys = cur_dp.keys();
+    const f_vals = cur_dp.values();
+    for (f_keys, f_vals) |k, ev| {
+        const st_t = getState(k, t_pos);
+        if (is_root_t) {
+            if (st_t != 2) continue;
+        } else {
+            if (st_t == 1) continue;
+        }
+        var pk: u32 = 0;
+        var pw: usize = 0;
+        for (0..bsize) |bi| {
+            if (bi == t_pos) continue;
+            pk = setState(pk, pw, getState(k, bi));
+            pw += 1;
+        }
+        const gop = try proj_tables[t].getOrPut(allocator, pk);
+        if (!gop.found_existing or ev.cost + 1e-12 < gop.value_ptr.cost) {
+            gop.value_ptr.* = ev;
+        }
+    }
+}
 
 /// Exact Treewidth DP Multi-Root Shared-Cost DAG Extractor.
 pub fn TreewidthDagExtractor(
@@ -89,10 +350,45 @@ pub fn TreewidthDagExtractor(
             };
         }
 
+        fn computeVertexScore(
+            adj: []const std.ArrayList(u32),
+            eliminated: []const bool,
+            v: usize,
+            max_tw: usize,
+        ) u64 {
+            var stack_nbrs: [16]u32 = undefined;
+            var deg: usize = 0;
+            for (adj[v].items) |nb| {
+                if (!eliminated[nb]) {
+                    if (deg < stack_nbrs.len) stack_nbrs[deg] = nb;
+                    deg += 1;
+                }
+            }
+            if (deg <= 1) {
+                return (@as(u64, @intCast(deg)) << 24) | @as(u64, @intCast(v));
+            }
+            if (deg > max_tw) {
+                // Defer high-degree vertices behind all bounded-degree candidates!
+                const capped_deg: u64 = @min(deg, 0xFFFF);
+                return (@as(u64, 0xFF_FFFF) << 40) | (capped_deg << 24) | @as(u64, @intCast(v));
+            }
+            const nbrs = stack_nbrs[0..deg];
+            var fill: u64 = 0;
+            for (nbrs, 0..) |a, ai| {
+                for (nbrs[ai + 1 ..]) |b| {
+                    if (std.mem.indexOfScalar(u32, adj[a].items, b) == null) fill += 1;
+                }
+            }
+            return (fill << 40) | (@as(u64, @intCast(deg)) << 24) | @as(u64, @intCast(v));
+        }
+
         pub fn extract(self: *const Self, roots: []const Id) TreewidthError!Result {
             if (!self.egraph.clean) return error.EGraphNotClean;
             if (roots.len == 0) return error.NoAcyclicExtraction;
-            const allocator = self.allocator;
+            const out_alloc = self.allocator;
+            var scratch_arena = std.heap.ArenaAllocator.init(out_alloc);
+            defer scratch_arena.deinit();
+            const allocator = scratch_arena.allocator();
             const max_tw: usize = @min(self.config.max_treewidth, 11);
 
             const class_ids = self.egraph.classIds();
@@ -138,14 +434,6 @@ pub fn TreewidthDagExtractor(
             defer allocator.free(is_root);
             @memset(is_root, false);
             for (local_roots) |r| is_root[r] = true;
-
-            const Cand = struct {
-                u: u32,
-                node_idx: u32,
-                cost: f64,
-                ch_start: u32,
-                ch_len: u16,
-            };
 
             var ch_pool: std.ArrayList(u32) = .empty;
             defer ch_pool.deinit(allocator);
@@ -258,7 +546,7 @@ pub fn TreewidthDagExtractor(
                 }
             }
 
-            // Step 3: Min-Fill Vertex Elimination Ordering & Rooted Elimination Tree!
+            // Step 3: Heap-Accelerated Incremental Min-Fill Elimination (`O(N * tw^3 + N log N)`)!
             const eliminated = try allocator.alloc(bool, n);
             defer allocator.free(eliminated);
             @memset(eliminated, false);
@@ -275,54 +563,36 @@ pub fn TreewidthDagExtractor(
                 allocator.free(bag_verts);
             }
 
+            const cur_score = try allocator.alloc(u64, n);
+            defer allocator.free(cur_score);
+            const dirty_stamp = try allocator.alloc(u32, n);
+            defer allocator.free(dirty_stamp);
+            @memset(dirty_stamp, 0);
+
+            var heap = MinHeap{};
+            defer heap.deinit(allocator);
+            try heap.items.ensureTotalCapacity(allocator, n * 2);
+
+            for (0..n) |v| {
+                const sc = computeVertexScore(adj, eliminated, v, max_tw);
+                cur_score[v] = sc;
+                try heap.push(allocator, .{ .score = sc, .v = @intCast(v) });
+            }
+
             var live_nbrs: std.ArrayList(u32) = .empty;
             defer live_nbrs.deinit(allocator);
 
             var actual_tw: usize = 0;
             for (0..n) |step| {
                 var best_v: usize = 0;
-                var best_fill: usize = std.math.maxInt(usize);
-                var best_deg: usize = std.math.maxInt(usize);
-
-                for (0..n) |v| {
-                    if (eliminated[v]) continue;
-                    // Count live degree & fill edges among uneliminated neighbors!
-                    var deg: usize = 0;
-                    for (adj[v].items) |nb| {
-                        if (!eliminated[nb]) deg += 1;
-                    }
-                    // Fast exit: degree <= 1 has 0 fill-in (simplicial vertex!).
-                    if (deg <= 1) {
+                while (heap.pop()) |top| {
+                    const v: usize = top.v;
+                    if (!eliminated[v] and top.score == cur_score[v]) {
                         best_v = v;
-                        best_fill = 0;
-                        best_deg = deg;
                         break;
-                    }
-                    if (deg > max_tw and best_fill < std.math.maxInt(usize)) continue;
-
-                    live_nbrs.clearRetainingCapacity();
-                    for (adj[v].items) |nb| {
-                        if (!eliminated[nb]) try live_nbrs.append(allocator, nb);
-                    }
-                    var fill: usize = 0;
-                    for (live_nbrs.items, 0..) |a, ai| {
-                        for (live_nbrs.items[ai + 1 ..]) |b| {
-                            if (std.mem.indexOfScalar(u32, adj[a].items, b) == null) {
-                                fill += 1;
-                                if (fill >= best_fill) break;
-                            }
-                        }
-                        if (fill >= best_fill) break;
-                    }
-                    if (fill < best_fill or (fill == best_fill and deg < best_deg)) {
-                        best_v = v;
-                        best_fill = fill;
-                        best_deg = deg;
-                        if (fill == 0) break;
                     }
                 }
 
-                // Collect bag `B_{best_v} = {best_v} U N_unelim(best_v)`.
                 live_nbrs.clearRetainingCapacity();
                 for (adj[best_v].items) |nb| {
                     if (!eliminated[nb]) try live_nbrs.append(allocator, nb);
@@ -345,6 +615,29 @@ pub fn TreewidthDagExtractor(
                 eliminated[best_v] = true;
                 elim_order[best_v] = @intCast(step);
                 order_to_v[step] = @intCast(best_v);
+
+                // Incrementally update Min-Fill scores ONLY for `live_nbrs` and their live neighbors!
+                const stamp: u32 = @intCast(step + 1);
+                for (live_nbrs.items) |a| {
+                    if (dirty_stamp[a] != stamp) {
+                        dirty_stamp[a] = stamp;
+                        const sc = computeVertexScore(adj, eliminated, a, max_tw);
+                        if (sc != cur_score[a]) {
+                            cur_score[a] = sc;
+                            try heap.push(allocator, .{ .score = sc, .v = a });
+                        }
+                    }
+                    for (adj[a].items) |nb| {
+                        if (!eliminated[nb] and dirty_stamp[nb] != stamp) {
+                            dirty_stamp[nb] = stamp;
+                            const sc = computeVertexScore(adj, eliminated, nb, max_tw);
+                            if (sc != cur_score[nb]) {
+                                cur_score[nb] = sc;
+                                try heap.push(allocator, .{ .score = sc, .v = nb });
+                            }
+                        }
+                    }
+                }
             }
 
             // Build Elimination Tree parent/children links (`parent[v] = argmin_{nb in B_v \ {v}} elim_order[nb]`).
@@ -374,6 +667,10 @@ pub fn TreewidthDagExtractor(
                     try child_bags[p].append(allocator, @intCast(v));
                 }
             }
+            // Deterministic child ordering per bag (`1T == 4T == 8T`)!
+            for (child_bags) |*cb| {
+                if (cb.items.len > 1) std.mem.sort(u32, cb.items, {}, std.sort.asc(u32));
+            }
 
             // Assign every candidate `(u, cand)` to its UNIQUE home bag `w = argmin_{x in {u} U chs} elim_order[x]`.
             const bag_cands = try allocator.alloc(std.ArrayList(Cand), n);
@@ -397,266 +694,278 @@ pub fn TreewidthDagExtractor(
                 }
             }
 
-            // Step 4: Sparse 3-State Bottom-Up Bag DP (`0=inactive, 1=need_node, 2=has_node`, 2 bits/slot)!
-            // Append-only trace arena for O(N) exact choice reconstruction!
-            const TraceNode = union(enum) {
-                empty,
-                merge: struct { left: u32, right: u32 },
-                decide: struct { prev: u32, u: u32, node_idx: u32 },
-            };
-            var trace_arena: std.ArrayList(TraceNode) = .empty;
-            defer trace_arena.deinit(allocator);
-            try trace_arena.append(allocator, .empty); // index 0 = empty
-
-            const DpEntry = struct {
-                cost: f64,
-                trace: u32,
-            };
-
-            // Projected DP tables after forgetting vertex `t`: `proj_tables[t]` is keyed on `B_t \ {t}`!
-            const proj_tables = try allocator.alloc(std.AutoHashMapUnmanaged(u32, DpEntry), n);
-            for (proj_tables) |*pt| pt.* = .{};
-            defer {
-                for (proj_tables) |*pt| pt.deinit(allocator);
-                allocator.free(proj_tables);
-            }
-            const proj_verts = try allocator.alloc([]u32, n);
-            @memset(proj_verts, &.{});
-            defer {
-                for (proj_verts) |pv| {
-                    if (pv.len > 0) allocator.free(pv);
-                }
-                allocator.free(proj_verts);
-            }
-
-            var cur_dp = std.AutoHashMapUnmanaged(u32, DpEntry){};
-            defer cur_dp.deinit(allocator);
-            var next_dp = std.AutoHashMapUnmanaged(u32, DpEntry){};
-            defer next_dp.deinit(allocator);
-
-            var peak_bag_states: usize = 0;
-
-            const getState = struct {
-                inline fn f(key: u32, pos: usize) u2 {
-                    return @truncate(key >> @as(u5, @intCast(pos * 2)));
-                }
-            }.f;
-            const setState = struct {
-                inline fn f(key: u32, pos: usize, st: u2) u32 {
-                    const sh: u5 = @intCast(pos * 2);
-                    return (key & ~(@as(u32, 3) << sh)) | (@as(u32, st) << sh);
-                }
-            }.f;
-
-            // Traverse bags in elimination post-order (`step = 0..n-1`)!
-            for (0..n) |step| {
-                const t: usize = order_to_v[step];
-                const bverts = bag_verts[t].items;
-                const bsize = bverts.len;
-
-                cur_dp.clearRetainingCapacity();
-                try cur_dp.put(allocator, 0, .{ .cost = 0.0, .trace = 0 });
-
-                // 4a. Merge every child bag's projected table (`B_c \ {c} subseteq B_t`) into `cur_dp`!
-                for (child_bags[t].items) |c| {
-                    const cverts = proj_verts[c];
-                    var c_to_t: [16]u8 = undefined;
-                    for (cverts, 0..) |cv, ci| {
-                        const pos = std.mem.indexOfScalar(u32, bverts, cv).?;
-                        c_to_t[ci] = @intCast(pos);
-                    }
-
-                    next_dp.clearRetainingCapacity();
-                    var it_l = cur_dp.iterator();
-                    while (it_l.next()) |el| {
-                        const kl = el.key_ptr.*;
-                        const vl = el.value_ptr.*;
-                        var it_r = proj_tables[c].iterator();
-                        while (it_r.next()) |er| {
-                            const kr = er.key_ptr.*;
-                            const vr = er.value_ptr.*;
-                            var combined = kl;
-                            var valid = true;
-                            for (0..cverts.len) |ci| {
-                                const sr = getState(kr, ci);
-                                if (sr == 0) continue;
-                                const tpos: usize = c_to_t[ci];
-                                const sl = getState(kl, tpos);
-                                if (sl == 2 and sr == 2) {
-                                    // Vertex cannot pick two different e-nodes!
-                                    valid = false;
-                                    break;
-                                }
-                                const merged: u2 = if (sl == 2 or sr == 2) 2 else 1;
-                                combined = setState(combined, tpos, merged);
-                            }
-                            if (!valid) continue;
-                            const ncost = vl.cost + vr.cost;
-                            const gop = try next_dp.getOrPut(allocator, combined);
-                            if (!gop.found_existing or ncost + 1e-12 < gop.value_ptr.cost) {
-                                const tidx: u32 = @intCast(trace_arena.items.len);
-                                try trace_arena.append(allocator, .{ .merge = .{ .left = vl.trace, .right = vr.trace } });
-                                gop.value_ptr.* = .{ .cost = ncost, .trace = tidx };
-                            }
-                            if (next_dp.count() > self.config.max_bag_states) return error.StateBudgetExceeded;
-                        }
-                    }
-
-                    // Free child table immediately once merged to keep Peak RSS minimal!
-                    proj_tables[c].deinit(allocator);
-                    proj_tables[c] = .{};
-
-                    std.mem.swap(std.AutoHashMapUnmanaged(u32, DpEntry), &cur_dp, &next_dp);
-                    if (cur_dp.count() > peak_bag_states) peak_bag_states = cur_dp.count();
-                }
-
-                // 4b. Expand all candidates whose unique home bag is `t` until fixpoint!
-                if (bag_cands[t].items.len > 0) {
-                    // Pre-map each candidate's `u` and `children` to bag slot indices `0..bsize`.
-                    const MappedCand = struct {
-                        u: u32,
-                        u_pos: u8,
-                        node_idx: u32,
-                        cost: f64,
-                        ch_pos: [16]u8 = undefined,
-                        ch_len: u8 = 0,
-                    };
-                    const mcands = try allocator.alloc(MappedCand, bag_cands[t].items.len);
-                    defer allocator.free(mcands);
-                    for (bag_cands[t].items, 0..) |cand, mi| {
-                        var mc = MappedCand{
-                            .u = cand.u,
-                            .u_pos = @intCast(std.mem.indexOfScalar(u32, bverts, cand.u).?),
-                            .node_idx = cand.node_idx,
-                            .cost = cand.cost,
-                        };
-                        const chs = ch_pool.items[cand.ch_start .. cand.ch_start + cand.ch_len];
-                        mc.ch_len = @intCast(@min(chs.len, 16));
-                        for (chs[0..mc.ch_len], 0..) |cv, ci| {
-                            mc.ch_pos[ci] = @intCast(std.mem.indexOfScalar(u32, bverts, cv).?);
-                        }
-                        mcands[mi] = mc;
-                    }
-
-                    // Relax transitions until fixpoint (each transition strictly increases `has_node` count!).
-                    var snap_keys: std.ArrayList(u32) = .empty;
-                    defer snap_keys.deinit(allocator);
-                    var snap_vals: std.ArrayList(DpEntry) = .empty;
-                    defer snap_vals.deinit(allocator);
-
-                    for (0..bsize + 1) |_| {
-                        var improved = false;
-                        snap_keys.clearRetainingCapacity();
-                        snap_vals.clearRetainingCapacity();
-                        try snap_keys.ensureTotalCapacity(allocator, cur_dp.count());
-                        try snap_vals.ensureTotalCapacity(allocator, cur_dp.count());
-                        var sit = cur_dp.iterator();
-                        while (sit.next()) |e| {
-                            snap_keys.appendAssumeCapacity(e.key_ptr.*);
-                            snap_vals.appendAssumeCapacity(e.value_ptr.*);
-                        }
-
-                        for (snap_keys.items, snap_vals.items) |k, v| {
-                            for (mcands) |mc| {
-                                const su = getState(k, mc.u_pos);
-                                if (su == 2) continue; // `u` already chose an e-node!
-                                var nk = setState(k, mc.u_pos, 2);
-                                for (mc.ch_pos[0..mc.ch_len]) |cp| {
-                                    if (getState(nk, cp) == 0) nk = setState(nk, cp, 1);
-                                }
-                                const ncost = v.cost + mc.cost;
-                                const gop = try cur_dp.getOrPut(allocator, nk);
-                                if (!gop.found_existing or ncost + 1e-12 < gop.value_ptr.cost) {
-                                    const tidx: u32 = @intCast(trace_arena.items.len);
-                                    try trace_arena.append(allocator, .{ .decide = .{
-                                        .prev = v.trace,
-                                        .u = mc.u,
-                                        .node_idx = mc.node_idx,
-                                    } });
-                                    gop.value_ptr.* = .{ .cost = ncost, .trace = tidx };
-                                    improved = true;
-                                }
-                                if (cur_dp.count() > self.config.max_bag_states) return error.StateBudgetExceeded;
-                            }
-                        }
-                        if (cur_dp.count() > peak_bag_states) peak_bag_states = cur_dp.count();
-                        if (!improved) break;
-                    }
-                }
-
-                // 4c. Forget vertex `t`: enforce root constraint & forbid unresolved `need_node`!
-                const t_pos = std.mem.indexOfScalar(u32, bverts, @intCast(t)).?;
-                const p_len = bsize - 1;
-                if (p_len > 0) {
-                    const pv = try allocator.alloc(u32, p_len);
-                    var w: usize = 0;
-                    for (bverts, 0..) |bv, bi| {
-                        if (bi != t_pos) {
-                            pv[w] = bv;
-                            w += 1;
-                        }
-                    }
-                    proj_verts[t] = pv;
-                }
-
-                var it_f = cur_dp.iterator();
-                while (it_f.next()) |ef| {
-                    const k = ef.key_ptr.*;
-                    const st_t = getState(k, t_pos);
-                    if (is_root[t]) {
-                        if (st_t != 2) continue; // root MUST be selected and resolved!
-                    } else {
-                        if (st_t == 1) continue; // cannot forget an unresolved active vertex!
-                    }
-                    // Strip slot `t_pos` from key `k` to form projected key on `B_t \ {t}`.
-                    var pk: u32 = 0;
-                    var pw: usize = 0;
-                    for (0..bsize) |bi| {
-                        if (bi == t_pos) continue;
-                        pk = setState(pk, pw, getState(k, bi));
-                        pw += 1;
-                    }
-                    const gop = try proj_tables[t].getOrPut(allocator, pk);
-                    if (!gop.found_existing or ef.value_ptr.cost + 1e-12 < gop.value_ptr.cost) {
-                        gop.value_ptr.* = ef.value_ptr.*;
-                    }
-                }
-            }
-
-            // Step 5: Collect optimal choices from all elimination-tree root bags!
+            // Step 4: Compact Sparse 3-State Bottom-Up Bag DP with Coarse Subtree Parallelism
+            // & Zero-Contention Per-Worker `ArenaAllocator`s!
             const best_choice = try allocator.alloc(?u32, n);
             defer allocator.free(best_choice);
             @memset(best_choice, null);
 
-            const Walker = struct {
-                arena: []const TraceNode,
-                choices: []?u32,
+            var peak_bag_states: usize = 0;
 
-                fn walk(w: @This(), idx: u32) void {
-                    switch (w.arena[idx]) {
-                        .empty => {},
-                        .merge => |m| {
-                            w.walk(m.left);
-                            w.walk(m.right);
-                        },
-                        .decide => |d| {
-                            w.walk(d.prev);
-                            w.choices[d.u] = d.node_idx;
-                        },
+            {
+                var dp_arena = std.heap.ArenaAllocator.init(allocator);
+                defer dp_arena.deinit();
+                const dp_alloc = dp_arena.allocator();
+
+                const bag_traces = try dp_alloc.alloc(std.ArrayList(TraceNode), n);
+                for (bag_traces) |*bt| bt.* = .empty;
+                const proj_tables = try dp_alloc.alloc(BagTable, n);
+                for (proj_tables) |*pt| pt.* = .{};
+                const proj_verts = try dp_alloc.alloc([]u32, n);
+                @memset(proj_verts, &.{});
+
+                // Compute elimination-tree roots & optional parallel disjoint subtree roots!
+                var tree_roots: std.ArrayList(u32) = .empty;
+                for (0..n) |v| {
+                    if (parent_bag[v] == invalid_u32) try tree_roots.append(dp_alloc, @intCast(v));
+                }
+
+                var par_subtrees: std.ArrayList(u32) = .empty;
+                var spine_nodes: std.ArrayList(u32) = .empty;
+
+                const can_parallelize = if (self.config.pool) |pool| pool.num_workers > 1 else false;
+                if (can_parallelize) {
+                    if (tree_roots.items.len >= 2) {
+                        try par_subtrees.appendSlice(dp_alloc, tree_roots.items);
+                    } else if (tree_roots.items.len == 1) {
+                        var cur_r = tree_roots.items[0];
+                        while (child_bags[cur_r].items.len == 1) {
+                            try spine_nodes.append(dp_alloc, cur_r);
+                            cur_r = child_bags[cur_r].items[0];
+                        }
+                        if (child_bags[cur_r].items.len >= 2) {
+                            try spine_nodes.append(dp_alloc, cur_r);
+                            try par_subtrees.appendSlice(dp_alloc, child_bags[cur_r].items);
+                        } else {
+                            spine_nodes.clearRetainingCapacity();
+                        }
                     }
                 }
-            };
-            const walker = Walker{ .arena = trace_arena.items, .choices = best_choice };
 
-            for (0..n) |v| {
-                if (parent_bag[v] != invalid_u32) continue;
-                const entry = proj_tables[v].get(0) orelse return error.NoAcyclicExtraction;
-                walker.walk(entry.trace);
+                const SubtreeSolver = struct {
+                    fn solveSubtreePostOrder(
+                        w_alloc: Allocator,
+                        sub_root: u32,
+                        bag_verts_: []const std.ArrayList(u32),
+                        child_bags_: []const std.ArrayList(u32),
+                        bag_cands_: []const std.ArrayList(Cand),
+                        ch_pool_: []const u32,
+                        is_root_: []const bool,
+                        max_bag_states_: usize,
+                        proj_tables_: []BagTable,
+                        proj_verts_: [][]u32,
+                        bag_traces_: []std.ArrayList(TraceNode),
+                        w_cur: *BagTable,
+                        w_next: *BagTable,
+                        local_peak: *usize,
+                    ) TreewidthError!void {
+                        const Frame = struct { v: u32, expanded: bool };
+                        var stack: std.ArrayList(Frame) = .empty;
+                        try stack.append(w_alloc, .{ .v = sub_root, .expanded = false });
+
+                        while (stack.pop()) |fr| {
+                            const t: usize = fr.v;
+                            if (!fr.expanded and child_bags_[t].items.len > 0) {
+                                try stack.append(w_alloc, .{ .v = fr.v, .expanded = true });
+                                var ci: usize = child_bags_[t].items.len;
+                                while (ci > 0) {
+                                    ci -= 1;
+                                    try stack.append(w_alloc, .{ .v = child_bags_[t].items[ci], .expanded = false });
+                                }
+                                continue;
+                            }
+                            try solveSingleBag(
+                                w_alloc,
+                                t,
+                                bag_verts_[t].items,
+                                child_bags_[t].items,
+                                bag_cands_[t].items,
+                                ch_pool_,
+                                is_root_[t],
+                                max_bag_states_,
+                                proj_tables_,
+                                proj_verts_,
+                                bag_traces_,
+                                w_cur,
+                                w_next,
+                                local_peak,
+                            );
+                        }
+                    }
+                };
+
+                // Per-worker arenas backed directly by thread-safe `out_alloc` (zero shared arena contention!)
+                var worker_arenas: []std.heap.ArenaAllocator = &.{};
+                defer {
+                    for (worker_arenas) |*wa| wa.deinit();
+                    if (worker_arenas.len > 0) out_alloc.free(worker_arenas);
+                }
+
+                if (can_parallelize and par_subtrees.items.len >= 2) {
+                    const pool = self.config.pool.?;
+                    const n_workers = @min(pool.num_workers, par_subtrees.items.len);
+                    worker_arenas = try out_alloc.alloc(std.heap.ArenaAllocator, n_workers);
+                    for (worker_arenas) |*wa| wa.* = std.heap.ArenaAllocator.init(out_alloc);
+
+                    const worker_errs = try dp_alloc.alloc(?TreewidthError, n_workers);
+                    @memset(worker_errs, null);
+                    const worker_peaks = try dp_alloc.alloc(usize, n_workers);
+                    @memset(worker_peaks, 0);
+
+                    const ParCtx = struct {
+                        arenas: []std.heap.ArenaAllocator,
+                        subtrees: []const u32,
+                        n_workers: usize,
+                        bag_verts: []const std.ArrayList(u32),
+                        child_bags: []const std.ArrayList(u32),
+                        bag_cands: []const std.ArrayList(Cand),
+                        ch_pool: []const u32,
+                        is_root: []const bool,
+                        max_bag_states: usize,
+                        proj_tables: []BagTable,
+                        proj_verts: [][]u32,
+                        bag_traces: []std.ArrayList(TraceNode),
+                        worker_errs: []?TreewidthError,
+                        worker_peaks: []usize,
+
+                        fn run(raw: *anyopaque, tid: usize, _: usize) void {
+                            const ctx: *@This() = @ptrCast(@alignCast(raw));
+                            if (tid >= ctx.n_workers) return;
+                            const w_alloc = ctx.arenas[tid].allocator();
+                            var w_cur: BagTable = .{};
+                            var w_next: BagTable = .{};
+                            var local_peak: usize = 0;
+
+                            var idx = tid;
+                            while (idx < ctx.subtrees.len) : (idx += ctx.n_workers) {
+                                SubtreeSolver.solveSubtreePostOrder(
+                                    w_alloc,
+                                    ctx.subtrees[idx],
+                                    ctx.bag_verts,
+                                    ctx.child_bags,
+                                    ctx.bag_cands,
+                                    ctx.ch_pool,
+                                    ctx.is_root,
+                                    ctx.max_bag_states,
+                                    ctx.proj_tables,
+                                    ctx.proj_verts,
+                                    ctx.bag_traces,
+                                    &w_cur,
+                                    &w_next,
+                                    &local_peak,
+                                ) catch |err| {
+                                    ctx.worker_errs[tid] = err;
+                                    return;
+                                };
+                            }
+                            ctx.worker_peaks[tid] = local_peak;
+                        }
+                    };
+
+                    var pctx = ParCtx{
+                        .arenas = worker_arenas,
+                        .subtrees = par_subtrees.items,
+                        .n_workers = n_workers,
+                        .bag_verts = bag_verts,
+                        .child_bags = child_bags,
+                        .bag_cands = bag_cands,
+                        .ch_pool = ch_pool.items,
+                        .is_root = is_root,
+                        .max_bag_states = self.config.max_bag_states,
+                        .proj_tables = proj_tables,
+                        .proj_verts = proj_verts,
+                        .bag_traces = bag_traces,
+                        .worker_errs = worker_errs,
+                        .worker_peaks = worker_peaks,
+                    };
+                    pool.dispatch(&pctx, ParCtx.run);
+
+                    for (worker_errs) |maybe_e| {
+                        if (maybe_e) |e| return e;
+                    }
+                    for (worker_peaks) |wp| {
+                        if (wp > peak_bag_states) peak_bag_states = wp;
+                    }
+
+                    if (spine_nodes.items.len > 0) {
+                        var s_cur: BagTable = .{};
+                        var s_next: BagTable = .{};
+                        var si: usize = spine_nodes.items.len;
+                        while (si > 0) {
+                            si -= 1;
+                            const t: usize = spine_nodes.items[si];
+                            try solveSingleBag(
+                                dp_alloc,
+                                t,
+                                bag_verts[t].items,
+                                child_bags[t].items,
+                                bag_cands[t].items,
+                                ch_pool.items,
+                                is_root[t],
+                                self.config.max_bag_states,
+                                proj_tables,
+                                proj_verts,
+                                bag_traces,
+                                &s_cur,
+                                &s_next,
+                                &peak_bag_states,
+                            );
+                        }
+                    }
+                } else {
+                    var serial_cur: BagTable = .{};
+                    var serial_next: BagTable = .{};
+                    for (0..n) |step| {
+                        const t: usize = order_to_v[step];
+                        try solveSingleBag(
+                            dp_alloc,
+                            t,
+                            bag_verts[t].items,
+                            child_bags[t].items,
+                            bag_cands[t].items,
+                            ch_pool.items,
+                            is_root[t],
+                            self.config.max_bag_states,
+                            proj_tables,
+                            proj_verts,
+                            bag_traces,
+                            &serial_cur,
+                            &serial_next,
+                            &peak_bag_states,
+                        );
+                    }
+                }
+
+                // Step 5: Collect optimal choices from all elimination-tree root bags!
+                const Walker = struct {
+                    traces: []const std.ArrayList(TraceNode),
+                    choices: []?u32,
+
+                    fn walk(w: @This(), ref: TraceRef) void {
+                        if (ref.bag == invalid_u32) return;
+                        switch (w.traces[ref.bag].items[ref.idx]) {
+                            .merge => |m| {
+                                w.walk(m.left);
+                                w.walk(m.right);
+                            },
+                            .decide => |d| {
+                                w.walk(d.prev);
+                                w.choices[d.u] = d.node_idx;
+                            },
+                        }
+                    }
+                };
+                const walker = Walker{ .traces = bag_traces, .choices = best_choice };
+
+                for (tree_roots.items) |v| {
+                    const entry = proj_tables[v].get(0) orelse return error.NoAcyclicExtraction;
+                    walker.walk(entry.trace);
+                }
             }
 
-            // Step 6: Emit compact topological `DagExpr(Language)` & verify acyclicity + exact cost!
+            // Step 6: Emit compact topological `DagExpr(Language)` on caller's `out_alloc`!
             var dag = lang_mod.DagExpr(Language){};
-            errdefer dag.deinit(allocator);
+            errdefer dag.deinit(out_alloc);
 
             const emitted = try allocator.alloc(?Id, n);
             defer allocator.free(emitted);
@@ -706,7 +1015,7 @@ pub fn TreewidthDagExtractor(
             };
 
             var emitter = Emitter{
-                .allocator = allocator,
+                .allocator = out_alloc,
                 .egraph = self.egraph,
                 .class_ids = class_ids,
                 .class_values = class_values,
@@ -717,7 +1026,7 @@ pub fn TreewidthDagExtractor(
                 .visiting = visiting,
                 .dag = &dag,
             };
-            try dag.roots.ensureTotalCapacity(allocator, local_roots.len);
+            try dag.roots.ensureTotalCapacity(out_alloc, local_roots.len);
             for (local_roots) |r| {
                 const rid = try emitter.emit(r);
                 dag.roots.appendAssumeCapacity(rid);
@@ -768,6 +1077,24 @@ pub fn extractTreewidthOptimal(
     config: TreewidthConfig,
 ) TreewidthError!TreewidthDagExtractor(Language, Analysis, CostFn).Result {
     const ext = TreewidthDagExtractor(Language, Analysis, CostFn).init(allocator, egraph, cost_fn, config);
+    return ext.extract(roots);
+}
+
+/// Convenience helper for deterministic parallel level-synchronous Treewidth DP extraction over `ParallelPool`.
+pub fn extractTreewidthOptimalParallel(
+    comptime Language: type,
+    comptime Analysis: type,
+    comptime CostFn: type,
+    allocator: Allocator,
+    egraph: *const egraph_mod.EGraph(Language, Analysis),
+    cost_fn: *const CostFn,
+    roots: []const Id,
+    pool: *ParallelPool,
+    config: TreewidthConfig,
+) TreewidthError!TreewidthDagExtractor(Language, Analysis, CostFn).Result {
+    var cfg = config;
+    cfg.pool = pool;
+    const ext = TreewidthDagExtractor(Language, Analysis, CostFn).init(allocator, egraph, cost_fn, cfg);
     return ext.extract(roots);
 }
 

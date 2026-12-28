@@ -97,6 +97,7 @@ pub const TreewidthConfig = treewidth.TreewidthConfig;
 pub const TreewidthError = treewidth.TreewidthError;
 pub const TreewidthDagExtractor = treewidth.TreewidthDagExtractor;
 pub const extractTreewidthOptimal = treewidth.extractTreewidthOptimal;
+pub const extractTreewidthOptimalParallel = treewidth.extractTreewidthOptimalParallel;
 pub const extractOptimalAuto = treewidth.extractOptimalAuto;
 
 pub const DeltaNodeTracker = semi_naive.DeltaNodeTracker;
@@ -111,9 +112,15 @@ pub const ColoredEGraph = colored.ColoredEGraph;
 
 pub const SnapshotError = snapshot.SnapshotError;
 pub const SnapshotHeader = snapshot.SnapshotHeader;
+pub const SlottedSnapshotHeader = snapshot.SlottedSnapshotHeader;
+pub const AnySnapshotHeader = snapshot.AnySnapshotHeader;
 pub const verifySnapshot = snapshot.verifySnapshot;
+pub const verifySlottedSnapshot = snapshot.verifySlottedSnapshot;
+pub const verifyAnySnapshot = snapshot.verifyAnySnapshot;
 pub const saveSnapshot = snapshot.saveSnapshot;
 pub const loadSnapshot = snapshot.loadSnapshot;
+pub const saveSlottedSnapshot = snapshot.saveSlottedSnapshot;
+pub const loadSlottedSnapshot = snapshot.loadSlottedSnapshot;
 
 pub const Slot = slotted.Slot;
 pub const SlotMap = slotted.SlotMap;

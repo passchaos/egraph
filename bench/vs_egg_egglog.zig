@@ -2342,5 +2342,215 @@ pub fn main(init: std.process.Init) !void {
         try out.print("G11c.C-ABI End-to-End (+Extract+Snapshot):  {d:7.1} us\n", .{avg_us});
     }
 
+    try out.print("\n--- G12 EGRPH02 Slotted Snapshot, Parallel 256L/512L Treewidth DP & Extended C-ABI ---\n", .{});
+
+    // G12a: `EGRPH02` Slotted E-Graph Binary Snapshot (`save`, `sha256 verify`, `load`)
+    {
+        var seg = eg.SlottedEGraph.init(gpa);
+        defer seg.deinit();
+        for (0..128) |idx| {
+            const s_i = eg.Slot.fromIndex(@intCast(100 + idx * 3));
+            const s_j = eg.Slot.fromIndex(@intCast(101 + idx * 3));
+            const s_k = eg.Slot.fromIndex(@intCast(102 + idx * 3));
+            var a = try seg.add(.{ .op = 1, .payload = @intCast(idx), .direct_slots = &.{ s_i, s_j } });
+            defer a.deinit(gpa);
+            var b = try seg.add(.{ .op = 2, .payload = @intCast(idx), .direct_slots = &.{ s_j, s_k } });
+            defer b.deinit(gpa);
+            var m = try seg.add(.{ .op = 3, .children = &.{ a, b } });
+            defer m.deinit(gpa);
+            var sum_ij = try seg.add(.{ .op = 4, .binders = &.{ s_i, s_j }, .children = &.{m} });
+            defer sum_ij.deinit(gpa);
+            var sym1 = try seg.add(.{ .op = 5, .payload = @intCast(idx), .direct_slots = &.{ s_i, s_k } });
+            defer sym1.deinit(gpa);
+            var sym2 = try seg.add(.{ .op = 5, .payload = @intCast(idx), .direct_slots = &.{ s_k, s_i } });
+            defer sym2.deinit(gpa);
+            _ = try seg.unionApplied(sym1, sym2);
+        }
+        _ = try seg.rebuild();
+
+        const runs: usize = 20;
+        var save_ns: u64 = 0;
+        var verify_ns: u64 = 0;
+        var load_ns: u64 = 0;
+        var snap_kb: f64 = 0.0;
+        for (0..runs) |_| {
+            const t0 = Io.Clock.awake.now(io);
+            const bytes = try eg.saveSlottedSnapshot(gpa, &seg);
+            const t1 = Io.Clock.awake.now(io);
+            _ = try eg.verifySlottedSnapshot(bytes);
+            const t2 = Io.Clock.awake.now(io);
+            var restored = try eg.loadSlottedSnapshot(gpa, bytes);
+            const t3 = Io.Clock.awake.now(io);
+            snap_kb = @as(f64, @floatFromInt(bytes.len)) / 1024.0;
+            restored.deinit();
+            gpa.free(bytes);
+            save_ns += elapsedNs(t0, t1);
+            verify_ns += elapsedNs(t1, t2);
+            load_ns += elapsedNs(t2, t3);
+        }
+        const rf: f64 = @floatFromInt(runs);
+        try out.print("G12a.EGRPH02 Slotted Snapshot ({d:.1} KB):   save={d:.3} ms  sha256={d:.3} ms  load={d:.3} ms\n", .{
+            snap_kb,
+            @as(f64, @floatFromInt(save_ns)) / rf / 1e6,
+            @as(f64, @floatFromInt(verify_ns)) / rf / 1e6,
+            @as(f64, @floatFromInt(load_ns)) / rf / 1e6,
+        });
+    }
+
+    // G12b: Parallel Treewidth DP Exact Multi-Root Extraction (256L & 512L 4-Branch IR, 1T vs 4T vs 8T!)
+    {
+        const DiamOp = union(enum) {
+            inp: u16,
+            shared_proj: [2]Id,
+            alt_a: [2]Id,
+            alt_b: [2]Id,
+            branch_l: [1]Id,
+            branch_r: [1]Id,
+            join_step: [2]Id,
+            pub fn children(self: *const @This()) []const Id {
+                return switch (self.*) {
+                    .inp => &.{},
+                    .shared_proj, .alt_a, .alt_b, .join_step => |*c| c,
+                    .branch_l, .branch_r => |*c| c,
+                };
+            }
+            pub fn childrenMut(self: *@This()) []Id {
+                return switch (self.*) {
+                    .inp => &.{},
+                    .shared_proj, .alt_a, .alt_b, .join_step => |*c| c,
+                    .branch_l, .branch_r => |*c| c,
+                };
+            }
+        };
+        const DiamCost = struct {
+            pub const Cost = f64;
+            pub fn nodeCost(_: *const @This(), n: *const DiamOp) f64 {
+                return switch (n.*) {
+                    .inp => 0.0,
+                    .shared_proj => 6.0,
+                    .alt_a, .alt_b => 5.0,
+                    .branch_l, .branch_r => 2.0,
+                    .join_step => 3.0,
+                };
+            }
+        };
+        const cf = DiamCost{};
+        const pool4 = try eg.parallel.ParallelPool.init(gpa, 4);
+        defer pool4.deinit();
+        const pool8 = try eg.parallel.ParallelPool.init(gpa, 8);
+        defer pool8.deinit();
+
+        for ([_]usize{ 64, 128 }) |per_branch| {
+            const n_branches: usize = 4;
+            const total_layers = n_branches * per_branch;
+            var g = EGraph(DiamOp, NoAnalysis).init(gpa);
+            defer g.deinit();
+            var roots: [n_branches]Id = undefined;
+            for (0..n_branches) |br| {
+                var h = try g.add(.{ .inp = @intCast(br * 1000) });
+                for (0..per_branch) |layer| {
+                    const w = try g.add(.{ .inp = @intCast(br * 1000 + layer + 1) });
+                    const sp = try g.add(.{ .shared_proj = .{ h, w } });
+                    const aa = try g.add(.{ .alt_a = .{ h, w } });
+                    const ab = try g.add(.{ .alt_b = .{ h, w } });
+                    const bl_s = try g.add(.{ .branch_l = .{sp} });
+                    const bl_a = try g.add(.{ .branch_l = .{aa} });
+                    _ = try g.union_(bl_s, bl_a);
+                    const br_s = try g.add(.{ .branch_r = .{sp} });
+                    const br_b = try g.add(.{ .branch_r = .{ab} });
+                    _ = try g.union_(br_s, br_b);
+                    h = try g.add(.{ .join_step = .{ bl_s, br_s } });
+                }
+                roots[br] = h;
+            }
+            _ = try g.rebuild();
+
+            const runs: usize = 5;
+            var ns1: u64 = 0;
+            var ns4: u64 = 0;
+            var ns8: u64 = 0;
+            var last_cost: f64 = 0;
+            var last_tw: usize = 0;
+            var last_st: usize = 0;
+            for (0..runs) |_| {
+                const t0 = Io.Clock.awake.now(io);
+                var r1 = try eg.extractTreewidthOptimal(DiamOp, NoAnalysis, DiamCost, gpa, &g, &cf, &roots, .{});
+                const t1 = Io.Clock.awake.now(io);
+                var r4 = try eg.extractTreewidthOptimalParallel(DiamOp, NoAnalysis, DiamCost, gpa, &g, &cf, &roots, pool4, .{});
+                const t2 = Io.Clock.awake.now(io);
+                var r8 = try eg.extractTreewidthOptimalParallel(DiamOp, NoAnalysis, DiamCost, gpa, &g, &cf, &roots, pool8, .{});
+                const t3 = Io.Clock.awake.now(io);
+                last_cost = r1.cost;
+                last_tw = r1.treewidth;
+                last_st = r1.max_bag_states;
+                r1.deinit(gpa);
+                r4.deinit(gpa);
+                r8.deinit(gpa);
+                ns1 += elapsedNs(t0, t1);
+                ns4 += elapsedNs(t1, t2);
+                ns8 += elapsedNs(t2, t3);
+            }
+            const rf: f64 = @floatFromInt(runs);
+            try out.print("G12b.{d:3}L Treewidth DP (1T / 4T / 8T):      {d:6.3} / {d:6.3} / {d:6.3} ms  (cost={d:.1}, tw={}, max_st={})\n", .{
+                total_layers,
+                @as(f64, @floatFromInt(ns1)) / rf / 1e6,
+                @as(f64, @floatFromInt(ns4)) / rf / 1e6,
+                @as(f64, @floatFromInt(ns8)) / rf / 1e6,
+                last_cost,
+                last_tw,
+                last_st,
+            });
+        }
+    }
+
+    // G12c: Extended C99 ABI (`extract_optimal` + 3D `extract_multi_budget` + `extract_treewidth` + `verify_snapshot`)
+    {
+        const c_abi = eg.c_abi;
+        const h = c_abi.egraph_new().?;
+        defer c_abi.egraph_free(h);
+        var cur = c_abi.egraph_add_node(h, 0, 0, null, 0);
+        for (0..8) |_| {
+            const ch = [_]u32{cur};
+            const a = c_abi.egraph_add_node(h, 1, 0, &ch, 1);
+            const b = c_abi.egraph_add_node(h, 2, 0, &ch, 1);
+            const c = c_abi.egraph_add_node(h, 3, 0, &ch, 1);
+            const d = c_abi.egraph_add_node(h, 4, 0, &ch, 1);
+            _ = c_abi.egraph_union(h, a, b);
+            _ = c_abi.egraph_union(h, a, c);
+            _ = c_abi.egraph_union(h, a, d);
+            cur = a;
+        }
+        _ = c_abi.egraph_rebuild(h);
+        const rts = [_]u32{cur};
+        const costs = [_]f64{ 0.0, 10.0, 11.0, 16.0, 24.0 };
+        const res3d = [_]f64{ 0, 0, 0, 48, 64, 64, 20, 120, 64, 28, 80, 40, 12, 48, 16 };
+        const mt = [_]f64{ 227, 560, 384 };
+        const mn = [_]f64{ 48, 112, 64 };
+
+        var sp: ?[*]u8 = null;
+        var sl: usize = 0;
+        _ = c_abi.egraph_save_snapshot(h, &sp, &sl);
+        defer c_abi.egraph_bytes_free(sp, sl);
+
+        const runs: usize = 20;
+        var total_ns: u64 = 0;
+        for (0..runs) |_| {
+            const t0 = Io.Clock.awake.now(io);
+            var opt: c_abi.EGraphExtractResult = .{};
+            _ = c_abi.egraph_extract_optimal(h, &rts, 1, &costs, costs.len, 10, &opt);
+            c_abi.egraph_extract_result_free(&opt);
+            var mb: c_abi.EGraphMultiBudgetResult = .{};
+            _ = c_abi.egraph_extract_multi_budget(h, &rts, 1, &costs, costs.len, &res3d, 3, &mt, &mn, &mb);
+            c_abi.egraph_multi_budget_result_free(&mb);
+            var tw: c_abi.EGraphTreewidthResult = .{};
+            _ = c_abi.egraph_extract_treewidth(h, &rts, 1, &costs, costs.len, 10, &tw);
+            c_abi.egraph_treewidth_result_free(&tw);
+            _ = c_abi.egraph_verify_snapshot(sp, sl);
+            total_ns += elapsedNs(t0, Io.Clock.awake.now(io));
+        }
+        const avg_us = @as(f64, @floatFromInt(total_ns)) / @as(f64, @floatFromInt(runs)) / 1e3;
+        try out.print("G12c.Extended C-ABI (Opt+3DMB+TW+Verify):   {d:7.1} us\n", .{avg_us});
+    }
+
     try out.flush();
 }

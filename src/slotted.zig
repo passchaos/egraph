@@ -406,7 +406,7 @@ pub const SlottedStats = struct {
 /// Slotted E-Graph with automatic alpha-equivalence, group-theoretic symmetry
 /// orbit redundancy elimination, congruence closure, and capture-avoiding substitution.
 pub const SlottedEGraph = struct {
-    const UfEntry = struct {
+    pub const UfEntry = struct {
         parent: Id,
         /// Maps `self.public_slots` -> `parent.public_slots` (for surviving shared slots).
         perm: SlotMap = .empty,
@@ -420,7 +420,7 @@ pub const SlottedEGraph = struct {
         nodes: std.ArrayList(CanonNode) = .empty,
         group: SymmetryGroup = .{},
 
-        fn deinit(self: *SlottedClass, allocator: Allocator) void {
+        pub fn deinit(self: *SlottedClass, allocator: Allocator) void {
             if (self.public_slots.len > 0) allocator.free(self.public_slots);
             self.public_slots = &.{};
             for (self.nodes.items) |*n| n.deinit(allocator);
@@ -442,6 +442,36 @@ pub const SlottedEGraph = struct {
 
     pub fn init(allocator: Allocator) SlottedEGraph {
         return .{ .allocator = allocator };
+    }
+
+    /// Rebuilds the internal `hashcons` map directly from all live classes' canonical
+    /// e-nodes (used during zero-realloc `EGRPH02` binary snapshot restore).
+    pub fn rebuildHashconsFromClasses(self: *SlottedEGraph) Allocator.Error!void {
+        var it = self.hashcons.keyIterator();
+        while (it.next()) |k| k.deinit(self.allocator);
+        self.hashcons.clearRetainingCapacity();
+
+        var total: usize = 0;
+        for (self.classes.items) |c| {
+            if (c.alive) total += c.nodes.items.len;
+        }
+        if (total > 0) {
+            try self.hashcons.ensureTotalCapacity(self.allocator, @intCast(total));
+        }
+        for (self.classes.items) |c| {
+            if (!c.alive) continue;
+            for (c.nodes.items) |n| {
+                const gop = try self.hashcons.getOrPut(self.allocator, n);
+                if (!gop.found_existing) {
+                    const cloned = n.clone(self.allocator) catch |e| {
+                        self.hashcons.removeByPtr(gop.key_ptr);
+                        return e;
+                    };
+                    gop.key_ptr.* = cloned;
+                    gop.value_ptr.* = c.id;
+                }
+            }
+        }
     }
 
     pub fn deinit(self: *SlottedEGraph) void {

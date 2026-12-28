@@ -21,11 +21,14 @@ const id_mod = @import("id.zig");
 const lang_mod = @import("language.zig");
 const analysis_mod = @import("analysis.zig");
 const egraph_mod = @import("egraph.zig");
+const slotted_mod = @import("slotted.zig");
 
 pub const Id = id_mod.Id;
 
 pub const magic_bytes: [8]u8 = "EGRPH01\x00".*;
 pub const format_version: u32 = 1;
+pub const slotted_magic_bytes: [8]u8 = "EGRPH02\x00".*;
+pub const slotted_format_version: u32 = 2;
 pub const header_size: usize = 32;
 pub const checksum_size: usize = Sha256.digest_length;
 
@@ -462,4 +465,306 @@ pub fn loadSnapshotWithAnalysisAndCodec(
     const has_unions = (hdr.flags & flag_has_unions) != 0 or (actual_classes < num_ids);
     try g.restoreFromSnapshot(canon_roots, origin_nodes, actual_classes, has_unions);
     return g;
+}
+
+// ============================================================================
+// G12: Slotted E-Graph Binary Snapshot (`EGRPH02`) with SHA-256 Tamper Check
+// ============================================================================
+
+pub const flag_slotted_dirty: u32 = 1 << 0;
+
+pub const SlottedSnapshotHeader = struct {
+    version: u32,
+    flags: u32,
+    num_ids: u32,
+    live_classes: u32,
+    total_nodes: u32,
+    next_slot_id: u32,
+    sha256: [checksum_size]u8,
+};
+
+pub const AnySnapshotHeader = union(enum) {
+    egraph_v1: SnapshotHeader,
+    slotted_v2: SlottedSnapshotHeader,
+};
+
+/// Zero-copy verification of an `EGRPH02` Slotted E-Graph snapshot header and
+/// trailing SHA-256 checksum (without allocating).
+pub fn verifySlottedSnapshot(bytes: []const u8) SnapshotError!SlottedSnapshotHeader {
+    if (bytes.len < header_size + checksum_size) return error.TruncatedSnapshot;
+    if (!std.mem.eql(u8, bytes[0..8], &slotted_magic_bytes)) return error.InvalidMagic;
+
+    const payload_end = bytes.len - checksum_size;
+    var computed: [checksum_size]u8 = undefined;
+    Sha256.hash(bytes[0..payload_end], &computed, .{});
+    const stored = bytes[payload_end..bytes.len][0..checksum_size];
+    if (!std.crypto.timing_safe.eql([checksum_size]u8, computed, stored.*)) {
+        return error.ChecksumMismatch;
+    }
+
+    var r = ByteReader{ .data = bytes[8..header_size] };
+    const version = try r.readInt(u32);
+    if (version != slotted_format_version) return error.UnsupportedVersion;
+    const flags = try r.readInt(u32);
+    const num_ids = try r.readInt(u32);
+    const live_classes = try r.readInt(u32);
+    const total_nodes = try r.readInt(u32);
+    const next_slot_id = try r.readInt(u32);
+
+    return .{
+        .version = version,
+        .flags = flags,
+        .num_ids = num_ids,
+        .live_classes = live_classes,
+        .total_nodes = total_nodes,
+        .next_slot_id = next_slot_id,
+        .sha256 = computed,
+    };
+}
+
+/// Zero-copy verification accepting either `EGRPH01` (`EGraph`) or `EGRPH02` (`SlottedEGraph`).
+pub fn verifyAnySnapshot(bytes: []const u8) SnapshotError!AnySnapshotHeader {
+    if (bytes.len < header_size + checksum_size) return error.TruncatedSnapshot;
+    if (std.mem.eql(u8, bytes[0..8], &magic_bytes)) {
+        return .{ .egraph_v1 = try verifySnapshot(bytes) };
+    }
+    if (std.mem.eql(u8, bytes[0..8], &slotted_magic_bytes)) {
+        return .{ .slotted_v2 = try verifySlottedSnapshot(bytes) };
+    }
+    return error.InvalidMagic;
+}
+
+fn writeSlotMap(w: *ByteWriter, m: slotted_mod.SlotMap) Allocator.Error!void {
+    try w.writeInt(u32, @intCast(m.pairs.len));
+    for (m.pairs) |p| {
+        try w.writeInt(u32, @intFromEnum(p.key));
+        try w.writeInt(u32, @intFromEnum(p.val));
+    }
+}
+
+fn readSlotMap(r: *ByteReader, allocator: Allocator) SnapshotError!slotted_mod.SlotMap {
+    const len = try r.readInt(u32);
+    if (len == 0) return .empty;
+    // Guard against bogus length claims exceeding remaining bytes!
+    if (@as(usize, len) > r.remaining() / 8) return error.TruncatedSnapshot;
+    const pairs = try allocator.alloc(slotted_mod.SlotPair, len);
+    errdefer allocator.free(pairs);
+    for (pairs, 0..) |*p, i| {
+        const k = try r.readInt(u32);
+        const v = try r.readInt(u32);
+        if (i > 0 and k <= @intFromEnum(pairs[i - 1].key)) return error.CorruptPayload;
+        p.* = .{ .key = @enumFromInt(k), .val = @enumFromInt(v) };
+    }
+    return .{ .pairs = pairs };
+}
+
+/// Serializes a `SlottedEGraph` (`Slot`, `SlotMap`, `SymmetryGroup`, canonical
+/// binder/public slots, and Union-Find slot-renaming chains) into a deterministic,
+/// SHA-256-checksummed `EGRPH02` binary snapshot. Caller owns returned slice.
+pub fn saveSlottedSnapshot(
+    allocator: Allocator,
+    seg: *const slotted_mod.SlottedEGraph,
+) Allocator.Error![]u8 {
+    const num_ids: usize = seg.classes.items.len;
+    const live_classes: usize = seg.liveClassCount();
+    const total_nodes: usize = seg.nodeCount();
+
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    try buf.ensureTotalCapacity(allocator, header_size + 8 + num_ids * 48 + total_nodes * 48 + checksum_size);
+
+    var w = ByteWriter{ .allocator = allocator, .buf = &buf };
+
+    // 1. 32-byte header
+    try w.writeBytes(&slotted_magic_bytes);
+    try w.writeInt(u32, slotted_format_version);
+    const flags: u32 = if (seg.dirty) flag_slotted_dirty else 0;
+    try w.writeInt(u32, flags);
+    try w.writeInt(u32, @intCast(num_ids));
+    try w.writeInt(u32, @intCast(live_classes));
+    try w.writeInt(u32, @intCast(total_nodes));
+    try w.writeInt(u32, seg.next_slot_id);
+
+    // 2. Metadata
+    try w.writeInt(u64, @intCast(seg.redundant_eliminated));
+
+    // 3. Per-class UF entry + live class payload (`public_slots`, `SymmetryGroup`, `CanonNode`s)
+    for (0..num_ids) |i| {
+        const uf_e = seg.uf.items[i];
+        try w.writeInt(u32, @intFromEnum(uf_e.parent));
+        try writeSlotMap(&w, uf_e.perm);
+
+        const cls = seg.classes.items[i];
+        try w.writeByte(if (cls.alive) 1 else 0);
+        if (!cls.alive) continue;
+
+        try w.writeInt(u32, @intCast(cls.public_slots.len));
+        for (cls.public_slots) |s| try w.writeInt(u32, @intFromEnum(s));
+
+        try w.writeInt(u32, @intCast(cls.group.elements.items.len));
+        for (cls.group.elements.items) |elem| {
+            try writeSlotMap(&w, elem);
+        }
+
+        try w.writeInt(u32, @intCast(cls.nodes.items.len));
+        for (cls.nodes.items) |node| {
+            try w.writeInt(u32, node.op);
+            try w.writeInt(i64, node.payload);
+            try w.writeInt(u16, node.num_binders);
+            try w.writeInt(u32, @intCast(node.direct_slots.len));
+            for (node.direct_slots) |s| try w.writeInt(u32, @intFromEnum(s));
+            try w.writeInt(u32, @intCast(node.children.len));
+            for (node.children) |ch| {
+                try w.writeInt(u32, @intFromEnum(ch.id));
+                try writeSlotMap(&w, ch.slots);
+            }
+        }
+    }
+
+    // 4. Trailing 32-byte SHA-256 digest
+    var digest: [checksum_size]u8 = undefined;
+    Sha256.hash(buf.items, &digest, .{});
+    try w.writeBytes(&digest);
+
+    return buf.toOwnedSlice(allocator);
+}
+
+/// Verifies and restores a `SlottedEGraph` from an `EGRPH02` SHA-256 binary snapshot,
+/// preserving exact `Id`s, `SlotMap` UF chains, `SymmetryGroup` automorphisms,
+/// canonical binder/public slots, and rebuilding the hashcons without realloc churn.
+pub fn loadSlottedSnapshot(
+    allocator: Allocator,
+    bytes: []const u8,
+) SnapshotError!slotted_mod.SlottedEGraph {
+    const hdr = try verifySlottedSnapshot(bytes);
+    const num_ids: usize = hdr.num_ids;
+    const payload = bytes[header_size .. bytes.len - checksum_size];
+    var r = ByteReader{ .data = payload };
+
+    const redundant_eliminated = try r.readInt(u64);
+
+    var seg = slotted_mod.SlottedEGraph.init(allocator);
+    errdefer seg.deinit();
+    seg.dirty = (hdr.flags & flag_slotted_dirty) != 0;
+    seg.next_slot_id = hdr.next_slot_id;
+    seg.redundant_eliminated = @intCast(redundant_eliminated);
+
+    if (num_ids > 0) {
+        try seg.uf.ensureTotalCapacity(allocator, num_ids);
+        try seg.classes.ensureTotalCapacity(allocator, num_ids);
+    }
+
+    var actual_live: usize = 0;
+    var actual_nodes: usize = 0;
+
+    for (0..num_ids) |i| {
+        const parent_raw = try r.readInt(u32);
+        if (parent_raw >= num_ids) return error.CorruptPayload;
+        var perm = try readSlotMap(&r, allocator);
+        errdefer perm.deinit(allocator);
+
+        const alive_byte = try r.readByte();
+        if (alive_byte > 1) return error.CorruptPayload;
+        const alive = alive_byte == 1;
+        if (alive and parent_raw != i) return error.CorruptPayload;
+
+        seg.uf.appendAssumeCapacity(.{ .parent = @enumFromInt(parent_raw), .perm = perm });
+        // `perm` is now owned by `seg.uf`!
+        perm = .empty;
+
+        seg.classes.appendAssumeCapacity(.{
+            .id = Id.fromIndex(i),
+            .alive = alive,
+        });
+        const cls = &seg.classes.items[i];
+
+        if (!alive) continue;
+        actual_live += 1;
+
+        const n_pub = try r.readInt(u32);
+        if (@as(usize, n_pub) > r.remaining() / 4) return error.TruncatedSnapshot;
+        if (n_pub > 0) {
+            const pslots = try allocator.alloc(slotted_mod.Slot, n_pub);
+            errdefer allocator.free(pslots);
+            for (pslots) |*s| s.* = @enumFromInt(try r.readInt(u32));
+            cls.public_slots = pslots;
+        }
+
+        const n_grp = try r.readInt(u32);
+        if (n_grp == 0 or n_grp > slotted_mod.SymmetryGroup.max_elements) return error.CorruptPayload;
+        try cls.group.elements.ensureTotalCapacity(allocator, n_grp);
+        for (0..n_grp) |_| {
+            const sm = try readSlotMap(&r, allocator);
+            cls.group.elements.appendAssumeCapacity(sm);
+        }
+
+        const n_nodes = try r.readInt(u32);
+        if (@as(usize, n_nodes) > r.remaining() / 16) return error.TruncatedSnapshot;
+        try cls.nodes.ensureTotalCapacity(allocator, n_nodes);
+        for (0..n_nodes) |_| {
+            const op = try r.readInt(u32);
+            const node_payload = try r.readInt(i64);
+            const num_binders = try r.readInt(u16);
+
+            const n_ds = try r.readInt(u32);
+            if (@as(usize, n_ds) > r.remaining() / 4) return error.TruncatedSnapshot;
+            const ds: []slotted_mod.Slot = if (n_ds > 0) blk: {
+                const sl = try allocator.alloc(slotted_mod.Slot, n_ds);
+                errdefer allocator.free(sl);
+                for (sl) |*s| s.* = @enumFromInt(try r.readInt(u32));
+                break :blk sl;
+            } else &.{};
+            errdefer if (ds.len > 0) allocator.free(ds);
+
+            const n_ch = try r.readInt(u32);
+            if (@as(usize, n_ch) > r.remaining() / 8) return error.TruncatedSnapshot;
+            const chs: []slotted_mod.AppliedId = if (n_ch > 0) blk: {
+                const sl = try allocator.alloc(slotted_mod.AppliedId, n_ch);
+                var ch_done: usize = 0;
+                errdefer {
+                    for (sl[0..ch_done]) |*c| c.deinit(allocator);
+                    allocator.free(sl);
+                }
+                for (sl) |*c| {
+                    const cid = try r.readInt(u32);
+                    if (cid >= num_ids) return error.CorruptPayload;
+                    const sm = try readSlotMap(&r, allocator);
+                    c.* = .{ .id = @enumFromInt(cid), .slots = sm };
+                    ch_done += 1;
+                }
+                break :blk sl;
+            } else &.{};
+            errdefer {
+                for (chs) |*c| c.deinit(allocator);
+                if (chs.len > 0) allocator.free(chs);
+            }
+
+            cls.nodes.appendAssumeCapacity(.{
+                .op = op,
+                .payload = node_payload,
+                .num_binders = num_binders,
+                .direct_slots = ds,
+                .children = chs,
+            });
+            actual_nodes += 1;
+        }
+    }
+
+    if (r.remaining() != 0) return error.CorruptPayload;
+    if (actual_live != hdr.live_classes or actual_nodes != hdr.total_nodes) return error.CorruptPayload;
+
+    // Verify UF acyclicity (every parent chain reaches an alive root within `num_ids` steps).
+    for (0..num_ids) |i| {
+        var cur: usize = i;
+        var hops: usize = 0;
+        while (seg.uf.items[cur].parent.index() != cur) {
+            cur = seg.uf.items[cur].parent.index();
+            hops += 1;
+            if (hops > num_ids) return error.CorruptPayload;
+        }
+        if (!seg.classes.items[cur].alive) return error.CorruptPayload;
+    }
+
+    try seg.rebuildHashconsFromClasses();
+    return seg;
 }

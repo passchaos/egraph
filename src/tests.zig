@@ -5271,3 +5271,486 @@ fn oomScenarioG11CAbi(allocator: Allocator) !void {
 test "OOM safety: zero leaks in G11 C-ABI handle, extract_dag, snapshot & dsl_eval" {
     try testing.checkAllAllocationFailures(testing.allocator, oomScenarioG11CAbi, .{});
 }
+
+// ============================================================================
+// G12 Tests: EGRPH02 Slotted Binary Snapshot, Parallel Treewidth DP (256L/512L)
+//            & Extended C99 ABI (`extract_optimal`, `multi_budget`, `treewidth`, `verify`)!
+// ============================================================================
+
+test "G12 Slotted E-Graph Binary Snapshot (EGRPH02): alpha-equiv, SymmetryGroup, tamper rejection & verifyAnySnapshot" {
+    const SlottedEGraph = eg.SlottedEGraph;
+    const Slot = eg.Slot;
+
+    var seg = SlottedEGraph.init(testing.allocator);
+    defer seg.deinit();
+
+    const s_i = Slot.fromIndex(10);
+    const s_j = Slot.fromIndex(11);
+    const s_k = Slot.fromIndex(12);
+    const s_p = Slot.fromIndex(20);
+    const s_q = Slot.fromIndex(21);
+
+    // 1. Alpha-equivalent Einstein contractions: sum_i sum_j (A[i,j] * B[j,k]) == sum_p sum_q (A[p,q] * B[q,k])
+    var a1 = try seg.add(.{ .op = 1, .direct_slots = &.{ s_i, s_j } });
+    defer a1.deinit(testing.allocator);
+    var b1 = try seg.add(.{ .op = 2, .direct_slots = &.{ s_j, s_k } });
+    defer b1.deinit(testing.allocator);
+    var mul1 = try seg.add(.{ .op = 3, .children = &.{ a1, b1 } });
+    defer mul1.deinit(testing.allocator);
+    var sum1 = try seg.add(.{ .op = 4, .binders = &.{ s_i, s_j }, .children = &.{mul1} });
+    defer sum1.deinit(testing.allocator);
+
+    var a2 = try seg.add(.{ .op = 1, .direct_slots = &.{ s_p, s_q } });
+    defer a2.deinit(testing.allocator);
+    var b2 = try seg.add(.{ .op = 2, .direct_slots = &.{ s_q, s_k } });
+    defer b2.deinit(testing.allocator);
+    var mul2 = try seg.add(.{ .op = 3, .children = &.{ a2, b2 } });
+    defer mul2.deinit(testing.allocator);
+    var sum2 = try seg.add(.{ .op = 4, .binders = &.{ s_p, s_q }, .children = &.{mul2} });
+    defer sum2.deinit(testing.allocator);
+
+    // 2. Non-trivial SymmetryGroup via commutativity: sym(x, y) == sym(y, x)!
+    const sx = Slot.fromIndex(30);
+    const sy = Slot.fromIndex(31);
+    var sym_xy = try seg.add(.{ .op = 9, .direct_slots = &.{ sx, sy } });
+    defer sym_xy.deinit(testing.allocator);
+    var sym_yx = try seg.add(.{ .op = 9, .direct_slots = &.{ sy, sx } });
+    defer sym_yx.deinit(testing.allocator);
+    _ = try seg.unionApplied(sym_xy, sym_yx);
+    _ = try seg.rebuild();
+
+    const orig_stats = seg.stats();
+    try testing.expect(orig_stats.non_trivial_symmetry_classes >= 1);
+    try testing.expect(orig_stats.total_symmetry_elements >= 2);
+    try testing.expect(try seg.areEquiv(sum1, sum2));
+    try testing.expect(try seg.areEquiv(sym_xy, sym_yx));
+
+    // Save deterministic EGRPH02 snapshot!
+    const bytes = try eg.saveSlottedSnapshot(testing.allocator, &seg);
+    defer testing.allocator.free(bytes);
+
+    const hdr = try eg.verifySlottedSnapshot(bytes);
+    try testing.expectEqual(@as(u32, 2), hdr.version);
+    try testing.expectEqual(@as(u32, @intCast(orig_stats.live_classes)), hdr.live_classes);
+    try testing.expectEqual(@as(u32, @intCast(orig_stats.total_nodes)), hdr.total_nodes);
+
+    const any_hdr = try eg.verifyAnySnapshot(bytes);
+    try testing.expect(any_hdr == .slotted_v2);
+
+    // Restore and verify bit-exact alpha-equivalence & SymmetryGroup automorphisms!
+    var restored = try eg.loadSlottedSnapshot(testing.allocator, bytes);
+    defer restored.deinit();
+
+    const rest_stats = restored.stats();
+    try testing.expectEqual(orig_stats.live_classes, rest_stats.live_classes);
+    try testing.expectEqual(orig_stats.total_nodes, rest_stats.total_nodes);
+    try testing.expectEqual(orig_stats.non_trivial_symmetry_classes, rest_stats.non_trivial_symmetry_classes);
+    try testing.expectEqual(orig_stats.total_symmetry_elements, rest_stats.total_symmetry_elements);
+    try testing.expect(try restored.areEquiv(sum1, sum2));
+    try testing.expect(try restored.areEquiv(sym_xy, sym_yx));
+
+    // Adding a freshly renamed contraction hits the restored hashcons in O(1) without creating a new class!
+    const s_r = restored.freshSlot();
+    const s_t = restored.freshSlot();
+    var a3 = try restored.add(.{ .op = 1, .direct_slots = &.{ s_r, s_t } });
+    defer a3.deinit(testing.allocator);
+    var b3 = try restored.add(.{ .op = 2, .direct_slots = &.{ s_t, s_k } });
+    defer b3.deinit(testing.allocator);
+    var mul3 = try restored.add(.{ .op = 3, .children = &.{ a3, b3 } });
+    defer mul3.deinit(testing.allocator);
+    var sum3 = try restored.add(.{ .op = 4, .binders = &.{ s_r, s_t }, .children = &.{mul3} });
+    defer sum3.deinit(testing.allocator);
+    try testing.expect(try restored.areEquiv(sum1, sum3));
+    try testing.expectEqual(orig_stats.live_classes, restored.liveClassCount());
+
+    // Tamper rejection: 1-bit flip -> ChecksumMismatch, bad magic -> InvalidMagic, truncated -> TruncatedSnapshot!
+    const tampered = try testing.allocator.dupe(u8, bytes);
+    defer testing.allocator.free(tampered);
+    tampered[tampered.len / 2] ^= 0x01;
+    try testing.expectError(error.ChecksumMismatch, eg.verifySlottedSnapshot(tampered));
+    try testing.expectError(error.ChecksumMismatch, eg.loadSlottedSnapshot(testing.allocator, tampered));
+
+    tampered[0] = 'X';
+    try testing.expectError(error.InvalidMagic, eg.verifySlottedSnapshot(tampered));
+    try testing.expectError(error.InvalidMagic, eg.verifyAnySnapshot(tampered));
+    try testing.expectError(error.TruncatedSnapshot, eg.verifySlottedSnapshot(bytes[0..16]));
+}
+
+fn oomScenarioG12SlottedSnapshot(allocator: Allocator) !void {
+    var seg = eg.SlottedEGraph.init(allocator);
+    defer seg.deinit();
+    const s0 = eg.Slot.fromIndex(1);
+    const s1 = eg.Slot.fromIndex(2);
+    var x = try seg.add(.{ .op = 1, .direct_slots = &.{ s0, s1 } });
+    defer x.deinit(allocator);
+    var y = try seg.add(.{ .op = 1, .direct_slots = &.{ s1, s0 } });
+    defer y.deinit(allocator);
+    _ = try seg.unionApplied(x, y);
+    _ = try seg.rebuild();
+
+    const bytes = try eg.saveSlottedSnapshot(allocator, &seg);
+    defer allocator.free(bytes);
+    var restored = try eg.loadSlottedSnapshot(allocator, bytes);
+    defer restored.deinit();
+    try testing.expect(try restored.areEquiv(x, y));
+}
+
+test "OOM safety: zero leaks in G12 Slotted E-Graph Binary Snapshot (EGRPH02)" {
+    try testing.checkAllAllocationFailures(testing.allocator, oomScenarioG12SlottedSnapshot, .{});
+}
+
+test "G12 Parallel Treewidth Bag DP: 256L/512L deep multi-branch IR & bit-exact 1T == 4T == 8T determinism" {
+    const BranchOp = union(enum) {
+        inp: u16,
+        shared_proj: [2]Id,
+        alt_a: [2]Id,
+        alt_b: [2]Id,
+        branch_l: [1]Id,
+        branch_r: [1]Id,
+        join_step: [2]Id,
+        pub fn children(self: *const @This()) []const Id {
+            return switch (self.*) {
+                .inp => &.{},
+                .shared_proj, .alt_a, .alt_b, .join_step => |*c| c,
+                .branch_l, .branch_r => |*c| c,
+            };
+        }
+        pub fn childrenMut(self: *@This()) []Id {
+            return switch (self.*) {
+                .inp => &.{},
+                .shared_proj, .alt_a, .alt_b, .join_step => |*c| c,
+                .branch_l, .branch_r => |*c| c,
+            };
+        }
+    };
+    const BranchCost = struct {
+        pub const Cost = f64;
+        pub fn nodeCost(_: *const @This(), n: *const BranchOp) f64 {
+            return switch (n.*) {
+                .inp => 0.0,
+                .shared_proj => 6.0,
+                .alt_a, .alt_b => 5.0,
+                .branch_l, .branch_r => 2.0,
+                .join_step => 3.0,
+            };
+        }
+    };
+    const cf = BranchCost{};
+
+    const pool4 = try eg.parallel.ParallelPool.init(testing.allocator, 4);
+    defer pool4.deinit();
+    const pool8 = try eg.parallel.ParallelPool.init(testing.allocator, 8);
+    defer pool8.deinit();
+
+    // 4 parallel branches x 64L = 256L, and 4 parallel branches x 128L = 512L!
+    for ([_]usize{ 64, 128 }) |per_branch| {
+        const n_branches: usize = 4;
+        const total_layers = n_branches * per_branch;
+        var g = EGraph(BranchOp, NoAnalysis).init(testing.allocator);
+        defer g.deinit();
+
+        var roots: [n_branches]Id = undefined;
+        for (0..n_branches) |br| {
+            var h = try g.add(.{ .inp = @intCast(br * 1000) });
+            for (0..per_branch) |layer| {
+                const w = try g.add(.{ .inp = @intCast(br * 1000 + layer + 1) });
+                const sp = try g.add(.{ .shared_proj = .{ h, w } });
+                const aa = try g.add(.{ .alt_a = .{ h, w } });
+                const ab = try g.add(.{ .alt_b = .{ h, w } });
+                const bl_s = try g.add(.{ .branch_l = .{sp} });
+                const bl_a = try g.add(.{ .branch_l = .{aa} });
+                _ = try g.union_(bl_s, bl_a);
+                const br_s = try g.add(.{ .branch_r = .{sp} });
+                const br_b = try g.add(.{ .branch_r = .{ab} });
+                _ = try g.union_(br_s, br_b);
+                h = try g.add(.{ .join_step = .{ bl_s, br_s } });
+            }
+            roots[br] = h;
+        }
+        _ = try g.rebuild();
+
+        var r1 = try eg.extractTreewidthOptimal(BranchOp, NoAnalysis, BranchCost, testing.allocator, &g, &cf, &roots, .{});
+        defer r1.deinit(testing.allocator);
+        var r4 = try eg.extractTreewidthOptimalParallel(BranchOp, NoAnalysis, BranchCost, testing.allocator, &g, &cf, &roots, pool4, .{});
+        defer r4.deinit(testing.allocator);
+        var r8 = try eg.extractTreewidthOptimalParallel(BranchOp, NoAnalysis, BranchCost, testing.allocator, &g, &cf, &roots, pool8, .{});
+        defer r8.deinit(testing.allocator);
+
+        const expected = @as(f64, @floatFromInt(total_layers)) * 13.0;
+        try testing.expect(r1.is_exact and r4.is_exact and r8.is_exact);
+        try testing.expectApproxEqAbs(expected, r1.cost, 1e-6);
+        // Bit-exact `1T == 4T == 8T` determinism!
+        try testing.expectEqual(r1.cost, r4.cost);
+        try testing.expectEqual(r1.cost, r8.cost);
+        try testing.expectEqual(r1.treewidth, r4.treewidth);
+        try testing.expectEqual(r1.treewidth, r8.treewidth);
+        try testing.expectEqual(r1.bags_processed, r4.bags_processed);
+        try testing.expectEqual(r1.bags_processed, r8.bags_processed);
+        try testing.expectEqual(r1.max_bag_states, r4.max_bag_states);
+        try testing.expectEqual(r1.max_bag_states, r8.max_bag_states);
+        try testing.expectEqual(r1.shared_classes, r4.shared_classes);
+        try testing.expectEqual(r1.shared_classes, r8.shared_classes);
+        try testing.expectEqual(r1.dag.nodes.items.len, r4.dag.nodes.items.len);
+        try testing.expectEqual(r1.dag.nodes.items.len, r8.dag.nodes.items.len);
+    }
+}
+
+fn oomScenarioG12ParallelTreewidth(allocator: Allocator) !void {
+    const Op = union(enum) {
+        inp: u8,
+        sh: [2]Id,
+        alt_a: [2]Id,
+        alt_b: [2]Id,
+        l: [1]Id,
+        r: [1]Id,
+        j: [2]Id,
+        pub fn children(self: *const @This()) []const Id {
+            return switch (self.*) {
+                .inp => &.{},
+                .sh, .alt_a, .alt_b, .j => |*c| c,
+                .l, .r => |*c| c,
+            };
+        }
+        pub fn childrenMut(self: *@This()) []Id {
+            return switch (self.*) {
+                .inp => &.{},
+                .sh, .alt_a, .alt_b, .j => |*c| c,
+                .l, .r => |*c| c,
+            };
+        }
+    };
+    const CF = struct {
+        pub const Cost = f64;
+        pub fn nodeCost(_: *const @This(), n: *const Op) f64 {
+            return switch (n.*) {
+                .inp => 0.0,
+                .sh => 6.0,
+                .alt_a, .alt_b => 5.0,
+                .l, .r => 2.0,
+                .j => 3.0,
+            };
+        }
+    };
+    const pool = try eg.parallel.ParallelPool.init(allocator, 1);
+    defer pool.deinit();
+
+    var g = EGraph(Op, NoAnalysis).init(allocator);
+    defer g.deinit();
+    var rts: [4]Id = undefined;
+    for (0..4) |b| {
+        const x = try g.add(.{ .inp = @intCast(b * 2) });
+        const w = try g.add(.{ .inp = @intCast(b * 2 + 1) });
+        const s = try g.add(.{ .sh = .{ x, w } });
+        const a = try g.add(.{ .alt_a = .{ x, w } });
+        const c = try g.add(.{ .alt_b = .{ x, w } });
+        const l1 = try g.add(.{ .l = .{s} });
+        const l2 = try g.add(.{ .l = .{a} });
+        _ = try g.union_(l1, l2);
+        const r1 = try g.add(.{ .r = .{s} });
+        const r2 = try g.add(.{ .r = .{c} });
+        _ = try g.union_(r1, r2);
+        rts[b] = try g.add(.{ .j = .{ l1, r1 } });
+    }
+    _ = try g.rebuild();
+    const cf = CF{};
+    var res = try eg.extractTreewidthOptimalParallel(Op, NoAnalysis, CF, allocator, &g, &cf, &rts, pool, .{});
+    defer res.deinit(allocator);
+    try testing.expectApproxEqAbs(@as(f64, 52.0), res.cost, 1e-6);
+}
+
+test "OOM safety: zero leaks in G12 Parallel Treewidth Bag DP" {
+    // 1. Exhaustive deterministic OOM sweep over ParallelPool + extractTreewidthOptimalParallel
+    try testing.checkAllAllocationFailures(testing.allocator, oomScenarioG12ParallelTreewidth, .{});
+
+    // 2. Multi-threaded (4T) OOM injection sweep verifying zero leaks when worker threads hit OOM!
+    const pool4 = try eg.parallel.ParallelPool.init(testing.allocator, 4);
+    defer pool4.deinit();
+    const Op = union(enum) {
+        inp: u8,
+        sh: [2]Id,
+        alt_a: [2]Id,
+        alt_b: [2]Id,
+        l: [1]Id,
+        r: [1]Id,
+        j: [2]Id,
+        pub fn children(self: *const @This()) []const Id {
+            return switch (self.*) {
+                .inp => &.{},
+                .sh, .alt_a, .alt_b, .j => |*c| c,
+                .l, .r => |*c| c,
+            };
+        }
+        pub fn childrenMut(self: *@This()) []Id {
+            return switch (self.*) {
+                .inp => &.{},
+                .sh, .alt_a, .alt_b, .j => |*c| c,
+                .l, .r => |*c| c,
+            };
+        }
+    };
+    const CF = struct {
+        pub const Cost = f64;
+        pub fn nodeCost(_: *const @This(), n: *const Op) f64 {
+            return switch (n.*) {
+                .inp => 0.0,
+                .sh => 6.0,
+                .alt_a, .alt_b => 5.0,
+                .l, .r => 2.0,
+                .j => 3.0,
+            };
+        }
+    };
+    var g = EGraph(Op, NoAnalysis).init(testing.allocator);
+    defer g.deinit();
+    var rts: [4]Id = undefined;
+    for (0..4) |b| {
+        const x = try g.add(.{ .inp = @intCast(b * 2) });
+        const w = try g.add(.{ .inp = @intCast(b * 2 + 1) });
+        const s = try g.add(.{ .sh = .{ x, w } });
+        const a = try g.add(.{ .alt_a = .{ x, w } });
+        const c = try g.add(.{ .alt_b = .{ x, w } });
+        const l1 = try g.add(.{ .l = .{s} });
+        const l2 = try g.add(.{ .l = .{a} });
+        _ = try g.union_(l1, l2);
+        const r1 = try g.add(.{ .r = .{s} });
+        const r2 = try g.add(.{ .r = .{c} });
+        _ = try g.union_(r1, r2);
+        rts[b] = try g.add(.{ .j = .{ l1, r1 } });
+    }
+    _ = try g.rebuild();
+    const cf = CF{};
+
+    var fail_idx: usize = 0;
+    while (fail_idx < 256) : (fail_idx += 1) {
+        var fa = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_idx });
+        if (eg.extractTreewidthOptimalParallel(Op, NoAnalysis, CF, fa.allocator(), &g, &cf, &rts, pool4, .{})) |res_val| {
+            var r = res_val;
+            defer r.deinit(fa.allocator());
+            try testing.expectApproxEqAbs(@as(f64, 52.0), r.cost, 1e-6);
+            break;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
+}
+
+test "G12 Extended C99 ABI: extract_optimal, extract_multi_budget (3D), extract_treewidth & verify_snapshot" {
+    const c_abi = eg.c_abi;
+    const h = c_abi.egraph_new() orelse return error.OutOfMemory;
+    defer c_abi.egraph_free(h);
+
+    // 4-stage pipeline with ops: 0=inp, 1=fast_smem, 2=fast_reg, 3=balanced, 4=lite
+    var cur = c_abi.egraph_add_node(h, 0, 0, null, 0);
+    for (0..4) |_| {
+        const ch = [_]u32{cur};
+        const a = c_abi.egraph_add_node(h, 1, 0, &ch, 1);
+        const b = c_abi.egraph_add_node(h, 2, 0, &ch, 1);
+        const c = c_abi.egraph_add_node(h, 3, 0, &ch, 1);
+        const d = c_abi.egraph_add_node(h, 4, 0, &ch, 1);
+        _ = c_abi.egraph_union(h, a, b);
+        _ = c_abi.egraph_union(h, a, c);
+        _ = c_abi.egraph_union(h, a, d);
+        cur = a;
+    }
+    _ = c_abi.egraph_rebuild(h);
+
+    const roots = [_]u32{cur};
+    const op_costs = [_]f64{ 0.0, 10.0, 11.0, 16.0, 24.0 };
+    const op_resources_3d = [_]f64{
+        0.0, 0.0, 0.0, // op 0
+        96.0, 64.0, 100.0, // op 1
+        32.0, 120.0, 100.0, // op 2
+        40.0, 80.0, 50.0, // op 3
+        16.0, 48.0, 20.0, // op 4
+    };
+
+    // 1. `egraph_extract_optimal` (auto Treewidth DP -> BnB)
+    var opt_res: c_abi.EGraphExtractResult = .{};
+    try testing.expectEqual(c_abi.EGRAPH_OK, c_abi.egraph_extract_optimal(h, &roots, 1, &op_costs, op_costs.len, 10, &opt_res));
+    defer c_abi.egraph_extract_result_free(&opt_res);
+    try testing.expectEqual(@as(c_int, 1), opt_res.is_exact);
+    try testing.expectApproxEqAbs(@as(f64, 40.0), opt_res.total_cost, 1e-6);
+
+    // 2. `egraph_extract_treewidth`
+    var tw_res: c_abi.EGraphTreewidthResult = .{};
+    try testing.expectEqual(c_abi.EGRAPH_OK, c_abi.egraph_extract_treewidth(h, &roots, 1, &op_costs, op_costs.len, 10, &tw_res));
+    defer c_abi.egraph_treewidth_result_free(&tw_res);
+    try testing.expectEqual(@as(c_int, 1), tw_res.is_exact);
+    try testing.expectApproxEqAbs(@as(f64, 40.0), tw_res.total_cost, 1e-6);
+    try testing.expect(tw_res.treewidth <= 2);
+
+    // 3. `egraph_extract_multi_budget` (3D [SMEM, Regs, Scratch] + per-node cap!)
+    const max_total = [_]f64{ 227.0, 300.0, 260.0 };
+    const max_node = [_]f64{ 96.0, 112.0, 100.0 };
+    var mb_res: c_abi.EGraphMultiBudgetResult = .{};
+    try testing.expectEqual(
+        c_abi.EGRAPH_OK,
+        c_abi.egraph_extract_multi_budget(h, &roots, 1, &op_costs, op_costs.len, &op_resources_3d, 3, &max_total, &max_node, &mb_res),
+    );
+    defer c_abi.egraph_multi_budget_result_free(&mb_res);
+    try testing.expectEqual(@as(c_int, 1), mb_res.is_exact);
+    try testing.expectEqual(@as(u8, 3), mb_res.num_dims);
+    try testing.expectApproxEqAbs(@as(f64, 66.0), mb_res.total_cost, 1e-6);
+    try testing.expect(mb_res.resources_used[0] <= 227.0 and mb_res.resources_used[1] <= 300.0 and mb_res.resources_used[2] <= 260.0);
+
+    // Infeasible budget returns `EGRAPH_ERR_INFEASIBLE_BUDGET` (-3)!
+    const impossible = [_]f64{ 500.0, 500.0, 70.0 };
+    var bad_mb: c_abi.EGraphMultiBudgetResult = .{};
+    try testing.expectEqual(
+        c_abi.EGRAPH_ERR_INFEASIBLE_BUDGET,
+        c_abi.egraph_extract_multi_budget(h, &roots, 1, &op_costs, op_costs.len, &op_resources_3d, 3, &impossible, null, &bad_mb),
+    );
+
+    // 4. `egraph_verify_snapshot` (valid EGRPH01 + valid EGRPH02 + tampered rejection!)
+    var snap_ptr: ?[*]u8 = null;
+    var snap_len: usize = 0;
+    try testing.expectEqual(c_abi.EGRAPH_OK, c_abi.egraph_save_snapshot(h, &snap_ptr, &snap_len));
+    defer c_abi.egraph_bytes_free(snap_ptr, snap_len);
+    try testing.expectEqual(c_abi.EGRAPH_OK, c_abi.egraph_verify_snapshot(snap_ptr, snap_len));
+
+    // Tamper 1 byte -> `EGRAPH_ERR_INVALID_SNAPSHOT` (-5)!
+    snap_ptr.?[snap_len / 2] ^= 0xFF;
+    try testing.expectEqual(c_abi.EGRAPH_ERR_INVALID_SNAPSHOT, c_abi.egraph_verify_snapshot(snap_ptr, snap_len));
+
+    // Also accepts valid `EGRPH02` Slotted snapshot!
+    var seg = eg.SlottedEGraph.init(testing.allocator);
+    defer seg.deinit();
+    var sn = try seg.add(.{ .op = 1, .direct_slots = &.{eg.Slot.fromIndex(1)} });
+    defer sn.deinit(testing.allocator);
+    const sbytes = try eg.saveSlottedSnapshot(testing.allocator, &seg);
+    defer testing.allocator.free(sbytes);
+    try testing.expectEqual(c_abi.EGRAPH_OK, c_abi.egraph_verify_snapshot(sbytes.ptr, sbytes.len));
+}
+
+fn oomScenarioG12ExtendedCAbi(allocator: Allocator) !void {
+    const c_abi = eg.c_abi;
+    const h = try c_abi.createHandle(allocator);
+    defer c_abi.destroyHandle(h);
+
+    const x = try h.egraph.add(eg.dsl.DynNode.makeInt(0));
+    const a = try h.egraph.add(eg.dsl.DynNode.makeCtor(1, &.{x}));
+    const b = try h.egraph.add(eg.dsl.DynNode.makeCtor(2, &.{x}));
+    _ = try h.egraph.union_(a, b);
+    _ = try h.egraph.rebuild();
+
+    const rts = [_]u32{@intFromEnum(a)};
+    const costs = [_]f64{ 0.0, 10.0, 18.0 };
+    const res2d = [_]f64{ 0.0, 0.0, 64.0, 96.0, 16.0, 32.0 };
+    const cap = [_]f64{ 32.0, 64.0 };
+
+    var opt = try c_abi.extractOptimalWithAllocator(allocator, h, &rts, &costs, 10);
+    defer c_abi.freeExtractResultWithAllocator(allocator, &opt);
+    try testing.expectApproxEqAbs(@as(f64, 10.0), opt.total_cost, 1e-6);
+
+    var tw = try c_abi.extractTreewidthWithAllocator(allocator, h, &rts, &costs, 10);
+    defer c_abi.freeTreewidthResultWithAllocator(allocator, &tw);
+    try testing.expectApproxEqAbs(@as(f64, 10.0), tw.total_cost, 1e-6);
+
+    var mb = try c_abi.extractMultiBudgetWithAllocator(allocator, h, &rts, &costs, &res2d, 2, &cap, null);
+    defer c_abi.freeMultiBudgetResultWithAllocator(allocator, &mb);
+    try testing.expectApproxEqAbs(@as(f64, 18.0), mb.total_cost, 1e-6);
+}
+
+test "OOM safety: zero leaks in G12 Extended C-ABI (extract_optimal, multi_budget, treewidth)" {
+    try testing.checkAllAllocationFailures(testing.allocator, oomScenarioG12ExtendedCAbi, .{});
+}
