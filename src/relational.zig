@@ -118,6 +118,12 @@ pub const MergePolicy = union(enum) {
     min,
     /// Semilattice maximum (`@max(old, new)`).
     max,
+    /// Saturating addition lattice (`old +| new`).
+    sum_sat,
+    /// Bitwise-OR monotone bitset join (`old | new`).
+    bit_or,
+    /// Bitwise-AND monotone bitset meet (`old & new`).
+    bit_and,
     /// Congruence closure: unions `old` and `new` in `RelUnionFind` and keeps canonical root.
     union_val,
     /// Arbitrary user-defined lattice merge function.
@@ -462,6 +468,9 @@ pub const Relation = struct {
                         .keep_old => old_v,
                         .min => @min(old_v, new_v),
                         .max => @max(old_v, new_v),
+                        .sum_sat => old_v +| new_v,
+                        .bit_or => old_v | new_v,
+                        .bit_and => old_v & new_v,
                         .union_val => blk: {
                             _ = try uf.union_(allocator, old_v, new_v);
                             break :blk uf.findMut(old_v);
@@ -850,9 +859,18 @@ pub const Filter = struct {
     rhs_var: u8,
 };
 
+/// Negated anti-join atom (`not_in`): rejects any match whose bound tuple exists in `table`.
+/// All variables appearing in `terms` must be bound by positive `Query.atoms`.
+pub const NegatedAtom = struct {
+    table: TableId,
+    terms: []const QueryTerm,
+};
+
 pub const Query = struct {
     atoms: []const Atom,
     filters: []const Filter = &.{},
+    /// Optional stratified anti-join negated atoms (`not_in`). Zero cost when empty.
+    not_in: []const NegatedAtom = &.{},
 };
 
 /// Arena-allocated CSR-packed multi-level sorted trie for an atom projected onto
@@ -1066,6 +1084,18 @@ pub const ActionTerm = union(enum) {
     variable: u8,
     constant: Value,
     fresh_id,
+    /// Saturating sum of two bound variables (`bindings[v0] +| bindings[v1]`, e.g. shortest path!).
+    add_vars: [2]u8,
+    /// Saturating sum of a bound variable and constant (`bindings[v] +| delta`).
+    add_var_const: struct { variable: u8, delta: Value },
+    /// Minimum of two bound variables (`@min(bindings[v0], bindings[v1])`).
+    min_vars: [2]u8,
+    /// Maximum of two bound variables (`@max(bindings[v0], bindings[v1])`).
+    max_vars: [2]u8,
+    /// Bitwise OR of two bound variables (`bindings[v0] | bindings[v1]`).
+    bit_or_vars: [2]u8,
+    /// Bitwise AND of two bound variables (`bindings[v0] & bindings[v1]`).
+    bit_and_vars: [2]u8,
 };
 
 pub const RuleAction = union(enum) {
@@ -1101,6 +1131,20 @@ pub const RunStats = struct {
     iterations: usize = 0,
     saturated: bool = false,
     total_matches: usize = 0,
+};
+
+pub const StratificationError = Allocator.Error || error{
+    /// Rule set contains a negative dependency cycle (not stratifiable).
+    NegativeCycle,
+    /// A negated `not_in` atom references a variable not bound by any positive atom.
+    UnboundNegatedVar,
+};
+
+pub const StratifiedStats = struct {
+    strata: usize = 0,
+    total_iterations: usize = 0,
+    total_matches: usize = 0,
+    saturated: bool = false,
 };
 
 /// Multi-relation Relational E-Graph & Semi-Naive Free-Join (WCOJ) Database.
@@ -1525,6 +1569,30 @@ pub const Database = struct {
             }
         }
 
+        // Precompute which negated anti-join atoms (`not_in`) activate at each join depth `d`!
+        // Ground-only negated atoms (0 variables) are checked immediately up front in O(1).
+        var neg_at_depth: [max_vars]std.ArrayList(u16) = [_]std.ArrayList(u16){.empty} ** max_vars;
+        for (q.not_in, 0..) |neg, ni| {
+            var max_d: usize = 0;
+            var has_var = false;
+            for (neg.terms) |t| {
+                switch (t) {
+                    .variable => |v| {
+                        has_var = true;
+                        const rk = var_rank[v];
+                        if (rk > max_d) max_d = rk;
+                    },
+                    .constant => {},
+                }
+            }
+            if (!has_var) {
+                var ground_b: [max_vars]Value = [_]Value{0} ** max_vars;
+                if (negatedAtomMatched(self, neg, &ground_b)) return;
+            } else if (max_d < num_vars) {
+                try neg_at_depth[max_d].append(arena, @intCast(ni));
+            }
+        }
+
         // Precompute which trie atoms participate at each join depth `d`.
         var atoms_at_depth: [max_vars]std.ArrayList(u16) = [_]std.ArrayList(u16){.empty} ** max_vars;
         var probes_at_depth: [max_vars]std.ArrayList(u16) = [_]std.ArrayList(u16){.empty} ** max_vars;
@@ -1554,6 +1622,7 @@ pub const Database = struct {
             atoms_at_depth: *const [max_vars]std.ArrayList(u16),
             probes_at_depth: *const [max_vars]std.ArrayList(u16),
             filters_at_depth: *const [max_vars]std.ArrayList(Filter),
+            neg_at_depth: *const [max_vars]std.ArrayList(u16),
             bindings: *[max_vars]Value,
             cursors: []u32,
             ctx: @TypeOf(ctx),
@@ -1581,6 +1650,9 @@ pub const Database = struct {
                         };
                     }
                     if (rel.lookupActiveKey(key_buf[0..rel.spec.n_keys]) == null) return false;
+                }
+                for (ex.neg_at_depth[depth].items) |ni| {
+                    if (negatedAtomMatched(ex.db, ex.q.not_in[ni], ex.bindings)) return false;
                 }
                 return true;
             }
@@ -1793,6 +1865,7 @@ pub const Database = struct {
                         atoms_at_depth: *const [max_vars]std.ArrayList(u16),
                         probes_at_depth: *const [max_vars]std.ArrayList(u16),
                         filters_at_depth: *const [max_vars]std.ArrayList(Filter),
+                        neg_at_depth: *const [max_vars]std.ArrayList(u16),
                         part0: []const u16,
                         drv_idx: usize,
                         drv_ai: u16,
@@ -1822,6 +1895,7 @@ pub const Database = struct {
                                 atoms_at_depth: *const [max_vars]std.ArrayList(u16),
                                 probes_at_depth: *const [max_vars]std.ArrayList(u16),
                                 filters_at_depth: *const [max_vars]std.ArrayList(Filter),
+                                neg_at_depth: *const [max_vars]std.ArrayList(u16),
                                 bindings: *[max_vars]Value,
                                 cursors: []u32,
                                 ctx: *CollectCtx,
@@ -1849,6 +1923,9 @@ pub const Database = struct {
                                             };
                                         }
                                         if (rel.lookupActiveKey(key_buf[0..rel.spec.n_keys]) == null) return false;
+                                    }
+                                    for (ex.neg_at_depth[depth].items) |ni| {
+                                        if (negatedAtomMatched(ex.db, ex.q.not_in[ni], ex.bindings)) return false;
                                     }
                                     return true;
                                 }
@@ -1994,6 +2071,7 @@ pub const Database = struct {
                                     .atoms_at_depth = pe.atoms_at_depth,
                                     .probes_at_depth = pe.probes_at_depth,
                                     .filters_at_depth = pe.filters_at_depth,
+                                    .neg_at_depth = pe.neg_at_depth,
                                     .bindings = &local_bindings,
                                     .cursors = local_cursors,
                                     .ctx = &cctx,
@@ -2038,6 +2116,7 @@ pub const Database = struct {
                         .atoms_at_depth = &atoms_at_depth,
                         .probes_at_depth = &probes_at_depth,
                         .filters_at_depth = &filters_at_depth,
+                        .neg_at_depth = &neg_at_depth,
                         .part0 = part0,
                         .drv_idx = drv_idx,
                         .drv_ai = drv_ai,
@@ -2078,11 +2157,43 @@ pub const Database = struct {
             .atoms_at_depth = &atoms_at_depth,
             .probes_at_depth = &probes_at_depth,
             .filters_at_depth = &filters_at_depth,
+            .neg_at_depth = &neg_at_depth,
             .bindings = &bindings,
             .cursors = cursors,
             .ctx = ctx,
         };
         try executor.run(0);
+    }
+
+    inline fn negatedAtomMatched(db: *const Database, neg: NegatedAtom, bindings: *const [max_vars]Value) bool {
+        const rel = db.getTable(neg.table);
+        var vals: [max_arity]Value = undefined;
+        for (neg.terms, 0..) |t, ci| {
+            vals[ci] = switch (t) {
+                .variable => |v| bindings[v],
+                .constant => |cv| cv,
+            };
+        }
+        const row = rel.lookupKey(vals[0..rel.spec.n_keys]) orelse return false;
+        if (rel.spec.n_keys == rel.spec.arity) return true;
+        for (rel.spec.n_keys..rel.spec.arity) |c| {
+            if (rel.cols[c].items[row] != vals[c]) return false;
+        }
+        return true;
+    }
+
+    inline fn evalActionTerm(db: *Database, arg: ActionTerm, bindings: []const Value) Allocator.Error!Value {
+        return switch (arg) {
+            .variable => |v| bindings[v],
+            .constant => |cv| cv,
+            .fresh_id => try db.makeId(),
+            .add_vars => |pair| bindings[pair[0]] +| bindings[pair[1]],
+            .add_var_const => |ac| bindings[ac.variable] +| ac.delta,
+            .min_vars => |pair| @min(bindings[pair[0]], bindings[pair[1]]),
+            .max_vars => |pair| @max(bindings[pair[0]], bindings[pair[1]]),
+            .bit_or_vars => |pair| bindings[pair[0]] | bindings[pair[1]],
+            .bit_and_vars => |pair| bindings[pair[0]] & bindings[pair[1]],
+        };
     }
 
     /// Runs a set of relational rules to fixpoint using automatic **semi-naive
@@ -2094,6 +2205,171 @@ pub const Database = struct {
         max_iters: usize,
     ) Allocator.Error!RunStats {
         return self.runRulesWithPool(rules, max_iters, null);
+    }
+
+    /// Evaluates a Datalog / Relational E-Graph rule set containing stratified negation
+    /// (`Query.not_in`) and monotone lattice merges (`min`, `max`, `sum_sat`, `bit_or`,
+    /// `bit_and`, `union_val`, `custom`):
+    /// 1. Statically verifies safety (every variable in `not_in` is bound by a positive atom,
+    ///    otherwise returns `error.UnboundNegatedVar`).
+    /// 2. Computes exact dependency strata via Bellman-Ford and rejects any negative
+    ///    dependency cycle with `error.NegativeCycle`.
+    /// 3. Runs each stratum `0..max_stratum` to semi-naive fixpoint in topological order so
+    ///    every negated relation is 100% finalized before any higher stratum queries it!
+    pub fn runStratified(
+        self: *Database,
+        rules: []const RelationalRule,
+        max_iters_per_stratum: usize,
+    ) StratificationError!StratifiedStats {
+        return self.runStratifiedWithPool(rules, max_iters_per_stratum, null);
+    }
+
+    /// Multi-threaded stratified semi-naive fixpoint evaluation across `num_threads` workers.
+    pub fn runStratifiedParallel(
+        self: *Database,
+        rules: []const RelationalRule,
+        max_iters_per_stratum: usize,
+        num_threads: usize,
+    ) !StratifiedStats {
+        if (num_threads <= 1) {
+            return self.runStratifiedWithPool(rules, max_iters_per_stratum, null);
+        }
+        const pool = try ParallelPool.init(self.allocator, num_threads);
+        defer pool.deinit();
+        return self.runStratifiedWithPool(rules, max_iters_per_stratum, pool);
+    }
+
+    fn runStratifiedWithPool(
+        self: *Database,
+        rules: []const RelationalRule,
+        max_iters_per_stratum: usize,
+        pool: ?*ParallelPool,
+    ) StratificationError!StratifiedStats {
+        const n_tables = self.tables.items.len;
+        if (rules.len == 0 or n_tables == 0) {
+            return .{ .strata = 0, .total_iterations = 0, .total_matches = 0, .saturated = true };
+        }
+
+        // 1. Safety check: every variable in every `not_in` atom must be bound by a positive atom!
+        for (rules) |rule| {
+            if (rule.query.not_in.len == 0) continue;
+            var bound: [max_vars]bool = [_]bool{false} ** max_vars;
+            for (rule.query.atoms) |atom| {
+                for (atom.terms) |t| {
+                    if (t == .variable) bound[t.variable] = true;
+                }
+            }
+            for (rule.query.not_in) |neg| {
+                for (neg.terms) |t| {
+                    if (t == .variable and !bound[t.variable]) return error.UnboundNegatedVar;
+                }
+            }
+        }
+
+        // 2. Bellman-Ford stratification over table dependency graph:
+        //    positive dep (body -> head): stratum[head] >= stratum[body]
+        //    negative dep (not_in -> head): stratum[head] >= stratum[not_in] + 1
+        //    If any stratum exceeds `n_tables - 1`, a negative cycle exists!
+        const table_stratum = try self.allocator.alloc(usize, n_tables);
+        defer self.allocator.free(table_stratum);
+        @memset(table_stratum, 0);
+
+        var max_stratum: usize = 0;
+        var changed = true;
+        while (changed) {
+            changed = false;
+            for (rules) |rule| {
+                // Collect head tables written by this rule's actions.
+                for (rule.actions) |act| {
+                    const head_tbl: ?TableId = switch (act) {
+                        .insert => |ins| ins.table,
+                        .delete => |del| del.table,
+                        .subsume => |sub| sub.table,
+                        .union_vars, .custom => null,
+                    };
+                    const h = (head_tbl orelse continue).index();
+                    for (rule.query.atoms) |atom| {
+                        const b = atom.table.index();
+                        if (table_stratum[b] > table_stratum[h]) {
+                            table_stratum[h] = table_stratum[b];
+                            if (table_stratum[h] > max_stratum) max_stratum = table_stratum[h];
+                            changed = true;
+                        }
+                    }
+                    for (rule.query.not_in) |neg| {
+                        const nb = neg.table.index();
+                        const req = table_stratum[nb] + 1;
+                        if (req >= n_tables) return error.NegativeCycle;
+                        if (req > table_stratum[h]) {
+                            table_stratum[h] = req;
+                            if (req > max_stratum) max_stratum = req;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Assign each rule to the maximum stratum of its head tables (or max body/neg stratum for custom rules).
+        const rule_stratum = try self.allocator.alloc(usize, rules.len);
+        defer self.allocator.free(rule_stratum);
+        for (rules, 0..) |rule, ri| {
+            var s: usize = 0;
+            for (rule.actions) |act| {
+                const ht: ?TableId = switch (act) {
+                    .insert => |ins| ins.table,
+                    .delete => |del| del.table,
+                    .subsume => |sub| sub.table,
+                    .union_vars, .custom => null,
+                };
+                if (ht) |t| s = @max(s, table_stratum[t.index()]);
+            }
+            for (rule.query.not_in) |neg| {
+                s = @max(s, table_stratum[neg.table.index()] + 1);
+            }
+            rule_stratum[ri] = s;
+            if (s > max_stratum) max_stratum = s;
+        }
+
+        // 3. Execute each stratum `0 ..= max_stratum` to exact semi-naive fixpoint!
+        var stratum_rules: std.ArrayList(RelationalRule) = .empty;
+        defer stratum_rules.deinit(self.allocator);
+
+        _ = try self.rebuild();
+        if (self.epoch == 0) try self.advanceEpoch();
+
+        var total = StratifiedStats{
+            .strata = max_stratum + 1,
+            .saturated = true,
+        };
+
+        for (0..max_stratum + 1) |s| {
+            stratum_rules.clearRetainingCapacity();
+            for (rules, 0..) |rule, ri| {
+                if (rule_stratum[ri] == s) {
+                    try stratum_rules.append(self.allocator, rule);
+                }
+            }
+            if (stratum_rules.items.len == 0) continue;
+
+            // First iteration of a new stratum sees ALL tuples from earlier strata (`prev_ep = 0`)!
+            var prev_ep: usize = 0;
+            var iter: usize = 0;
+            var stratum_sat = false;
+            while (iter < max_iters_per_stratum) : (iter += 1) {
+                const cur_ep_before = self.epoch;
+                const mutated = try self.stepRulesetOnce(stratum_rules.items, prev_ep, &total.total_matches, pool);
+                total.total_iterations += 1;
+                prev_ep = cur_ep_before;
+                if (!mutated) {
+                    stratum_sat = true;
+                    break;
+                }
+            }
+            if (!stratum_sat) total.saturated = false;
+        }
+
+        return total;
     }
 
     /// Naive (full-relation every iteration, no delta partitioning) fixpoint evaluator.
@@ -2180,11 +2456,7 @@ pub const Database = struct {
                 .insert => |ins| {
                     var row: [max_arity]Value = undefined;
                     for (ins.args, 0..) |arg, idx| {
-                        row[idx] = switch (arg) {
-                            .variable => |v| bindings[v],
-                            .constant => |cv| cv,
-                            .fresh_id => try c.db.makeId(),
-                        };
+                        row[idx] = try evalActionTerm(c.db, arg, bindings);
                     }
                     try c.db.staged_inserts.append(c.db.allocator, .{
                         .table = ins.table,
@@ -2195,11 +2467,7 @@ pub const Database = struct {
                 .delete => |del| {
                     var keys: [max_arity]Value = undefined;
                     for (del.keys, 0..) |arg, idx| {
-                        keys[idx] = switch (arg) {
-                            .variable => |v| bindings[v],
-                            .constant => |cv| cv,
-                            .fresh_id => unreachable,
-                        };
+                        keys[idx] = try evalActionTerm(c.db, arg, bindings);
                     }
                     try c.db.staged_deletes.append(c.db.allocator, .{
                         .table = del.table,
@@ -2210,11 +2478,7 @@ pub const Database = struct {
                 .subsume => |sub| {
                     var keys: [max_arity]Value = undefined;
                     for (sub.keys, 0..) |arg, idx| {
-                        keys[idx] = switch (arg) {
-                            .variable => |v| bindings[v],
-                            .constant => |cv| cv,
-                            .fresh_id => unreachable,
-                        };
+                        keys[idx] = try evalActionTerm(c.db, arg, bindings);
                     }
                     try c.db.staged_subsumes.append(c.db.allocator, .{
                         .table = sub.table,
@@ -2310,6 +2574,7 @@ pub const Database = struct {
                 const subq = Query{
                     .atoms = atom_buf[0..m],
                     .filters = rule.query.filters,
+                    .not_in = rule.query.not_in,
                 };
                 _ = self.query_arena.reset(.retain_capacity);
                 try self.queryFreeJoinWithArena(self.query_arena.allocator(), subq, &stage_ctx, stageRuleActions, pool);

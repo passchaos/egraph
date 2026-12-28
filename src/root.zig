@@ -18,6 +18,7 @@ pub const serialize = @import("serialize.zig");
 pub const schedule = @import("schedule.zig");
 pub const semi_naive = @import("semi_naive.zig");
 pub const colored = @import("colored.zig");
+pub const snapshot = @import("snapshot.zig");
 
 pub const Justification = explain.Justification;
 pub const ProofStep = explain.ProofStep;
@@ -89,6 +90,12 @@ pub const TrieCache = semi_naive.TrieCache;
 pub const ColorId = colored.ColorId;
 pub const Assumption = colored.Assumption;
 pub const ColoredEGraph = colored.ColoredEGraph;
+
+pub const SnapshotError = snapshot.SnapshotError;
+pub const SnapshotHeader = snapshot.SnapshotHeader;
+pub const verifySnapshot = snapshot.verifySnapshot;
+pub const saveSnapshot = snapshot.saveSnapshot;
+pub const loadSnapshot = snapshot.loadSnapshot;
 
 test {
     _ = @import("tests.zig");

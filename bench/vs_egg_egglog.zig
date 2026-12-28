@@ -1562,5 +1562,263 @@ pub fn main(init: std.process.Init) !void {
         });
     }
 
+    try out.print("\n--- G8 Stratified Negation, EGRPH01 Binary Snapshots & Lagrangian 32L/48L OptimalDagExtractor ---\n", .{});
+
+    // G8a: Stratified Weighted Shortest-Path (`min` merge) + `not_in` Unreachable Dead-Node Anti-Join
+    {
+        const runs: usize = 5;
+        var total_ns: u64 = 0;
+        var last_dist: usize = 0;
+        var last_dead: usize = 0;
+        var last_iters: usize = 0;
+        for (0..runs) |_| {
+            var db = rel.Database.init(gpa);
+            defer db.deinit();
+
+            const node_tbl = try db.addTable(.{ .name = "node", .arity = 1, .n_keys = 1 });
+            const edge_tbl = try db.addTable(.{ .name = "edge", .arity = 3, .n_keys = 2, .merge = .min });
+            const dist_tbl = try db.addTable(.{ .name = "dist", .arity = 2, .n_keys = 1, .merge = .min });
+            const reach_tbl = try db.addTable(.{ .name = "reach", .arity = 1, .n_keys = 1 });
+            const dead_tbl = try db.addTable(.{ .name = "dead", .arity = 1, .n_keys = 1 });
+
+            // 500 vertices (0..399 connected weighted graph, 400..499 unreachable dead cluster)
+            for (0..500) |v| _ = try db.insert(node_tbl, &.{@intCast(v)});
+            for (0..400) |u| {
+                const v1: rel.Value = @intCast((u + 1) % 400);
+                const v2: rel.Value = @intCast((u + 7) % 400);
+                const v3: rel.Value = @intCast((u + 29) % 400);
+                _ = try db.insert(edge_tbl, &.{ @intCast(u), v1, @intCast(1 + (u % 5)) });
+                _ = try db.insert(edge_tbl, &.{ @intCast(u), v2, @intCast(2 + (u % 7)) });
+                _ = try db.insert(edge_tbl, &.{ @intCast(u), v3, @intCast(3 + (u % 11)) });
+            }
+            _ = try db.insert(dist_tbl, &.{ 0, 0 });
+            _ = try db.rebuild();
+
+            const rules = [_]rel.RelationalRule{
+                .{
+                    .name = "sp-relax",
+                    .query = .{
+                        .atoms = &.{
+                            .{ .table = dist_tbl, .terms = &.{ .{ .variable = 0 }, .{ .variable = 1 } } },
+                            .{ .table = edge_tbl, .terms = &.{ .{ .variable = 0 }, .{ .variable = 2 }, .{ .variable = 3 } } },
+                        },
+                    },
+                    .actions = &.{.{ .insert = .{ .table = dist_tbl, .args = &.{ .{ .variable = 2 }, .{ .add_vars = .{ 1, 3 } } } } }},
+                },
+                .{
+                    .name = "mark-reach",
+                    .query = .{ .atoms = &.{.{ .table = dist_tbl, .terms = &.{ .{ .variable = 0 }, .{ .variable = 1 } } }} },
+                    .actions = &.{.{ .insert = .{ .table = reach_tbl, .args = &.{.{ .variable = 0 }} } }},
+                },
+                .{
+                    .name = "dead-nodes",
+                    .query = .{
+                        .atoms = &.{.{ .table = node_tbl, .terms = &.{.{ .variable = 0 }} }},
+                        .not_in = &.{.{ .table = reach_tbl, .terms = &.{.{ .variable = 0 }} }},
+                    },
+                    .actions = &.{.{ .insert = .{ .table = dead_tbl, .args = &.{.{ .variable = 0 }} } }},
+                },
+            };
+
+            const t0 = Io.Clock.awake.now(io);
+            const st = try db.runStratified(&rules, 64);
+            total_ns += elapsedNs(t0, Io.Clock.awake.now(io));
+            last_dist = db.getTable(dist_tbl).rowCount();
+            last_dead = db.getTable(dead_tbl).rowCount();
+            last_iters = st.total_iterations;
+        }
+        const avg_ms = @as(f64, @floatFromInt(total_ns)) / @as(f64, @floatFromInt(runs)) / 1e6;
+        try out.print("G8a.Stratified SSSP(min)+not_in (500v):   {d:8.3} ms  (dist={}, dead={}, iters={})\n", .{
+            avg_ms, last_dist, last_dead, last_iters,
+        });
+    }
+
+    // G8b: Compiler Register-Interference Anti-Join (`live(b,x), live(b,y), x != y, not_in same_move(x,y)`)
+    {
+        const runs: usize = 5;
+        var total_ns: u64 = 0;
+        var last_interf: usize = 0;
+        for (0..runs) |_| {
+            var db = rel.Database.init(gpa);
+            defer db.deinit();
+
+            const live_tbl = try db.addTable(.{ .name = "live", .arity = 2, .n_keys = 2 });
+            const move_tbl = try db.addTable(.{ .name = "move", .arity = 2, .n_keys = 2 });
+            const interf_tbl = try db.addTable(.{ .name = "interf", .arity = 2, .n_keys = 2 });
+
+            // 80 basic blocks x 16 live regs each, with 120 coalesced move pairs excluded via `not_in`
+            for (0..80) |blk| {
+                for (0..16) |r| {
+                    _ = try db.insert(live_tbl, &.{ @intCast(blk), @intCast((blk * 3 + r) % 96) });
+                }
+            }
+            for (0..120) |m| {
+                const a: rel.Value = @intCast(m % 96);
+                const b: rel.Value = @intCast((m + 1) % 96);
+                _ = try db.insert(move_tbl, &.{ a, b });
+                _ = try db.insert(move_tbl, &.{ b, a });
+            }
+            _ = try db.rebuild();
+
+            const rules = [_]rel.RelationalRule{
+                .{
+                    .name = "interf-antijoin",
+                    .query = .{
+                        .atoms = &.{
+                            .{ .table = live_tbl, .terms = &.{ .{ .variable = 0 }, .{ .variable = 1 } } },
+                            .{ .table = live_tbl, .terms = &.{ .{ .variable = 0 }, .{ .variable = 2 } } },
+                        },
+                        .filters = &.{.{ .op = .neq, .lhs_var = 1, .rhs_var = 2 }},
+                        .not_in = &.{
+                            .{ .table = move_tbl, .terms = &.{ .{ .variable = 1 }, .{ .variable = 2 } } },
+                        },
+                    },
+                    .actions = &.{.{ .insert = .{ .table = interf_tbl, .args = &.{ .{ .variable = 1 }, .{ .variable = 2 } } } }},
+                },
+            };
+
+            const t0 = Io.Clock.awake.now(io);
+            _ = try db.runStratified(&rules, 4);
+            total_ns += elapsedNs(t0, Io.Clock.awake.now(io));
+            last_interf = db.getTable(interf_tbl).rowCount();
+        }
+        const avg_ms = @as(f64, @floatFromInt(total_ns)) / @as(f64, @floatFromInt(runs)) / 1e6;
+        try out.print("G8b.Compiler Liveness Anti-Join (80 blk): {d:8.3} ms  (interference_edges={})\n", .{
+            avg_ms, last_interf,
+        });
+    }
+
+    // G8c: EGRPH01 SHA-256 Binary Snapshot Save / Verify / Zero-Churn Reload (5,000-node compiler e-graph)
+    {
+        var g = EGraph(Math, ConstantFold).init(gpa);
+        defer g.deinit();
+        const x = try g.add(.{ .sym = 'x' });
+        const y = try g.add(.{ .sym = 'y' });
+        var cur = x;
+        for (0..2500) |i| {
+            const k = try g.add(.{ .num = @intCast(i + 1) });
+            cur = try g.add(.{ .add = .{ cur, k } });
+            if (i % 5 == 0) {
+                const alt = try g.add(.{ .add = .{ k, y } });
+                _ = try g.union_(cur, alt);
+            }
+        }
+        _ = try g.rebuild();
+
+        const runs: usize = 30;
+        var save_ns: u64 = 0;
+        var verify_ns: u64 = 0;
+        var load_ns: u64 = 0;
+        var snap_len: usize = 0;
+        for (0..runs) |_| {
+            const t0 = Io.Clock.awake.now(io);
+            const snap = try eg.saveSnapshot(Math, ConstantFold, gpa, &g);
+            const t1 = Io.Clock.awake.now(io);
+            _ = try eg.verifySnapshot(snap);
+            const t2 = Io.Clock.awake.now(io);
+            var reloaded = try eg.loadSnapshot(Math, ConstantFold, gpa, snap);
+            const t3 = Io.Clock.awake.now(io);
+            reloaded.deinit();
+            snap_len = snap.len;
+            gpa.free(snap);
+
+            save_ns += elapsedNs(t0, t1);
+            verify_ns += elapsedNs(t1, t2);
+            load_ns += elapsedNs(t2, t3);
+        }
+        const save_ms = @as(f64, @floatFromInt(save_ns)) / @as(f64, @floatFromInt(runs)) / 1e6;
+        const verify_ms = @as(f64, @floatFromInt(verify_ns)) / @as(f64, @floatFromInt(runs)) / 1e6;
+        const load_ms = @as(f64, @floatFromInt(load_ns)) / @as(f64, @floatFromInt(runs)) / 1e6;
+        try out.print("G8c.EGRPH01 Snapshot (5k nodes, {d:.1} KB):  save={d:.3} ms  sha256={d:.3} ms  load={d:.3} ms\n", .{
+            @as(f64, @floatFromInt(snap_len)) / 1024.0, save_ms, verify_ms, load_ms,
+        });
+    }
+
+    // G8d: Lagrangian LP-Dual OptimalDagExtractor on 32L & 48L Coupled Dense Diamond Multi-Root DAGs
+    {
+        const DenseOp = union(enum) {
+            inp: u16,
+            shared_proj: [2]Id,
+            alt_a: [2]Id,
+            alt_b: [2]Id,
+            branch_l: [1]Id,
+            branch_r: [1]Id,
+            join_step: [2]Id,
+            pub fn children(self: *const @This()) []const Id {
+                return switch (self.*) {
+                    .inp => &.{},
+                    .shared_proj, .alt_a, .alt_b, .join_step => |*c| c,
+                    .branch_l, .branch_r => |*c| c,
+                };
+            }
+            pub fn childrenMut(self: *@This()) []Id {
+                return switch (self.*) {
+                    .inp => &.{},
+                    .shared_proj, .alt_a, .alt_b, .join_step => |*c| c,
+                    .branch_l, .branch_r => |*c| c,
+                };
+            }
+        };
+        const DenseCost = struct {
+            pub const Cost = f64;
+            pub fn nodeCost(_: *const @This(), node: *const DenseOp) f64 {
+                return switch (node.*) {
+                    .inp => 0.0,
+                    .shared_proj => 6.0,
+                    .alt_a, .alt_b => 5.0,
+                    .branch_l, .branch_r => 2.0,
+                    .join_step => 3.0,
+                };
+            }
+        };
+        const cf = DenseCost{};
+
+        for ([_]usize{ 32, 48 }) |n_layers| {
+            var g = EGraph(DenseOp, NoAnalysis).init(gpa);
+            defer g.deinit();
+            var h = try g.add(.{ .inp = 0 });
+            var tap1 = h;
+            var tap2 = h;
+            for (0..n_layers) |layer| {
+                const w = try g.add(.{ .inp = @intCast(layer + 1) });
+                const sp = try g.add(.{ .shared_proj = .{ h, w } });
+                const aa = try g.add(.{ .alt_a = .{ h, w } });
+                const ab = try g.add(.{ .alt_b = .{ h, w } });
+                const bl_s = try g.add(.{ .branch_l = .{sp} });
+                const bl_a = try g.add(.{ .branch_l = .{aa} });
+                _ = try g.union_(bl_s, bl_a);
+                const br_s = try g.add(.{ .branch_r = .{sp} });
+                const br_b = try g.add(.{ .branch_r = .{ab} });
+                _ = try g.union_(br_s, br_b);
+                h = try g.add(.{ .join_step = .{ bl_s, br_s } });
+                if (layer == n_layers / 3) tap1 = h;
+                if (layer == (2 * n_layers) / 3) tap2 = h;
+            }
+            _ = try g.rebuild();
+            const roots = [_]Id{ tap1, tap2, h };
+
+            const runs: usize = 20;
+            var total_ns: u64 = 0;
+            var last_cost: f64 = 0;
+            var last_exact = false;
+            var last_states: usize = 0;
+            var last_shared: usize = 0;
+            for (0..runs) |_| {
+                const t0 = Io.Clock.awake.now(io);
+                var res = try eg.extractMultiRootOptimal(DenseOp, NoAnalysis, DenseCost, gpa, &g, &cf, &roots, .{});
+                total_ns += elapsedNs(t0, Io.Clock.awake.now(io));
+                last_cost = res.cost;
+                last_exact = res.is_exact;
+                last_states = res.states_explored;
+                last_shared = res.shared_classes;
+                res.deinit(gpa);
+            }
+            const avg_ms = @as(f64, @floatFromInt(total_ns)) / @as(f64, @floatFromInt(runs)) / 1e6;
+            try out.print("G8d.{d:2}L Dense Diamond 3-Root (LP-Dual):   {d:8.3} ms  (cost={d:.1}, exact={}, states={}, shared={})\n", .{
+                n_layers, avg_ms, last_cost, last_exact, last_states, last_shared,
+            });
+        }
+    }
+
     try out.flush();
 }

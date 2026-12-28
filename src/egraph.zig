@@ -294,7 +294,8 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
             return &self.node_slabs.items[idx >> slab_shift][idx & slab_mask];
         }
 
-        inline fn originNodeConstPtr(self: *const Self, id: Id) *const Language {
+        /// Returns a const pointer to the canonicalized origin e-node for `id`.
+        pub inline fn originNodeConstPtr(self: *const Self, id: Id) *const Language {
             const idx = id.index();
             return &self.node_slabs.items[idx >> slab_shift][idx & slab_mask];
         }
@@ -518,6 +519,169 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
         /// Returns slice of all live `EClass` structs (aligned with `classIds()`).
         pub inline fn classValues(self: *const Self) []const EClass {
             return self.class_values.items;
+        }
+
+        /// Direct zero-realloc-churn bulk restore used by `snapshot.loadSnapshot`.
+        /// Preserves every `Id` (`0..canon_roots.len`), exact `UnionFind` canonical roots,
+        /// `FlatHashcons`, `parent_pool`, and `Analysis` fixpoint with 100% OOM safety.
+        pub fn restoreFromSnapshot(
+            self: *Self,
+            canon_roots: []const Id,
+            origin_nodes: []const Language,
+            num_classes: usize,
+            has_unions: bool,
+        ) Allocator.Error!void {
+            const num_ids = canon_roots.len;
+            std.debug.assert(num_ids == origin_nodes.len and num_ids > 0);
+
+            // 1. Pre-allocate exact number of slab chunks and copy origin nodes (OOM-safe slab_len).
+            const chunk_len: usize = @as(usize, 1) << slab_shift;
+            const n_chunks = (num_ids + chunk_len - 1) >> slab_shift;
+            try self.node_slabs.ensureTotalCapacity(self.allocator, n_chunks);
+            for (0..n_chunks) |_| {
+                const chunk = try self.allocator.alloc(Language, chunk_len);
+                self.node_slabs.appendAssumeCapacity(chunk);
+            }
+            for (0..num_ids) |i| {
+                const cloned = try lang_mod.cloneNode(Language, origin_nodes[i], self.allocator);
+                self.node_slabs.items[i >> slab_shift][i & slab_mask] = cloned;
+                self.slab_len = i + 1;
+            }
+
+            // 2. Pre-size UnionFind & class_slots (zero reallocs!).
+            if (has_unions) {
+                try self.unionfind.parents.ensureTotalCapacity(self.allocator, num_ids);
+                try self.class_slots.ensureTotalCapacity(self.allocator, num_ids);
+                self.unionfind.parents.items.len = num_ids;
+                self.class_slots.items.len = num_ids;
+                @memcpy(self.unionfind.parents.items, canon_roots);
+                @memset(self.class_slots.items, invalid_slot);
+                self.has_unions = true;
+            }
+
+            // 3. Pre-size dense class arrays & create each canonical EClass in ascending root order.
+            //    Because `r` is the minimum Id in its class, `origin_nodes[r]` has all canonical
+            //    children strictly `< r`, so `Analysis.make` is always well-defined in 1 pass!
+            try self.class_ids.ensureTotalCapacity(self.allocator, num_classes);
+            try self.class_values.ensureTotalCapacity(self.allocator, num_classes);
+
+            for (0..num_ids) |i| {
+                if (canon_roots[i].index() != i) continue;
+                const rid = Id.fromIndex(i);
+                const slot: u32 = @intCast(self.class_ids.items.len);
+                const slab_ptr = self.originNodePtr(rid);
+
+                var data = try analysis_mod.callMake(Analysis, &self.analysis, self, slab_ptr);
+                errdefer analysis_mod.callDeinitData(Analysis, &self.analysis, &data, self.allocator);
+
+                var nl: NodeList = undefined;
+                if (comptime lang_mod.hasCustomDeinit(Language)) {
+                    var ncopy = try lang_mod.cloneNode(Language, slab_ptr.*, self.allocator);
+                    errdefer lang_mod.deinitNode(Language, &ncopy, self.allocator);
+                    nl = .{};
+                    try nl.ensureTotalCapacity(self.allocator, 1);
+                    nl.appendSliceAssumeCapacity(&.{ncopy});
+                } else {
+                    nl = .{
+                        .items = @as([*]Language, @ptrCast(slab_ptr))[0..1],
+                        .capacity = 0,
+                    };
+                }
+
+                self.class_ids.appendAssumeCapacity(rid);
+                self.class_values.appendAssumeCapacity(.{
+                    .id = rid,
+                    .nodes = nl,
+                    .data = data,
+                });
+                if (has_unions) self.class_slots.items[i] = slot;
+                self.total_nodes += 1;
+            }
+
+            // 4. Populate hashcons for root origin nodes, then attach non-root deduplicated nodes!
+            for (0..num_ids) |i| {
+                const pid = Id.fromIndex(i);
+                const cid = canon_roots[i];
+                const slab_ptr = self.originNodePtr(pid);
+                const slot: usize = if (has_unions) self.class_slots.items[cid.index()] else cid.index();
+                const eclass = &self.class_values.items[slot];
+
+                if (cid.index() == i) {
+                    if (self.hashcons.getPtr(slab_ptr.*)) |hv| {
+                        hv.* = cid;
+                    } else {
+                        var hk = try lang_mod.cloneNode(Language, slab_ptr.*, self.allocator);
+                        errdefer lang_mod.deinitNode(Language, &hk, self.allocator);
+                        try self.hashcons.put(self.allocator, hk, cid);
+                    }
+                    try self.linkParentEdgesForRestore(pid, slab_ptr);
+                    continue;
+                }
+
+                // Non-root origin node: deduplicate against existing nodes in `eclass` via hashcons!
+                if (self.hashcons.get(slab_ptr.*)) |existing_cid| {
+                    if (existing_cid == cid) continue;
+                }
+
+                var dup = false;
+                for (eclass.nodes.items) |existing| {
+                    if (lang_mod.eqlNode(Language, existing, slab_ptr.*)) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (dup) continue;
+
+                var ncopy = try lang_mod.cloneNode(Language, slab_ptr.*, self.allocator);
+                errdefer lang_mod.deinitNode(Language, &ncopy, self.allocator);
+                try eclass.nodes.ensureTotalCapacity(self.allocator, eclass.nodes.items.len + 1);
+                eclass.nodes.appendSliceAssumeCapacity(&.{ncopy});
+                self.total_nodes += 1;
+
+                if (self.hashcons.getPtr(slab_ptr.*)) |hv| {
+                    hv.* = cid;
+                } else {
+                    var hk = try lang_mod.cloneNode(Language, slab_ptr.*, self.allocator);
+                    errdefer lang_mod.deinitNode(Language, &hk, self.allocator);
+                    try self.hashcons.put(self.allocator, hk, cid);
+                }
+                try self.linkParentEdgesForRestore(pid, slab_ptr);
+
+                if (Analysis.Data != void) {
+                    const ndata = try analysis_mod.callMake(Analysis, &self.analysis, self, slab_ptr);
+                    const dm = try analysis_mod.callMerge(Analysis, &self.analysis, &eclass.data, ndata);
+                    if (dm.a_changed or dm.b_changed) {
+                        try self.analysis_pending.append(self.allocator, cid);
+                    }
+                }
+            }
+
+            // 5. Propagate any pending Analysis fixpoint updates and confirm clean state.
+            if (self.analysis_pending.items.len > 0) {
+                _ = try self.rebuild();
+            }
+            self.clean = true;
+        }
+
+        fn linkParentEdgesForRestore(self: *Self, pid: Id, node_ptr: *const Language) Allocator.Error!void {
+            const chs = node_ptr.children();
+            for (chs, 0..) |ch, idx| {
+                var dup_ch = false;
+                for (chs[0..idx]) |prev| {
+                    if (prev == ch) {
+                        dup_ch = true;
+                        break;
+                    }
+                }
+                if (dup_ch) continue;
+                const ch_slot: usize = if (self.has_unions) self.class_slots.items[ch.index()] else ch.index();
+                const child_class = &self.class_values.items[ch_slot];
+                const old_head = child_class.parent_head;
+                const p_idx: u32 = @intCast(self.parent_pool.items.len);
+                try self.parent_pool.append(self.allocator, .{ .parent_id = pid, .next = old_head });
+                child_class.parent_head = p_idx;
+                if (old_head == invalid_edge) child_class.parent_tail = p_idx;
+            }
         }
 
         /// Enables and refreshes the op-tag inverted index so E-matching only scans

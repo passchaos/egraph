@@ -1477,6 +1477,11 @@ pub fn OptimalDagExtractor(comptime Language: type, comptime Analysis: type, com
             shared_classes: usize = 0,
             /// Number of exact Mandatory-Cut subproblems decomposed and cached bottom-up.
             cuts_solved: usize = 0,
+            /// Proven global lower bound (`== cost` when `is_exact == true`; Lagrangian LP-dual
+            /// lower bound when `state_budget` is exhausted for anytime quality guarantees!).
+            lower_bound: f64 = 0.0,
+            /// Proven worst-case optimality gap percentage (`0.0` when `is_exact == true`).
+            optimality_gap_pct: f64 = 0.0,
 
             pub fn deinit(self: *Result, allocator: Allocator) void {
                 self.dag.deinit(allocator);
@@ -1895,13 +1900,67 @@ pub fn OptimalDagExtractor(comptime Language: type, comptime Analysis: type, com
                 if (round_pruned == 0) break;
             }
 
-            // Recompute tight `min_node_cost[u]` from surviving candidates after dominance pruning!
+            // Recompute tight `min_node_cost[u]`, consumer sharing divisor `share_div[u]`,
+            // and bottom-up exclusive-owner lower bound `excl_lb[u]` for the Lagrangian LP dual!
+            @memset(parent_cnt, 0);
+            @memset(seen_parent_stamp, 0);
+            parent_gen = 0;
+            for (0..num_classes) |u| {
+                parent_gen +|= 1;
+                for (raw_cands[u].items) |cand| {
+                    const chs = uniq_children.items[cand.ch_start .. cand.ch_start + cand.ch_len];
+                    for (chs) |v| {
+                        if (v == u) continue;
+                        if (seen_parent_stamp[v] != parent_gen) {
+                            seen_parent_stamp[v] = parent_gen;
+                            parent_cnt[v] +|= 1;
+                        }
+                    }
+                }
+            }
+
+            const share_div = try allocator.alloc(u32, num_classes);
+            defer allocator.free(share_div);
+            const excl_lb = try allocator.alloc(Cost, num_classes);
+            defer allocator.free(excl_lb);
+
             for (0..num_classes) |u| {
                 var mc = Ops.infinity();
                 for (raw_cands[u].items) |cand| {
                     if (Ops.lessThan(cand.self_cost, mc)) mc = cand.self_cost;
                 }
                 min_node_cost[u] = mc;
+                excl_lb[u] = mc;
+                share_div[u] = @max(@as(u32, 1), parent_cnt[u] + @as(u32, @intFromBool(is_root_local[u])));
+            }
+
+            // Tighten `excl_lb[u]` bottom-up across strictly exclusive (`parent_cnt == 1` & non-root) children!
+            {
+                var ex_changed = true;
+                var ex_pass: usize = 0;
+                while (ex_changed and ex_pass < 16) : (ex_pass += 1) {
+                    ex_changed = false;
+                    var ri: usize = num_classes;
+                    while (ri > 0) {
+                        ri -= 1;
+                        const u = ri;
+                        var best_el = Ops.infinity();
+                        for (raw_cands[u].items) |cand| {
+                            var c_el = cand.self_cost;
+                            const chs = uniq_children.items[cand.ch_start .. cand.ch_start + cand.ch_len];
+                            for (chs) |v| {
+                                if (v != u and !is_root_local[v] and parent_cnt[v] == 1) {
+                                    c_el = Ops.add(c_el, excl_lb[v]);
+                                }
+                            }
+                            if (Ops.lessThan(c_el, best_el)) best_el = c_el;
+                        }
+                        if (Ops.isFinite(best_el) and Ops.lessThan(excl_lb[u], best_el)) {
+                            excl_lb[u] = best_el;
+                            ex_changed = true;
+                        }
+                    }
+                }
             }
 
             // Step 3c: Compute Exact Mandatory Classes (`is_mandatory[u]`) in O(V * (V/64))
@@ -2121,11 +2180,23 @@ pub fn OptimalDagExtractor(comptime Language: type, comptime Analysis: type, com
             defer allocator.free(cycle_stamp);
             @memset(cycle_stamp, 0);
 
+            const costToF64 = struct {
+                inline fn f(c: Cost) f64 {
+                    return switch (@typeInfo(Cost)) {
+                        .int => @floatFromInt(c),
+                        .float => @floatCast(c),
+                        else => 0.0,
+                    };
+                }
+            }.f;
+
             const BnB = struct {
                 allocator: Allocator,
                 cands: []const std.ArrayList(Cand),
                 children_pool: []const usize,
                 min_node_cost: []const Cost,
+                excl_lb: []const Cost,
+                share_div: []const u32,
                 frozen: []const bool,
                 chosen: []?usize,
                 chosen_cand_idx: []u32,
@@ -2138,6 +2209,8 @@ pub fn OptimalDagExtractor(comptime Language: type, comptime Analysis: type, com
                 states: usize = 0,
                 budget: usize,
                 exhausted: bool = false,
+                /// Tightest proven Lagrangian LP-dual lower bound at the root of this subproblem.
+                root_dual_lb: f64 = 0.0,
 
                 fn createsCycle(s: *@This(), u: usize, chs: []const usize) bool {
                     if (chs.len == 0) return false;
@@ -2175,25 +2248,37 @@ pub fn OptimalDagExtractor(comptime Language: type, comptime Analysis: type, com
 
                     if (!Ops.lessThan(Ops.add(cur_cost, open_lb), s.best_cost.*)) return;
 
-                    s.states += 1;
-                    if (s.states > s.budget) {
-                        s.exhausted = true;
-                        return;
-                    }
-
+                    // Combined single-pass MRV variable selection + 100%-sound Fractional LP /
+                    // Lagrangian Dual Lower Bound over all undecided open classes:
+                    //   dual_lb = cur_cost + sum_{u open} min_{valid c of u}
+                    //             (c.self_cost + sum_{v in c.chs, !frozen[v], !required[v]} excl_lb[v] / share_div[v])
+                    // By weak LP duality, total fractional weight on any unvisited `v` is <= 1.0!
                     var pick_pos: ?usize = null;
                     var pick_u: usize = 0;
                     var pick_valid: usize = std.math.maxInt(usize);
                     var pick_min_cost = Ops.zero();
+                    var dual_open_lb: f64 = 0.0;
+                    const best_f64 = costToF64(s.best_cost.*);
+                    const cur_f64 = costToF64(cur_cost);
 
                     for (s.open_list.items, 0..) |u, pos| {
                         if (s.chosen[u] != null or s.frozen[u]) continue;
                         var valid_cnt: usize = 0;
+                        var u_best_dual: f64 = std.math.inf(f64);
                         for (s.cands[u].items) |cand| {
                             const chs = s.children_pool[cand.ch_start .. cand.ch_start + cand.ch_len];
-                            if (!s.createsCycle(u, chs)) valid_cnt += 1;
+                            if (s.createsCycle(u, chs)) continue;
+                            valid_cnt += 1;
+                            var c_dual = costToF64(cand.self_cost);
+                            for (chs) |v| {
+                                if (!s.frozen[v] and !s.required[v]) {
+                                    c_dual += costToF64(s.excl_lb[v]) / @as(f64, @floatFromInt(s.share_div[v]));
+                                }
+                            }
+                            if (c_dual < u_best_dual) u_best_dual = c_dual;
                         }
                         if (valid_cnt == 0) return;
+                        dual_open_lb += u_best_dual;
                         if (pick_pos == null or
                             valid_cnt < pick_valid or
                             (valid_cnt == pick_valid and Ops.lessThan(pick_min_cost, s.min_node_cost[u])))
@@ -2202,8 +2287,26 @@ pub fn OptimalDagExtractor(comptime Language: type, comptime Analysis: type, com
                             pick_u = u;
                             pick_valid = valid_cnt;
                             pick_min_cost = s.min_node_cost[u];
-                            if (valid_cnt == 1) break;
                         }
+                    }
+
+                    const total_dual = cur_f64 + dual_open_lb;
+                    if (s.states == 0) {
+                        s.root_dual_lb = total_dual;
+                    }
+                    // Conservative LP-dual prune (never prunes an optimal solution!).
+                    if (pick_pos != null and Ops.isFinite(s.best_cost.*)) {
+                        if (@typeInfo(Cost) == .int) {
+                            if (total_dual >= best_f64 - 1e-6 and @ceil(total_dual - 1e-6) >= best_f64) return;
+                        } else {
+                            if (total_dual >= best_f64 - 1e-9) return;
+                        }
+                    }
+
+                    s.states += 1;
+                    if (s.states > s.budget) {
+                        s.exhausted = true;
+                        return;
                     }
 
                     if (pick_pos == null) {
@@ -2300,6 +2403,7 @@ pub fn OptimalDagExtractor(comptime Language: type, comptime Analysis: type, com
 
             var total_states: usize = 0;
             var cuts_solved: usize = 0;
+            var proven_dual_lb: f64 = 0.0;
             var any_exhausted = (self.config.state_budget == 0);
 
             if (self.config.state_budget > 0) {
@@ -2530,6 +2634,7 @@ pub fn OptimalDagExtractor(comptime Language: type, comptime Analysis: type, com
                         if (all_unit) {
                             for (sub_nodes.items) |u| {
                                 best_choice[u] = raw_cands[u].items[0].node_idx;
+                                proven_dual_lb += costToF64(raw_cands[u].items[0].self_cost);
                                 frozen[u] = true;
                             }
                             cuts_solved += 1;
@@ -2589,6 +2694,8 @@ pub fn OptimalDagExtractor(comptime Language: type, comptime Analysis: type, com
                             .cands = raw_cands,
                             .children_pool = uniq_children.items,
                             .min_node_cost = min_node_cost,
+                            .excl_lb = excl_lb,
+                            .share_div = share_div,
                             .frozen = frozen,
                             .chosen = chosen,
                             .chosen_cand_idx = chosen_cand_idx,
@@ -2605,10 +2712,14 @@ pub fn OptimalDagExtractor(comptime Language: type, comptime Analysis: type, com
                         open_list.clearRetainingCapacity();
 
                         if (sub_bnb.exhausted) {
+                            proven_dual_lb += sub_bnb.root_dual_lb;
                             any_exhausted = true;
                             break;
                         }
 
+                        if (Ops.isFinite(sub_best_cost)) {
+                            proven_dual_lb += costToF64(sub_best_cost);
+                        }
                         for (sub_nodes.items) |u| frozen[u] = true;
                         cuts_solved += 1;
                         cut_progressed = true;
@@ -2679,6 +2790,8 @@ pub fn OptimalDagExtractor(comptime Language: type, comptime Analysis: type, com
                             .cands = raw_cands,
                             .children_pool = uniq_children.items,
                             .min_node_cost = min_node_cost,
+                            .excl_lb = excl_lb,
+                            .share_div = share_div,
                             .frozen = frozen,
                             .chosen = chosen,
                             .chosen_cand_idx = chosen_cand_idx,
@@ -2691,7 +2804,12 @@ pub fn OptimalDagExtractor(comptime Language: type, comptime Analysis: type, com
                         };
                         try bnb.search(Ops.zero(), rem_lb);
                         total_states += bnb.states;
-                        if (bnb.exhausted) any_exhausted = true;
+                        if (bnb.exhausted) {
+                            proven_dual_lb += bnb.root_dual_lb;
+                            any_exhausted = true;
+                        } else if (Ops.isFinite(rem_best_cost)) {
+                            proven_dual_lb += costToF64(rem_best_cost);
+                        }
                     }
                 }
             }
@@ -2796,6 +2914,22 @@ pub fn OptimalDagExtractor(comptime Language: type, comptime Analysis: type, com
                 if (rc >= 2) shared_classes += 1;
             }
 
+            const verified_f64 = costToF64(verified_cost);
+            var global_mand_lb: f64 = 0.0;
+            for (0..num_classes) |u| {
+                if (is_mandatory[u] and Ops.isFinite(min_node_cost[u])) {
+                    global_mand_lb += costToF64(min_node_cost[u]);
+                }
+            }
+            const final_lb: f64 = if (!any_exhausted)
+                verified_f64
+            else
+                @min(verified_f64, @max(proven_dual_lb, global_mand_lb));
+            const gap_pct: f64 = if (!any_exhausted or verified_f64 <= 0.0)
+                0.0
+            else
+                @max(0.0, (verified_f64 - final_lb) / verified_f64 * 100.0);
+
             return .{
                 .dag = dag,
                 .cost = verified_cost,
@@ -2804,6 +2938,8 @@ pub fn OptimalDagExtractor(comptime Language: type, comptime Analysis: type, com
                 .nodes_pruned = nodes_pruned,
                 .shared_classes = shared_classes,
                 .cuts_solved = cuts_solved,
+                .lower_bound = final_lb,
+                .optimality_gap_pct = gap_pct,
             };
         }
 

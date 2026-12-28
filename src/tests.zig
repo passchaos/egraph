@@ -3679,3 +3679,509 @@ fn oomScenarioG7AllPillars(allocator: Allocator) !void {
 test "OOM safety: zero leaks in G7 IntervalAnalysis, ParallelDeltaRunner & Tarjan-SCC OptimalDagExtractor" {
     try testing.checkAllAllocationFailures(testing.allocator, oomScenarioG7AllPillars, .{});
 }
+
+// ============================================================================
+// G8 Tests: Stratified Negation + Lattice Merges, EGRPH01 Snapshots,
+//           and Lagrangian LP-Dual Anytime OptimalDagExtractor!
+// ============================================================================
+
+test "G8 Stratified Negation & Lattice Merges: shortest path, bitmask/sum_sat, anti-join, cycle rejection" {
+    const rel = eg.relational;
+    var db = rel.Database.init(testing.allocator);
+    defer db.deinit();
+
+    // 1. Monotone lattice merge policies: min (shortest path), max, sum_sat, bit_or, bit_and!
+    const edge_tbl = try db.addTable(.{ .name = "edge", .arity = 3, .n_keys = 2, .merge = .min });
+    const dist_tbl = try db.addTable(.{ .name = "dist", .arity = 2, .n_keys = 1, .merge = .min });
+    const bits_or_tbl = try db.addTable(.{ .name = "bits_or", .arity = 2, .n_keys = 1, .merge = .bit_or });
+    const bits_and_tbl = try db.addTable(.{ .name = "bits_and", .arity = 2, .n_keys = 1, .merge = .bit_and });
+    const sum_tbl = try db.addTable(.{ .name = "sum_sat", .arity = 2, .n_keys = 1, .merge = .sum_sat });
+    const max_tbl = try db.addTable(.{ .name = "max_val", .arity = 2, .n_keys = 1, .merge = .max });
+
+    _ = try db.insert(bits_or_tbl, &.{ 1, 0b0101 });
+    _ = try db.insert(bits_or_tbl, &.{ 1, 0b1010 });
+    _ = try db.insert(bits_and_tbl, &.{ 1, 0b1110 });
+    _ = try db.insert(bits_and_tbl, &.{ 1, 0b0111 });
+    _ = try db.insert(sum_tbl, &.{ 1, 10 });
+    _ = try db.insert(sum_tbl, &.{ 1, 25 });
+    _ = try db.insert(sum_tbl, &.{ 2, std.math.maxInt(rel.Value) - 5 });
+    _ = try db.insert(sum_tbl, &.{ 2, 100 });
+    _ = try db.insert(max_tbl, &.{ 1, 7 });
+    _ = try db.insert(max_tbl, &.{ 1, 42 });
+    _ = try db.insert(max_tbl, &.{ 1, 19 });
+    _ = try db.rebuild();
+
+    try testing.expectEqual(@as(rel.Value, 0b1111), db.getTable(bits_or_tbl).getCell(db.lookup(bits_or_tbl, &.{1}).?, 1));
+    try testing.expectEqual(@as(rel.Value, 0b0110), db.getTable(bits_and_tbl).getCell(db.lookup(bits_and_tbl, &.{1}).?, 1));
+    try testing.expectEqual(@as(rel.Value, 35), db.getTable(sum_tbl).getCell(db.lookup(sum_tbl, &.{1}).?, 1));
+    try testing.expectEqual(std.math.maxInt(rel.Value), db.getTable(sum_tbl).getCell(db.lookup(sum_tbl, &.{2}).?, 1));
+    try testing.expectEqual(@as(rel.Value, 42), db.getTable(max_tbl).getCell(db.lookup(max_tbl, &.{1}).?, 1));
+
+    // 2. Weighted graph shortest path (Stratum 0, min merge + add_vars) +
+    //    Stratified Negation unreachable nodes (Stratum 1, `not_in` dist)!
+    const node_tbl = try db.addTable(.{ .name = "node", .arity = 1, .n_keys = 1 });
+    const reach_tbl = try db.addTable(.{ .name = "reach", .arity = 1, .n_keys = 1 });
+    const dead_tbl = try db.addTable(.{ .name = "dead", .arity = 1, .n_keys = 1 });
+
+    for (0..6) |v| _ = try db.insert(node_tbl, &.{@intCast(v)});
+    // Edges: 0->1 (10), 0->2 (2), 2->1 (3), 1->3 (4), 4->5 (1) [nodes 4,5 unreachable from 0!]
+    _ = try db.insert(edge_tbl, &.{ 0, 1, 10 });
+    _ = try db.insert(edge_tbl, &.{ 0, 2, 2 });
+    _ = try db.insert(edge_tbl, &.{ 2, 1, 3 });
+    _ = try db.insert(edge_tbl, &.{ 1, 3, 4 });
+    _ = try db.insert(edge_tbl, &.{ 4, 5, 1 });
+    _ = try db.insert(dist_tbl, &.{ 0, 0 });
+    _ = try db.rebuild();
+
+    const strat_rules = [_]rel.RelationalRule{
+        // Stratum 0: dist(y, d + w) :- dist(x, d), edge(x, y, w)  [with min merge!]
+        .{
+            .name = "relax-sp",
+            .query = .{
+                .atoms = &.{
+                    .{ .table = dist_tbl, .terms = &.{ .{ .variable = 0 }, .{ .variable = 1 } } },
+                    .{ .table = edge_tbl, .terms = &.{ .{ .variable = 0 }, .{ .variable = 2 }, .{ .variable = 3 } } },
+                },
+            },
+            .actions = &.{
+                .{ .insert = .{ .table = dist_tbl, .args = &.{ .{ .variable = 2 }, .{ .add_vars = .{ 1, 3 } } } } },
+            },
+        },
+        // Stratum 0: reach(x) :- dist(x, d)
+        .{
+            .name = "mark-reach",
+            .query = .{
+                .atoms = &.{
+                    .{ .table = dist_tbl, .terms = &.{ .{ .variable = 0 }, .{ .variable = 1 } } },
+                },
+            },
+            .actions = &.{
+                .{ .insert = .{ .table = reach_tbl, .args = &.{.{ .variable = 0 }} } },
+            },
+        },
+        // Stratum 1: dead(x) :- node(x), not_in reach(x)
+        .{
+            .name = "dead-nodes",
+            .query = .{
+                .atoms = &.{
+                    .{ .table = node_tbl, .terms = &.{.{ .variable = 0 }} },
+                },
+                .not_in = &.{
+                    .{ .table = reach_tbl, .terms = &.{.{ .variable = 0 }} },
+                },
+            },
+            .actions = &.{
+                .{ .insert = .{ .table = dead_tbl, .args = &.{.{ .variable = 0 }} } },
+            },
+        },
+    };
+
+    const st = try db.runStratified(&strat_rules, 20);
+    try testing.expect(st.saturated);
+    try testing.expectEqual(@as(usize, 2), st.strata);
+    // Shortest paths: dist(0)=0, dist(1)=5 (via 0->2->1), dist(2)=2, dist(3)=9!
+    try testing.expectEqual(@as(rel.Value, 0), db.getTable(dist_tbl).getCell(db.lookup(dist_tbl, &.{0}).?, 1));
+    try testing.expectEqual(@as(rel.Value, 5), db.getTable(dist_tbl).getCell(db.lookup(dist_tbl, &.{1}).?, 1));
+    try testing.expectEqual(@as(rel.Value, 2), db.getTable(dist_tbl).getCell(db.lookup(dist_tbl, &.{2}).?, 1));
+    try testing.expectEqual(@as(rel.Value, 9), db.getTable(dist_tbl).getCell(db.lookup(dist_tbl, &.{3}).?, 1));
+    // Dead (unreachable) nodes are EXACTLY {4, 5}!
+    try testing.expectEqual(@as(usize, 2), db.getTable(dead_tbl).rowCount());
+    try testing.expect(db.lookup(dead_tbl, &.{4}) != null);
+    try testing.expect(db.lookup(dead_tbl, &.{5}) != null);
+    try testing.expect(db.lookup(dead_tbl, &.{1}) == null);
+
+    // 3. Verify parallel stratified anti-join produces bit-identical results!
+    const par_dead_tbl = try db.addTable(.{ .name = "par_dead", .arity = 1, .n_keys = 1 });
+    const par_rules = [_]rel.RelationalRule{
+        .{
+            .name = "par-dead",
+            .query = .{
+                .atoms = &.{.{ .table = node_tbl, .terms = &.{.{ .variable = 0 }} }},
+                .not_in = &.{.{ .table = reach_tbl, .terms = &.{.{ .variable = 0 }} }},
+            },
+            .actions = &.{.{ .insert = .{ .table = par_dead_tbl, .args = &.{.{ .variable = 0 }} } }},
+        },
+    };
+    const pst = try db.runStratifiedParallel(&par_rules, 10, 4);
+    try testing.expect(pst.saturated);
+    try testing.expectEqual(@as(usize, 2), db.getTable(par_dead_tbl).rowCount());
+    try testing.expect(db.lookup(par_dead_tbl, &.{4}) != null);
+    try testing.expect(db.lookup(par_dead_tbl, &.{5}) != null);
+
+    // 4. Negative cycle rejection (`error.NegativeCycle`) & unsafe negation rejection (`error.UnboundNegatedVar`)!
+    const cyc_a = try db.addTable(.{ .name = "cyc_a", .arity = 1, .n_keys = 1 });
+    const cyc_b = try db.addTable(.{ .name = "cyc_b", .arity = 1, .n_keys = 1 });
+    const cyclic_rules = [_]rel.RelationalRule{
+        .{
+            .name = "a-not-b",
+            .query = .{
+                .atoms = &.{.{ .table = node_tbl, .terms = &.{.{ .variable = 0 }} }},
+                .not_in = &.{.{ .table = cyc_b, .terms = &.{.{ .variable = 0 }} }},
+            },
+            .actions = &.{.{ .insert = .{ .table = cyc_a, .args = &.{.{ .variable = 0 }} } }},
+        },
+        .{
+            .name = "b-not-a",
+            .query = .{
+                .atoms = &.{.{ .table = node_tbl, .terms = &.{.{ .variable = 0 }} }},
+                .not_in = &.{.{ .table = cyc_a, .terms = &.{.{ .variable = 0 }} }},
+            },
+            .actions = &.{.{ .insert = .{ .table = cyc_b, .args = &.{.{ .variable = 0 }} } }},
+        },
+    };
+    try testing.expectError(error.NegativeCycle, db.runStratified(&cyclic_rules, 5));
+
+    const unsafe_rules = [_]rel.RelationalRule{
+        .{
+            .name = "unsafe-neg",
+            .query = .{
+                .atoms = &.{.{ .table = node_tbl, .terms = &.{.{ .variable = 0 }} }},
+                .not_in = &.{.{ .table = dist_tbl, .terms = &.{ .{ .variable = 0 }, .{ .variable = 1 } } }},
+            },
+            .actions = &.{.{ .insert = .{ .table = cyc_a, .args = &.{.{ .variable = 0 }} } }},
+        },
+    };
+    try testing.expectError(error.UnboundNegatedVar, db.runStratified(&unsafe_rules, 5));
+}
+
+fn oomScenarioG8Stratified(allocator: Allocator) !void {
+    const rel = eg.relational;
+    var db = rel.Database.init(allocator);
+    defer db.deinit();
+
+    const n_tbl = try db.addTable(.{ .name = "n", .arity = 1, .n_keys = 1 });
+    const e_tbl = try db.addTable(.{ .name = "e", .arity = 3, .n_keys = 2, .merge = .min });
+    const d_tbl = try db.addTable(.{ .name = "d", .arity = 2, .n_keys = 1, .merge = .min });
+    const r_tbl = try db.addTable(.{ .name = "r", .arity = 1, .n_keys = 1 });
+    const dead_tbl = try db.addTable(.{ .name = "dead", .arity = 1, .n_keys = 1 });
+    const mask_tbl = try db.addTable(.{ .name = "mask", .arity = 2, .n_keys = 1, .merge = .bit_or });
+
+    for (0..4) |i| _ = try db.insert(n_tbl, &.{@intCast(i)});
+    _ = try db.insert(e_tbl, &.{ 0, 1, 5 });
+    _ = try db.insert(e_tbl, &.{ 1, 2, 3 });
+    _ = try db.insert(d_tbl, &.{ 0, 0 });
+    _ = try db.insert(mask_tbl, &.{ 0, 1 });
+    _ = try db.insert(mask_tbl, &.{ 0, 4 });
+
+    const rules = [_]rel.RelationalRule{
+        .{
+            .name = "sp",
+            .query = .{
+                .atoms = &.{
+                    .{ .table = d_tbl, .terms = &.{ .{ .variable = 0 }, .{ .variable = 1 } } },
+                    .{ .table = e_tbl, .terms = &.{ .{ .variable = 0 }, .{ .variable = 2 }, .{ .variable = 3 } } },
+                },
+            },
+            .actions = &.{.{ .insert = .{ .table = d_tbl, .args = &.{ .{ .variable = 2 }, .{ .add_vars = .{ 1, 3 } } } } }},
+        },
+        .{
+            .name = "reach",
+            .query = .{ .atoms = &.{.{ .table = d_tbl, .terms = &.{ .{ .variable = 0 }, .{ .variable = 1 } } }} },
+            .actions = &.{.{ .insert = .{ .table = r_tbl, .args = &.{.{ .variable = 0 }} } }},
+        },
+        .{
+            .name = "unreach",
+            .query = .{
+                .atoms = &.{.{ .table = n_tbl, .terms = &.{.{ .variable = 0 }} }},
+                .not_in = &.{.{ .table = r_tbl, .terms = &.{.{ .variable = 0 }} }},
+            },
+            .actions = &.{.{ .insert = .{ .table = dead_tbl, .args = &.{.{ .variable = 0 }} } }},
+        },
+    };
+    const st = try db.runStratified(&rules, 10);
+    try testing.expect(st.saturated);
+}
+
+test "OOM safety: zero leaks in G8 Stratified Negation & Lattice-Monotone Aggregations" {
+    try testing.checkAllAllocationFailures(testing.allocator, oomScenarioG8Stratified, .{});
+}
+
+test "G8 EGRPH01 Binary Snapshot: deterministic round-trip, Id/Analysis preservation & SHA-256 tamper rejection" {
+    var g = EGraph(Math, ConstantFold).init(testing.allocator);
+    defer g.deinit();
+
+    const x = try g.add(.{ .sym = 'x' });
+    const two = try g.add(.{ .num = 2 });
+    const three = try g.add(.{ .num = 3 });
+    const sum23 = try g.add(.{ .add = .{ two, three } });
+    const mul_x = try g.add(.{ .mul = .{ x, sum23 } });
+    const five = try g.add(.{ .num = 5 });
+    const mul_x5 = try g.add(.{ .mul = .{ x, five } });
+    _ = try g.union_(sum23, five);
+    _ = try g.rebuild();
+    try g.checkInvariants();
+
+    // 1. Save twice and verify bit-for-bit deterministic output!
+    const bytes1 = try eg.saveSnapshot(Math, ConstantFold, testing.allocator, &g);
+    defer testing.allocator.free(bytes1);
+    const bytes2 = try eg.saveSnapshot(Math, ConstantFold, testing.allocator, &g);
+    defer testing.allocator.free(bytes2);
+    try testing.expectEqualSlices(u8, bytes1, bytes2);
+
+    // 2. Verify header metadata without allocating an EGraph!
+    const hdr = try eg.verifySnapshot(bytes1);
+    try testing.expectEqual(@as(u32, 1), hdr.version);
+    try testing.expectEqual(@as(u32, @intCast(g.classCount())), hdr.num_classes);
+    try testing.expectEqual(@as(u32, @intCast(g.nodeCount())), hdr.total_nodes);
+
+    // 3. Reload snapshot and assert 100% Id, class, node, Analysis & extraction equivalence!
+    var loaded = try eg.loadSnapshot(Math, ConstantFold, testing.allocator, bytes1);
+    defer loaded.deinit();
+    try loaded.checkInvariants();
+
+    try testing.expectEqual(g.classCount(), loaded.classCount());
+    try testing.expectEqual(g.nodeCount(), loaded.nodeCount());
+    try testing.expectEqual(g.find(mul_x), loaded.find(mul_x));
+    try testing.expectEqual(g.find(mul_x5), loaded.find(mul_x5));
+    try testing.expectEqual(loaded.find(mul_x), loaded.find(mul_x5));
+    try testing.expectEqual(@as(?i64, 5), loaded.classData(sum23).*);
+
+    const ast_cf = AstSize(Math){};
+    var te1 = try TreeExtractor(Math, ConstantFold, AstSize(Math)).init(testing.allocator, &g, &ast_cf);
+    defer te1.deinit();
+    var orig_ext = try te1.extractBest(mul_x);
+    defer orig_ext.deinit(testing.allocator);
+    var te2 = try TreeExtractor(Math, ConstantFold, AstSize(Math)).init(testing.allocator, &loaded, &ast_cf);
+    defer te2.deinit();
+    var load_ext = try te2.extractBest(mul_x);
+    defer load_ext.deinit(testing.allocator);
+    try testing.expectEqual(orig_ext.cost, load_ext.cost);
+    try testing.expectEqual(orig_ext.expr.nodes.items.len, load_ext.expr.nodes.items.len);
+
+    // 4. Cryptographic tamper & format corruption rejection!
+    const bad = try testing.allocator.dupe(u8, bytes1);
+    defer testing.allocator.free(bad);
+
+    // 1-bit flip in payload -> ChecksumMismatch
+    bad[eg.snapshot.header_size + 1] ^= 0x01;
+    try testing.expectError(error.ChecksumMismatch, eg.loadSnapshot(Math, ConstantFold, testing.allocator, bad));
+    bad[eg.snapshot.header_size + 1] ^= 0x01;
+
+    // 1-bit flip in trailing SHA-256 -> ChecksumMismatch
+    bad[bad.len - 1] ^= 0x80;
+    try testing.expectError(error.ChecksumMismatch, eg.loadSnapshot(Math, ConstantFold, testing.allocator, bad));
+    bad[bad.len - 1] ^= 0x80;
+
+    // Magic mismatch -> InvalidMagic
+    bad[0] = 'X';
+    try testing.expectError(error.InvalidMagic, eg.verifySnapshot(bad));
+    bad[0] = 'E';
+
+    // Truncated buffer -> TruncatedSnapshot
+    try testing.expectError(error.TruncatedSnapshot, eg.verifySnapshot(bytes1[0..20]));
+
+    // Wrong target Language -> TypeMismatch
+    const OtherLang = union(enum) {
+        lit: i32,
+        pub fn children(self: *const @This()) []const Id {
+            _ = self;
+            return &.{};
+        }
+        pub fn childrenMut(self: *@This()) []Id {
+            _ = self;
+            return &.{};
+        }
+    };
+    try testing.expectError(error.TypeMismatch, eg.loadSnapshot(OtherLang, NoAnalysis, testing.allocator, bytes1));
+}
+
+fn oomScenarioG8Snapshot(allocator: Allocator) !void {
+    var g = EGraph(Math, ConstantFold).init(allocator);
+    defer g.deinit();
+
+    const a = try g.add(.{ .sym = 'a' });
+    const b = try g.add(.{ .num = 4 });
+    const c = try g.add(.{ .num = 6 });
+    const s = try g.add(.{ .add = .{ b, c } });
+    const ten = try g.add(.{ .num = 10 });
+    _ = try g.add(.{ .mul = .{ a, s } });
+    _ = try g.union_(s, ten);
+    _ = try g.rebuild();
+
+    const bytes = try eg.saveSnapshot(Math, ConstantFold, allocator, &g);
+    defer allocator.free(bytes);
+
+    var reloaded = try eg.loadSnapshot(Math, ConstantFold, allocator, bytes);
+    defer reloaded.deinit();
+    try testing.expectEqual(g.classCount(), reloaded.classCount());
+    try testing.expectEqual(reloaded.find(s), reloaded.find(ten));
+}
+
+test "OOM safety: zero leaks in G8 EGRPH01 Binary Snapshot save & load" {
+    try testing.checkAllAllocationFailures(testing.allocator, oomScenarioG8Snapshot, .{});
+}
+
+test "G8 OptimalDagExtractor: Lagrangian LP-Dual exact 48L multi-root & anytime optimality gap %" {
+    // 1. Coupled 32L/48L multi-root dense diamond DAG with cross-layer sharing!
+    const DenseOp = union(enum) {
+        inp: u16,
+        shared_proj: [2]Id, // cost 6.0 (expensive alone, optimal when shared across dual branches!)
+        alt_a: [2]Id, // cost 5.0
+        alt_b: [2]Id, // cost 5.0
+        branch_l: [1]Id, // cost 2.0
+        branch_r: [1]Id, // cost 2.0
+        join_step: [2]Id, // cost 3.0
+        pub fn children(self: *const @This()) []const Id {
+            return switch (self.*) {
+                .inp => &.{},
+                .shared_proj, .alt_a, .alt_b, .join_step => |*c| c,
+                .branch_l, .branch_r => |*c| c,
+            };
+        }
+        pub fn childrenMut(self: *@This()) []Id {
+            return switch (self.*) {
+                .inp => &.{},
+                .shared_proj, .alt_a, .alt_b, .join_step => |*c| c,
+                .branch_l, .branch_r => |*c| c,
+            };
+        }
+    };
+    const DenseCost = struct {
+        pub const Cost = f64;
+        pub fn nodeCost(_: *const @This(), node: *const DenseOp) f64 {
+            return switch (node.*) {
+                .inp => 0.0,
+                .shared_proj => 6.0,
+                .alt_a, .alt_b => 5.0,
+                .branch_l, .branch_r => 2.0,
+                .join_step => 3.0,
+            };
+        }
+    };
+
+    var g = EGraph(DenseOp, NoAnalysis).init(testing.allocator);
+    defer g.deinit();
+
+    var h = try g.add(.{ .inp = 0 });
+    var tap16 = h;
+    var tap32 = h;
+    for (0..48) |layer| {
+        const w = try g.add(.{ .inp = @intCast(layer + 1) });
+        const sp = try g.add(.{ .shared_proj = .{ h, w } });
+        const aa = try g.add(.{ .alt_a = .{ h, w } });
+        const ab = try g.add(.{ .alt_b = .{ h, w } });
+        // Left branch can use `sp` (6+2=8) OR `aa` (5+2=7); right branch can use `sp` (6+2=8) OR `ab` (5+2=7).
+        // Locally each branch prefers `aa`/`ab` (7+7 = 14), but globally sharing `sp` costs 6+2+2 = 10!
+        const bl_s = try g.add(.{ .branch_l = .{sp} });
+        const bl_a = try g.add(.{ .branch_l = .{aa} });
+        _ = try g.union_(bl_s, bl_a);
+        const br_s = try g.add(.{ .branch_r = .{sp} });
+        const br_b = try g.add(.{ .branch_r = .{ab} });
+        _ = try g.union_(br_s, br_b);
+        h = try g.add(.{ .join_step = .{ bl_s, br_s } });
+        if (layer == 15) tap16 = h;
+        if (layer == 31) tap32 = h;
+    }
+    _ = try g.rebuild();
+
+    const cf = DenseCost{};
+    const roots = [_]Id{ tap16, tap32, h };
+    var exact_res = try eg.extractMultiRootOptimal(DenseOp, NoAnalysis, DenseCost, testing.allocator, &g, &cf, &roots, .{});
+    defer exact_res.deinit(testing.allocator);
+
+    // Exact global minimum = 48 * (6 + 2 + 2 + 3) = 624.0 (vs greedy local 48 * (5+2+5+2+3) = 816.0!)
+    try testing.expect(exact_res.is_exact);
+    try testing.expectApproxEqAbs(@as(f64, 624.0), exact_res.cost, 1e-6);
+    try testing.expectApproxEqAbs(@as(f64, 624.0), exact_res.lower_bound, 1e-6);
+    try testing.expectEqual(@as(f64, 0.0), exact_res.optimality_gap_pct);
+    try testing.expect(exact_res.shared_classes >= 48);
+
+    // 2. Anytime budget fallback on a non-cut coupled multi-root diamond returns valid DAG +
+    //    proven Lagrangian LP-dual lower bound & optimality gap %!
+    var g2 = EGraph(DenseOp, NoAnalysis).init(testing.allocator);
+    defer g2.deinit();
+    const x0 = try g2.add(.{ .inp = 0 });
+    // Odd 7-cycle vertex-cover integrality gap: LP dual = 7*(2 + 6/2) = 35.0, exact IP = 7*2 + 4*6 = 38.0!
+    var outs: [7]Id = undefined;
+    var shared_pool: [7]Id = undefined;
+    for (0..7) |k| {
+        const wk = try g2.add(.{ .inp = @intCast(k + 1) });
+        shared_pool[k] = try g2.add(.{ .shared_proj = .{ x0, wk } });
+    }
+    for (0..7) |k| {
+        const wk = try g2.add(.{ .inp = @intCast(k + 10) });
+        const a = try g2.add(.{ .alt_a = .{ x0, wk } });
+        // Distinct root operators keep all 7 outputs in separate canonical e-classes!
+        const b1 = try g2.add(.{ .branch_l = .{shared_pool[k]} });
+        const b2 = try g2.add(.{ .branch_r = .{shared_pool[(k + 1) % 7]} });
+        const b3 = try g2.add(.{ .join_step = .{ a, wk } });
+        _ = try g2.union_(b1, b2);
+        _ = try g2.union_(b1, b3);
+        outs[k] = b1;
+    }
+    _ = try g2.rebuild();
+
+    var exact2 = try eg.extractMultiRootOptimal(DenseOp, NoAnalysis, DenseCost, testing.allocator, &g2, &cf, &outs, .{});
+    defer exact2.deinit(testing.allocator);
+    try testing.expect(exact2.is_exact);
+
+    var anytime = try eg.extractMultiRootOptimal(DenseOp, NoAnalysis, DenseCost, testing.allocator, &g2, &cf, &outs, .{ .state_budget = 1 });
+    defer anytime.deinit(testing.allocator);
+    try testing.expect(!anytime.is_exact);
+    try testing.expect(anytime.cost >= exact2.cost - 1e-6);
+    try testing.expect(anytime.lower_bound <= exact2.cost + 1e-6);
+    try testing.expect(anytime.lower_bound > 0.0);
+    try testing.expect(anytime.optimality_gap_pct >= 0.0 and anytime.optimality_gap_pct <= 100.0);
+}
+
+fn oomScenarioG8LagrangianExtract(allocator: Allocator) !void {
+    const Op = union(enum) {
+        inp: u8,
+        sh: [2]Id,
+        alt: [2]Id,
+        use_l: [1]Id,
+        use_r: [1]Id,
+        join: [2]Id,
+        pub fn children(self: *const @This()) []const Id {
+            return switch (self.*) {
+                .inp => &.{},
+                .sh, .alt, .join => |*c| c,
+                .use_l, .use_r => |*c| c,
+            };
+        }
+        pub fn childrenMut(self: *@This()) []Id {
+            return switch (self.*) {
+                .inp => &.{},
+                .sh, .alt, .join => |*c| c,
+                .use_l, .use_r => |*c| c,
+            };
+        }
+    };
+    const CostF = struct {
+        pub const Cost = usize;
+        pub fn nodeCost(_: *const @This(), node: *const Op) usize {
+            return switch (node.*) {
+                .inp => 0,
+                .sh => 6,
+                .alt => 5,
+                .use_l, .use_r => 2,
+                .join => 3,
+            };
+        }
+    };
+    var g = EGraph(Op, NoAnalysis).init(allocator);
+    defer g.deinit();
+    const x = try g.add(.{ .inp = 0 });
+    const w = try g.add(.{ .inp = 1 });
+    const s = try g.add(.{ .sh = .{ x, w } });
+    const a = try g.add(.{ .alt = .{ x, w } });
+    const l1 = try g.add(.{ .use_l = .{s} });
+    const l2 = try g.add(.{ .use_l = .{a} });
+    _ = try g.union_(l1, l2);
+    const r1 = try g.add(.{ .use_r = .{s} });
+    const r2 = try g.add(.{ .use_r = .{a} });
+    _ = try g.union_(r1, r2);
+    const top = try g.add(.{ .join = .{ l1, r1 } });
+    _ = try g.rebuild();
+
+    const cf = CostF{};
+    var res = try eg.extractMultiRootOptimal(Op, NoAnalysis, CostF, allocator, &g, &cf, &.{top}, .{});
+    defer res.deinit(allocator);
+    try testing.expect(res.is_exact);
+    // Sharing `alt(x, w)` (cost 5) across both branches yields global optimum 5 + 2 + 2 + 3 = 12!
+    try testing.expectEqual(@as(usize, 12), res.cost);
+}
+
+test "OOM safety: zero leaks in G8 Lagrangian LP-Dual OptimalDagExtractor" {
+    try testing.checkAllAllocationFailures(testing.allocator, oomScenarioG8LagrangianExtract, .{});
+}
