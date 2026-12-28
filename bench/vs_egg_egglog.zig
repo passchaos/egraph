@@ -2142,5 +2142,205 @@ pub fn main(init: std.process.Init) !void {
         });
     }
 
+    try out.print("\n--- G11 Multi-Budget [SMEM, Regs, Scratch], Treewidth DP (64L/128L) & C-ABI ---\n", .{});
+
+    // G11a: Multi-Dimensional 3D `[SMEM, Regs, Workspace]` exact extraction (8-layer GPU pipeline)
+    {
+        const KernelOp = union(enum) {
+            inp: u8,
+            fast_smem: [1]Id,
+            fast_reg: [1]Id,
+            balanced: [1]Id,
+            lite: [1]Id,
+            pub fn children(self: *const @This()) []const Id {
+                return switch (self.*) {
+                    .inp => &.{},
+                    .fast_smem, .fast_reg, .balanced, .lite => |*c| c,
+                };
+            }
+            pub fn childrenMut(self: *@This()) []Id {
+                return switch (self.*) {
+                    .inp => &.{},
+                    .fast_smem, .fast_reg, .balanced, .lite => |*c| c,
+                };
+            }
+        };
+        const KernelCost3D = struct {
+            pub fn nodeCost(_: *const @This(), n: *const KernelOp) f64 {
+                return switch (n.*) {
+                    .inp => 0.0,
+                    .fast_smem => 10.0,
+                    .fast_reg => 11.0,
+                    .balanced => 16.0,
+                    .lite => 24.0,
+                };
+            }
+            pub fn nodeResources(_: *const @This(), n: *const KernelOp) [3]f64 {
+                return switch (n.*) {
+                    .inp => .{ 0.0, 0.0, 0.0 },
+                    .fast_smem => .{ 48.0, 64.0, 64.0 },
+                    .fast_reg => .{ 20.0, 120.0, 64.0 },
+                    .balanced => .{ 28.0, 80.0, 40.0 },
+                    .lite => .{ 12.0, 48.0, 16.0 },
+                };
+            }
+        };
+        var g = EGraph(KernelOp, NoAnalysis).init(gpa);
+        defer g.deinit();
+        var h = try g.add(.{ .inp = 0 });
+        for (0..8) |_| {
+            const a = try g.add(.{ .fast_smem = .{h} });
+            const b = try g.add(.{ .fast_reg = .{h} });
+            const c = try g.add(.{ .balanced = .{h} });
+            const d = try g.add(.{ .lite = .{h} });
+            _ = try g.union_(a, b);
+            _ = try g.union_(a, c);
+            _ = try g.union_(a, d);
+            h = a;
+        }
+        _ = try g.rebuild();
+        const cf = KernelCost3D{};
+
+        const runs: usize = 20;
+        var total_ns: u64 = 0;
+        var last_lat: f64 = 0;
+        var last_res: [3]f64 = .{ 0, 0, 0 };
+        var last_exact = false;
+        for (0..runs) |_| {
+            const t0 = Io.Clock.awake.now(io);
+            var res = try eg.extractMultiBudgetOptimal(KernelOp, NoAnalysis, KernelCost3D, 3, gpa, &g, &cf, &.{h}, .{
+                .max_total = .{ 227.0, 560.0, 384.0 },
+                .max_node = .{ 48.0, 112.0, 64.0 },
+            });
+            total_ns += elapsedNs(t0, Io.Clock.awake.now(io));
+            last_lat = res.cost;
+            last_res = res.resources_used;
+            last_exact = res.is_exact;
+            res.deinit(gpa);
+        }
+        const avg_ms = @as(f64, @floatFromInt(total_ns)) / @as(f64, @floatFromInt(runs)) / 1e6;
+        try out.print("G11a.3D MultiBudget (8L [SMEM,Reg,Scr]):    {d:7.3} ms  (lat={d:.1}us, [{d:.0},{d:.0},{d:.0}], exact={})\n", .{
+            avg_ms, last_lat, last_res[0], last_res[1], last_res[2], last_exact,
+        });
+    }
+
+    // G11b: Treewidth DP Exact Multi-Root Extraction on 64L & 128L Coupled Shared Diamonds
+    {
+        const DiamOp = union(enum) {
+            inp: u16,
+            shared_proj: [2]Id,
+            alt_a: [2]Id,
+            alt_b: [2]Id,
+            branch_l: [1]Id,
+            branch_r: [1]Id,
+            join_step: [2]Id,
+            pub fn children(self: *const @This()) []const Id {
+                return switch (self.*) {
+                    .inp => &.{},
+                    .shared_proj, .alt_a, .alt_b, .join_step => |*c| c,
+                    .branch_l, .branch_r => |*c| c,
+                };
+            }
+            pub fn childrenMut(self: *@This()) []Id {
+                return switch (self.*) {
+                    .inp => &.{},
+                    .shared_proj, .alt_a, .alt_b, .join_step => |*c| c,
+                    .branch_l, .branch_r => |*c| c,
+                };
+            }
+        };
+        const DiamCost = struct {
+            pub const Cost = f64;
+            pub fn nodeCost(_: *const @This(), n: *const DiamOp) f64 {
+                return switch (n.*) {
+                    .inp => 0.0,
+                    .shared_proj => 6.0,
+                    .alt_a, .alt_b => 5.0,
+                    .branch_l, .branch_r => 2.0,
+                    .join_step => 3.0,
+                };
+            }
+        };
+        const cf = DiamCost{};
+        for ([_]usize{ 64, 128 }) |n_layers| {
+            var g = EGraph(DiamOp, NoAnalysis).init(gpa);
+            defer g.deinit();
+            var h = try g.add(.{ .inp = 0 });
+            var tap1 = h;
+            var tap2 = h;
+            for (0..n_layers) |layer| {
+                const w = try g.add(.{ .inp = @intCast(layer + 1) });
+                const sp = try g.add(.{ .shared_proj = .{ h, w } });
+                const aa = try g.add(.{ .alt_a = .{ h, w } });
+                const ab = try g.add(.{ .alt_b = .{ h, w } });
+                const bl_s = try g.add(.{ .branch_l = .{sp} });
+                const bl_a = try g.add(.{ .branch_l = .{aa} });
+                _ = try g.union_(bl_s, bl_a);
+                const br_s = try g.add(.{ .branch_r = .{sp} });
+                const br_b = try g.add(.{ .branch_r = .{ab} });
+                _ = try g.union_(br_s, br_b);
+                h = try g.add(.{ .join_step = .{ bl_s, br_s } });
+                if (layer == n_layers / 3) tap1 = h;
+                if (layer == (2 * n_layers) / 3) tap2 = h;
+            }
+            _ = try g.rebuild();
+            const roots = [_]Id{ tap1, tap2, h };
+
+            const runs: usize = 10;
+            var total_ns: u64 = 0;
+            var last_cost: f64 = 0;
+            var last_tw: usize = 0;
+            var last_states: usize = 0;
+            var last_shared: usize = 0;
+            for (0..runs) |_| {
+                const t0 = Io.Clock.awake.now(io);
+                var res = try eg.extractTreewidthOptimal(DiamOp, NoAnalysis, DiamCost, gpa, &g, &cf, &roots, .{});
+                total_ns += elapsedNs(t0, Io.Clock.awake.now(io));
+                last_cost = res.cost;
+                last_tw = res.treewidth;
+                last_states = res.max_bag_states;
+                last_shared = res.shared_classes;
+                res.deinit(gpa);
+            }
+            const avg_ms = @as(f64, @floatFromInt(total_ns)) / @as(f64, @floatFromInt(runs)) / 1e6;
+            try out.print("G11b.{d:3}L Treewidth DP 3-Root Exact:        {d:7.3} ms  (cost={d:.1}, tw={}, max_st={}, shared={})\n", .{
+                n_layers, avg_ms, last_cost, last_tw, last_states, last_shared,
+            });
+        }
+    }
+
+    // G11c: C-ABI End-to-End Round-Trip (`add` + `extract_dag` + `save/load_snapshot`)
+    {
+        const c_abi = eg.c_abi;
+        const runs: usize = 50;
+        var total_ns: u64 = 0;
+        for (0..runs) |_| {
+            const t0 = Io.Clock.awake.now(io);
+            const h = c_abi.egraph_new().?;
+            const a = c_abi.egraph_add_node(h, 0, 1, null, 0);
+            const b = c_abi.egraph_add_node(h, 0, 2, null, 0);
+            const chs = [_]u32{ a, b };
+            const s1 = c_abi.egraph_add_node(h, 2, 0, &chs, 2);
+            const s2 = c_abi.egraph_add_node(h, 3, 0, &chs, 2);
+            _ = c_abi.egraph_union(h, s1, s2);
+            _ = c_abi.egraph_rebuild(h);
+            const rts = [_]u32{s1};
+            const costs = [_]f64{ 0.0, 0.0, 10.0, 4.0 };
+            var er: c_abi.EGraphExtractResult = .{};
+            _ = c_abi.egraph_extract_dag(h, &rts, 1, &costs, costs.len, &er);
+            c_abi.egraph_extract_result_free(&er);
+            var sp: ?[*]u8 = null;
+            var sl: usize = 0;
+            _ = c_abi.egraph_save_snapshot(h, &sp, &sl);
+            const h2 = c_abi.egraph_load_snapshot(sp, sl).?;
+            c_abi.egraph_bytes_free(sp, sl);
+            c_abi.egraph_free(h2);
+            c_abi.egraph_free(h);
+            total_ns += elapsedNs(t0, Io.Clock.awake.now(io));
+        }
+        const avg_us = @as(f64, @floatFromInt(total_ns)) / @as(f64, @floatFromInt(runs)) / 1e3;
+        try out.print("G11c.C-ABI End-to-End (+Extract+Snapshot):  {d:7.1} us\n", .{avg_us});
+    }
+
     try out.flush();
 }

@@ -21,6 +21,8 @@ pub const colored = @import("colored.zig");
 pub const snapshot = @import("snapshot.zig");
 pub const slotted = @import("slotted.zig");
 pub const dsl = @import("cli_dsl.zig");
+pub const treewidth = @import("treewidth.zig");
+pub const c_abi = @import("c_abi.zig");
 
 pub const Justification = explain.Justification;
 pub const ProofError = explain.ProofError;
@@ -88,6 +90,14 @@ pub const ResourceBudget = extract.ResourceBudget;
 pub const ConstrainedExtractError = extract.ConstrainedExtractError;
 pub const ConstrainedDagExtractor = extract.ConstrainedDagExtractor;
 pub const extractConstrainedOptimal = extract.extractConstrainedOptimal;
+pub const MultiResourceBudget = extract.MultiResourceBudget;
+pub const MultiBudgetDagExtractor = extract.MultiBudgetDagExtractor;
+pub const extractMultiBudgetOptimal = extract.extractMultiBudgetOptimal;
+pub const TreewidthConfig = treewidth.TreewidthConfig;
+pub const TreewidthError = treewidth.TreewidthError;
+pub const TreewidthDagExtractor = treewidth.TreewidthDagExtractor;
+pub const extractTreewidthOptimal = treewidth.extractTreewidthOptimal;
+pub const extractOptimalAuto = treewidth.extractOptimalAuto;
 
 pub const DeltaNodeTracker = semi_naive.DeltaNodeTracker;
 pub const DeltaPartition = semi_naive.DeltaPartition;

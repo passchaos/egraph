@@ -4888,3 +4888,386 @@ test "G10 CLI .eg Benchmark Suite Parity: algebra, transitive closure, SSSP & st
     ;
     try sess.evalSource(script, &out);
 }
+
+// ============================================================================
+// G11 Tests: Multi-Dimensional [SMEM, Regs, Scratch] Extraction,
+//            Min-Fill Treewidth DP (64L/128L) & Zero-Dep C-ABI `libegraph`!
+// ============================================================================
+
+test "G11 Multi-Dimensional extractMultiBudgetOptimal: simultaneous [SMEM, Regs, Workspace] ceilings & InfeasibleBudget" {
+    const KernelOp = union(enum) {
+        inp: u8,
+        /// Fast, SMEM-heavy: lat=10, [SMEM=96, Regs=64, Scratch=100]
+        fast_smem: [1]Id,
+        /// Fast, Reg-heavy: lat=11, [SMEM=32, Regs=120, Scratch=100]
+        fast_reg: [1]Id,
+        /// Balanced: lat=16, [SMEM=40, Regs=80, Scratch=50]
+        balanced: [1]Id,
+        /// Ultra-lite: lat=24, [SMEM=16, Regs=48, Scratch=20]
+        lite: [1]Id,
+
+        pub fn children(self: *const @This()) []const Id {
+            return switch (self.*) {
+                .inp => &.{},
+                .fast_smem, .fast_reg, .balanced, .lite => |*c| c,
+            };
+        }
+        pub fn childrenMut(self: *@This()) []Id {
+            return switch (self.*) {
+                .inp => &.{},
+                .fast_smem, .fast_reg, .balanced, .lite => |*c| c,
+            };
+        }
+    };
+    const KernelCost3D = struct {
+        pub fn nodeCost(_: *const @This(), n: *const KernelOp) f64 {
+            return switch (n.*) {
+                .inp => 0.0,
+                .fast_smem => 10.0,
+                .fast_reg => 11.0,
+                .balanced => 16.0,
+                .lite => 24.0,
+            };
+        }
+        pub fn nodeResources(_: *const @This(), n: *const KernelOp) [3]f64 {
+            return switch (n.*) {
+                .inp => .{ 0.0, 0.0, 0.0 },
+                .fast_smem => .{ 96.0, 64.0, 100.0 },
+                .fast_reg => .{ 32.0, 120.0, 100.0 },
+                .balanced => .{ 40.0, 80.0, 50.0 },
+                .lite => .{ 16.0, 48.0, 20.0 },
+            };
+        }
+    };
+
+    var g = EGraph(KernelOp, NoAnalysis).init(testing.allocator);
+    defer g.deinit();
+    var h = try g.add(.{ .inp = 0 });
+    for (0..4) |_| {
+        const a = try g.add(.{ .fast_smem = .{h} });
+        const b = try g.add(.{ .fast_reg = .{h} });
+        const c = try g.add(.{ .balanced = .{h} });
+        const d = try g.add(.{ .lite = .{h} });
+        _ = try g.union_(a, b);
+        _ = try g.union_(a, c);
+        _ = try g.union_(a, d);
+        h = a;
+    }
+    _ = try g.rebuild();
+    const cf = KernelCost3D{};
+
+    // Enforce ALL 3 dimensions simultaneously:
+    //   max_total = [SMEM <= 227, Regs <= 300, Scratch <= 260]
+    //   max_node  = [SMEM <= 96,  Regs <= 112, Scratch <= 100]  (prunes fast_reg=120!)
+    // Feasible combinations without fast_reg (SMEM<=227, Regs<=300, Scratch<=260):
+    //   - 1 fast_smem + 3 balanced: SMEM=216<=227, Regs=304>300 (INFEASIBLE on Regs!)
+    //   - 2 fast_smem + 2 lite:     SMEM=224<=227, Regs=224<=300, Scratch=240<=260 -> lat = 20+48 = 68
+    //   - 1 fast_smem + 2 balanced + 1 lite: SMEM=192<=227, Regs=272<=300, Scratch=220<=260 -> lat = 10+32+24 = 66!
+    //   - 3 balanced + 1 lite:      SMEM=136<=227, Regs=288<=300, Scratch=170<=260 -> lat = 48+24 = 72
+    // Exact global minimum = 66.0!
+    var res = try eg.extractMultiBudgetOptimal(KernelOp, NoAnalysis, KernelCost3D, 3, testing.allocator, &g, &cf, &.{h}, .{
+        .max_total = .{ 227.0, 300.0, 260.0 },
+        .max_node = .{ 96.0, 112.0, 100.0 },
+    });
+    defer res.deinit(testing.allocator);
+
+    try testing.expect(res.is_exact);
+    try testing.expectApproxEqAbs(@as(f64, 66.0), res.cost, 1e-6);
+    try testing.expect(res.resources_used[0] <= 227.0);
+    try testing.expect(res.resources_used[1] <= 300.0);
+    try testing.expect(res.resources_used[2] <= 260.0);
+    try testing.expect(res.peak_node_resources[1] <= 112.0);
+    try testing.expectEqual(@as(f64, 0.0), res.optimality_gap_pct);
+
+    // Tightening dimension 2 (Scratch <= 70, min possible = 4*20 = 80) -> `error.InfeasibleBudget`!
+    try testing.expectError(
+        error.InfeasibleBudget,
+        eg.extractMultiBudgetOptimal(KernelOp, NoAnalysis, KernelCost3D, 3, testing.allocator, &g, &cf, &.{h}, .{
+            .max_total = .{ 500.0, 500.0, 70.0 },
+        }),
+    );
+}
+
+fn oomScenarioG11MultiBudget(allocator: Allocator) !void {
+    const Op = union(enum) {
+        inp: u8,
+        a: [1]Id,
+        b: [1]Id,
+        pub fn children(self: *const @This()) []const Id {
+            return switch (self.*) {
+                .inp => &.{},
+                .a, .b => |*c| c,
+            };
+        }
+        pub fn childrenMut(self: *@This()) []Id {
+            return switch (self.*) {
+                .inp => &.{},
+                .a, .b => |*c| c,
+            };
+        }
+    };
+    const CF = struct {
+        pub fn nodeCost(_: *const @This(), n: *const Op) f64 {
+            return switch (n.*) {
+                .inp => 0.0,
+                .a => 10.0,
+                .b => 18.0,
+            };
+        }
+        pub fn nodeResources(_: *const @This(), n: *const Op) [3]f64 {
+            return switch (n.*) {
+                .inp => .{ 0.0, 0.0, 0.0 },
+                .a => .{ 60.0, 80.0, 50.0 },
+                .b => .{ 20.0, 30.0, 20.0 },
+            };
+        }
+    };
+    var g = EGraph(Op, NoAnalysis).init(allocator);
+    defer g.deinit();
+    var h = try g.add(.{ .inp = 0 });
+    for (0..3) |_| {
+        const x = try g.add(.{ .a = .{h} });
+        const y = try g.add(.{ .b = .{h} });
+        _ = try g.union_(x, y);
+        h = x;
+    }
+    _ = try g.rebuild();
+    const cf = CF{};
+    var res = try eg.extractMultiBudgetOptimal(Op, NoAnalysis, CF, 3, allocator, &g, &cf, &.{h}, .{
+        .max_total = .{ 100.0, 150.0, 100.0 },
+    });
+    defer res.deinit(allocator);
+    try testing.expect(res.is_exact);
+    try testing.expectApproxEqAbs(@as(f64, 46.0), res.cost, 1e-6);
+}
+
+test "OOM safety: zero leaks in G11 Multi-Dimensional extractMultiBudgetOptimal" {
+    try testing.checkAllAllocationFailures(testing.allocator, oomScenarioG11MultiBudget, .{});
+}
+
+test "G11 Treewidth DP Exact Solver: 64L/128L shared diamonds, BnB parity & extractOptimalAuto" {
+    const DiamOp = union(enum) {
+        inp: u16,
+        shared_proj: [2]Id, // cost 6.0 (optimal when shared!)
+        alt_a: [2]Id, // cost 5.0
+        alt_b: [2]Id, // cost 5.0
+        branch_l: [1]Id, // cost 2.0
+        branch_r: [1]Id, // cost 2.0
+        join_step: [2]Id, // cost 3.0
+        pub fn children(self: *const @This()) []const Id {
+            return switch (self.*) {
+                .inp => &.{},
+                .shared_proj, .alt_a, .alt_b, .join_step => |*c| c,
+                .branch_l, .branch_r => |*c| c,
+            };
+        }
+        pub fn childrenMut(self: *@This()) []Id {
+            return switch (self.*) {
+                .inp => &.{},
+                .shared_proj, .alt_a, .alt_b, .join_step => |*c| c,
+                .branch_l, .branch_r => |*c| c,
+            };
+        }
+    };
+    const DiamCost = struct {
+        pub const Cost = f64;
+        pub fn nodeCost(_: *const @This(), n: *const DiamOp) f64 {
+            return switch (n.*) {
+                .inp => 0.0,
+                .shared_proj => 6.0,
+                .alt_a, .alt_b => 5.0,
+                .branch_l, .branch_r => 2.0,
+                .join_step => 3.0,
+            };
+        }
+    };
+    const cf = DiamCost{};
+
+    // 1. Exact parity with BnB on a 12L multi-root shared diamond + 64L & 128L scaling!
+    for ([_]usize{ 12, 64, 128 }) |n_layers| {
+        var g = EGraph(DiamOp, NoAnalysis).init(testing.allocator);
+        defer g.deinit();
+        var h = try g.add(.{ .inp = 0 });
+        var tap1 = h;
+        var tap2 = h;
+        for (0..n_layers) |layer| {
+            const w = try g.add(.{ .inp = @intCast(layer + 1) });
+            const sp = try g.add(.{ .shared_proj = .{ h, w } });
+            const aa = try g.add(.{ .alt_a = .{ h, w } });
+            const ab = try g.add(.{ .alt_b = .{ h, w } });
+            const bl_s = try g.add(.{ .branch_l = .{sp} });
+            const bl_a = try g.add(.{ .branch_l = .{aa} });
+            _ = try g.union_(bl_s, bl_a);
+            const br_s = try g.add(.{ .branch_r = .{sp} });
+            const br_b = try g.add(.{ .branch_r = .{ab} });
+            _ = try g.union_(br_s, br_b);
+            h = try g.add(.{ .join_step = .{ bl_s, br_s } });
+            if (layer == n_layers / 3) tap1 = h;
+            if (layer == (2 * n_layers) / 3) tap2 = h;
+        }
+        _ = try g.rebuild();
+        const roots = [_]Id{ tap1, tap2, h };
+
+        var tw_res = try eg.extractTreewidthOptimal(DiamOp, NoAnalysis, DiamCost, testing.allocator, &g, &cf, &roots, .{});
+        defer tw_res.deinit(testing.allocator);
+
+        const expected = @as(f64, @floatFromInt(n_layers)) * 13.0;
+        try testing.expect(tw_res.is_exact);
+        try testing.expectApproxEqAbs(expected, tw_res.cost, 1e-6);
+        try testing.expect(tw_res.treewidth <= 6);
+        try testing.expect(tw_res.shared_classes >= n_layers);
+
+        if (n_layers == 12) {
+            // Cross-verify bit-exact cost equality against OptimalDagExtractor (BnB)!
+            var bnb_res = try eg.extractMultiRootOptimal(DiamOp, NoAnalysis, DiamCost, testing.allocator, &g, &cf, &roots, .{});
+            defer bnb_res.deinit(testing.allocator);
+            try testing.expectApproxEqAbs(bnb_res.cost, tw_res.cost, 1e-6);
+
+            // Verify `extractOptimalAuto` works both via Treewidth DP and via forced BnB fallback (`max_treewidth = 1`)!
+            var auto_tw = try eg.extractOptimalAuto(DiamOp, NoAnalysis, DiamCost, testing.allocator, &g, &cf, &roots, .{ .max_treewidth = 10 }, .{});
+            defer auto_tw.deinit(testing.allocator);
+            try testing.expectApproxEqAbs(expected, auto_tw.cost, 1e-6);
+
+            var auto_fb = try eg.extractOptimalAuto(DiamOp, NoAnalysis, DiamCost, testing.allocator, &g, &cf, &roots, .{ .max_treewidth = 1 }, .{});
+            defer auto_fb.deinit(testing.allocator);
+            try testing.expectApproxEqAbs(expected, auto_fb.cost, 1e-6);
+        }
+    }
+}
+
+fn oomScenarioG11Treewidth(allocator: Allocator) !void {
+    const Op = union(enum) {
+        inp: u8,
+        sh: [2]Id,
+        alt_a: [2]Id,
+        alt_b: [2]Id,
+        l: [1]Id,
+        r: [1]Id,
+        j: [2]Id,
+        pub fn children(self: *const @This()) []const Id {
+            return switch (self.*) {
+                .inp => &.{},
+                .sh, .alt_a, .alt_b, .j => |*c| c,
+                .l, .r => |*c| c,
+            };
+        }
+        pub fn childrenMut(self: *@This()) []Id {
+            return switch (self.*) {
+                .inp => &.{},
+                .sh, .alt_a, .alt_b, .j => |*c| c,
+                .l, .r => |*c| c,
+            };
+        }
+    };
+    const CF = struct {
+        pub const Cost = f64;
+        pub fn nodeCost(_: *const @This(), n: *const Op) f64 {
+            return switch (n.*) {
+                .inp => 0.0,
+                .sh => 6.0,
+                .alt_a, .alt_b => 5.0,
+                .l, .r => 2.0,
+                .j => 3.0,
+            };
+        }
+    };
+    var g = EGraph(Op, NoAnalysis).init(allocator);
+    defer g.deinit();
+    const x = try g.add(.{ .inp = 0 });
+    const w = try g.add(.{ .inp = 1 });
+    const s = try g.add(.{ .sh = .{ x, w } });
+    const a = try g.add(.{ .alt_a = .{ x, w } });
+    const b = try g.add(.{ .alt_b = .{ x, w } });
+    const l1 = try g.add(.{ .l = .{s} });
+    const l2 = try g.add(.{ .l = .{a} });
+    _ = try g.union_(l1, l2);
+    const r1 = try g.add(.{ .r = .{s} });
+    const r2 = try g.add(.{ .r = .{b} });
+    _ = try g.union_(r1, r2);
+    const top = try g.add(.{ .j = .{ l1, r1 } });
+    _ = try g.rebuild();
+
+    const cf = CF{};
+    var res = try eg.extractTreewidthOptimal(Op, NoAnalysis, CF, allocator, &g, &cf, &.{top}, .{});
+    defer res.deinit(allocator);
+    try testing.expectApproxEqAbs(@as(f64, 13.0), res.cost, 1e-6);
+}
+
+test "OOM safety: zero leaks in G11 TreewidthDagExtractor Min-Fill Tree Decomposition & Bag DP" {
+    try testing.checkAllAllocationFailures(testing.allocator, oomScenarioG11Treewidth, .{});
+}
+
+test "G11 C-ABI libegraph round-trip: handle, nodes, union, rebuild, extract_dag, EGRPH01 snapshot & dsl_eval" {
+    const c_abi = eg.c_abi;
+    const h = c_abi.egraph_new() orelse return error.OutOfMemory;
+    defer c_abi.egraph_free(h);
+
+    const a = c_abi.egraph_add_node(h, 0, 10, null, 0);
+    const b = c_abi.egraph_add_node(h, 0, 20, null, 0);
+    const chs = [_]u32{ a, b };
+    const add_ab = c_abi.egraph_add_node(h, 2, 0, &chs, 2);
+    const fused = c_abi.egraph_add_node(h, 3, 0, &chs, 2);
+    try testing.expectEqual(@as(c_int, 1), c_abi.egraph_union(h, add_ab, fused));
+    _ = c_abi.egraph_rebuild(h);
+    try testing.expectEqual(c_abi.egraph_find(h, add_ab), c_abi.egraph_find(h, fused));
+
+    // Extract optimal DAG via C-ABI (op 0 = 0.0, op 2 = 10.0, op 3 = 4.0 -> picks fused op 3!)
+    const roots = [_]u32{add_ab};
+    const op_costs = [_]f64{ 0.0, 0.0, 10.0, 4.0 };
+    var ext_res: c_abi.EGraphExtractResult = .{};
+    try testing.expectEqual(@as(c_int, 0), c_abi.egraph_extract_dag(h, &roots, 1, &op_costs, op_costs.len, &ext_res));
+    defer c_abi.egraph_extract_result_free(&ext_res);
+    try testing.expectEqual(@as(c_int, 1), ext_res.is_exact);
+    try testing.expectApproxEqAbs(@as(f64, 4.0), ext_res.total_cost, 1e-6);
+
+    // Save & reload SHA-256 EGRPH01 binary snapshot via C-ABI!
+    var snap_ptr: ?[*]u8 = null;
+    var snap_len: usize = 0;
+    try testing.expectEqual(@as(c_int, 0), c_abi.egraph_save_snapshot(h, &snap_ptr, &snap_len));
+    defer c_abi.egraph_bytes_free(snap_ptr, snap_len);
+    try testing.expect(snap_len > 64);
+
+    const h2 = c_abi.egraph_load_snapshot(snap_ptr, snap_len) orelse return error.InvalidSnapshot;
+    defer c_abi.egraph_free(h2);
+    try testing.expectEqual(c_abi.egraph_class_count(h), c_abi.egraph_class_count(h2));
+    try testing.expectEqual(c_abi.egraph_find(h, add_ab), c_abi.egraph_find(h2, fused));
+
+    // Evaluate S-expression DSL script via C-ABI!
+    const dsl_src = "(datatype E (Add E E)) (rewrite (Add x 0) x) (let e (Add k 0)) (run 3) (extract e)";
+    var out_ptr: ?[*]u8 = null;
+    var out_len: usize = 0;
+    try testing.expectEqual(@as(c_int, 0), c_abi.egraph_dsl_eval(dsl_src.ptr, dsl_src.len, &out_ptr, &out_len));
+    defer c_abi.egraph_bytes_free(out_ptr, out_len);
+    try testing.expectEqualStrings("k\n", out_ptr.?[0..out_len]);
+}
+
+fn oomScenarioG11CAbi(allocator: Allocator) !void {
+    const c_abi = eg.c_abi;
+    const h = try c_abi.createHandle(allocator);
+    defer c_abi.destroyHandle(h);
+
+    const a = try h.egraph.add(eg.dsl.DynNode.makeInt(1));
+    const b = try h.egraph.add(eg.dsl.DynNode.makeInt(2));
+    const sum = try h.egraph.add(eg.dsl.DynNode.makeCtor(2, &.{ a, b }));
+    const fast = try h.egraph.add(eg.dsl.DynNode.makeCtor(3, &.{ a, b }));
+    _ = try h.egraph.union_(sum, fast);
+    _ = try h.egraph.rebuild();
+
+    var ext = try c_abi.extractDagWithAllocator(allocator, h, &.{@intFromEnum(sum)}, &.{ 0.0, 0.0, 10.0, 3.0 });
+    defer c_abi.freeExtractResultWithAllocator(allocator, &ext);
+    try testing.expectApproxEqAbs(@as(f64, 3.0), ext.total_cost, 1e-6);
+
+    const bytes = try eg.saveSnapshot(eg.dsl.DynNode, NoAnalysis, allocator, &h.egraph);
+    defer allocator.free(bytes);
+    const h2 = try c_abi.loadSnapshotWithAllocator(allocator, bytes);
+    defer c_abi.destroyHandle(h2);
+    try testing.expectEqual(h.egraph.classCount(), h2.egraph.classCount());
+
+    const dsl_out = try c_abi.dslEvalWithAllocator(allocator, "(datatype E (Add E E)) (rewrite (Add x 0) x) (let e (Add p 0)) (run 2) (extract e)");
+    defer allocator.free(dsl_out);
+    try testing.expectEqualStrings("p\n", dsl_out);
+}
+
+test "OOM safety: zero leaks in G11 C-ABI handle, extract_dag, snapshot & dsl_eval" {
+    try testing.checkAllAllocationFailures(testing.allocator, oomScenarioG11CAbi, .{});
+}
