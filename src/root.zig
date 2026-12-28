@@ -19,8 +19,12 @@ pub const schedule = @import("schedule.zig");
 pub const semi_naive = @import("semi_naive.zig");
 pub const colored = @import("colored.zig");
 pub const snapshot = @import("snapshot.zig");
+pub const slotted = @import("slotted.zig");
+pub const dsl = @import("cli_dsl.zig");
 
 pub const Justification = explain.Justification;
+pub const ProofError = explain.ProofError;
+pub const ProofCertificate = explain.ProofCertificate;
 pub const ProofStep = explain.ProofStep;
 pub const Explanation = explain.Explanation;
 pub const ExplanationForest = explain.ExplanationForest;
@@ -96,6 +100,12 @@ pub const SnapshotHeader = snapshot.SnapshotHeader;
 pub const verifySnapshot = snapshot.verifySnapshot;
 pub const saveSnapshot = snapshot.saveSnapshot;
 pub const loadSnapshot = snapshot.loadSnapshot;
+
+pub const Slot = slotted.Slot;
+pub const SlotMap = slotted.SlotMap;
+pub const AppliedId = slotted.AppliedId;
+pub const SlottedNode = slotted.SlottedNode;
+pub const SlottedEGraph = slotted.SlottedEGraph;
 
 test {
     _ = @import("tests.zig");

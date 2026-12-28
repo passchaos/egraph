@@ -1,0 +1,1162 @@
+//! Zero-Dependency `egglog`-Style S-Expression DSL Engine (`src/cli_dsl.zig`).
+//!
+//! Powers the standalone `zig-out/bin/egraph` CLI AND embeds cleanly into any Zig
+//! program or exhaustive OOM test suite. Supports:
+//! - `(datatype Name (Ctor Type1 ...) ...)` — dynamic constructors backed by `EGraph(DynNode, NoAnalysis)`
+//! - `(relation Name (Type1 ...) [:merge min|max|sum_sat|bit_or|bit_and])` & `(function Name (K...) V [:merge ...])`
+//! - `(let name expr)`, `(union e1 e2)`, `(set (Rel k...) val)`, `(delete (Rel k...))`, `(subsume (Rel k...))`
+//! - `(rewrite lhs rhs)` — algebraic e-graph rewrite rules with automatic variable binding
+//! - `(rule (body... (not neg...) (!= a b) ...) (head...))` — relational rules with stratified anti-join
+//! - `(run N)` — saturates both `EGraph` rules and stratified relational rules up to `N` iterations
+//! - `(extract expr)` — optimal `TreeExtractor` extraction formatted as S-expression
+//! - `(query (Rel ...))` — Free-Join relational query output
+//! - `(check (= e1 e2))` & `(check (Rel v1 ...))` — assertion checks (`error.CheckFailed` on mismatch)
+//! - `(save-snapshot "path")` & `(load-snapshot "path")` — G8 SHA-256 `EGRPH01` binary persistence!
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Id = @import("id.zig").Id;
+const EGraph = @import("egraph.zig").EGraph;
+const NoAnalysis = @import("analysis.zig").NoAnalysis;
+const pat_mod = @import("pattern.zig");
+const Pattern = pat_mod.Pattern;
+const OwnedPattern = pat_mod.OwnedPattern;
+const PatternBuilder = pat_mod.PatternBuilder;
+const Rewrite = pat_mod.Rewrite;
+const Runner = @import("runner.zig").Runner;
+const extract_mod = @import("extract.zig");
+const AstSize = extract_mod.AstSize;
+const TreeExtractor = extract_mod.TreeExtractor;
+const rel = @import("relational.zig");
+const snap = @import("snapshot.zig");
+
+/// Compact pure-value dynamic AST e-node compatible with `DefaultCodec` (`EGRPH01` snapshots),
+/// `FlatHashcons`, `CompiledProgram` E-Machine, and `TreeExtractor`/`DagExtractor`.
+pub const DynNode = struct {
+    pub const op_int: u16 = 0;
+    pub const op_sym: u16 = 1;
+    pub const op_ctor_base: u16 = 2;
+    pub const max_arity: usize = 4;
+
+    op: u16,
+    payload: i64 = 0,
+    children_buf: [max_arity]Id = .{ .invalid, .invalid, .invalid, .invalid },
+    arity: u8 = 0,
+
+    pub fn children(self: *const DynNode) []const Id {
+        return self.children_buf[0..self.arity];
+    }
+
+    pub fn childrenMut(self: *DynNode) []Id {
+        return self.children_buf[0..self.arity];
+    }
+
+    pub fn opTag(self: *const DynNode) u32 {
+        return self.op;
+    }
+
+    pub fn makeInt(v: i64) DynNode {
+        return .{ .op = op_int, .payload = v, .arity = 0 };
+    }
+
+    pub fn makeSym(sym_id: u32) DynNode {
+        return .{ .op = op_sym, .payload = @intCast(sym_id), .arity = 0 };
+    }
+
+    pub fn makeCtor(op: u16, args: []const Id) DynNode {
+        var n = DynNode{ .op = op, .payload = 0, .arity = @intCast(args.len) };
+        for (args, 0..) |a, i| n.children_buf[i] = a;
+        return n;
+    }
+};
+
+pub const DslError = Allocator.Error || snap.SnapshotError || rel.StratificationError || extract_mod.ExtractError || error{
+    SyntaxError,
+    UnknownCommand,
+    UnknownSymbol,
+    UnknownRelation,
+    ArityMismatch,
+    CheckFailed,
+    SnapshotIoError,
+    UnsupportedFeature,
+};
+
+pub const SExpr = union(enum) {
+    int: i64,
+    str: []const u8,
+    sym: []const u8,
+    list: []SExpr,
+
+    pub fn deinit(self: *SExpr, allocator: Allocator) void {
+        switch (self.*) {
+            .list => |items| {
+                for (items) |*it| it.deinit(allocator);
+                allocator.free(items);
+            },
+            .str => |s| allocator.free(s),
+            .sym => |s| allocator.free(s),
+            .int => {},
+        }
+    }
+};
+
+/// Parses a sequence of top-level S-expressions (ignoring `; ...` line comments).
+pub fn parseProgram(allocator: Allocator, src: []const u8) (Allocator.Error || error{SyntaxError})![]SExpr {
+    var forms: std.ArrayList(SExpr) = .empty;
+    errdefer {
+        for (forms.items) |*f| f.deinit(allocator);
+        forms.deinit(allocator);
+    }
+
+    var pos: usize = 0;
+    while (true) {
+        skipWsAndComments(src, &pos);
+        if (pos >= src.len) break;
+        var expr = try parseOne(allocator, src, &pos);
+        errdefer expr.deinit(allocator);
+        try forms.append(allocator, expr);
+    }
+    return forms.toOwnedSlice(allocator);
+}
+
+fn skipWsAndComments(src: []const u8, pos: *usize) void {
+    while (pos.* < src.len) {
+        const c = src[pos.*];
+        if (c == ' ' or c == '\t' or c == '\n' or c == '\r') {
+            pos.* += 1;
+        } else if (c == ';') {
+            while (pos.* < src.len and src[pos.*] != '\n') pos.* += 1;
+        } else {
+            break;
+        }
+    }
+}
+
+fn parseOne(allocator: Allocator, src: []const u8, pos: *usize) (Allocator.Error || error{SyntaxError})!SExpr {
+    skipWsAndComments(src, pos);
+    if (pos.* >= src.len) return error.SyntaxError;
+
+    const c = src[pos.*];
+    if (c == '(') {
+        pos.* += 1;
+        var list: std.ArrayList(SExpr) = .empty;
+        errdefer {
+            for (list.items) |*it| it.deinit(allocator);
+            list.deinit(allocator);
+        }
+        while (true) {
+            skipWsAndComments(src, pos);
+            if (pos.* >= src.len) return error.SyntaxError;
+            if (src[pos.*] == ')') {
+                pos.* += 1;
+                return .{ .list = try list.toOwnedSlice(allocator) };
+            }
+            var child = try parseOne(allocator, src, pos);
+            errdefer child.deinit(allocator);
+            try list.append(allocator, child);
+        }
+    }
+    if (c == ')') return error.SyntaxError;
+
+    if (c == '"') {
+        pos.* += 1;
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        while (pos.* < src.len and src[pos.*] != '"') {
+            if (src[pos.*] == '\\' and pos.* + 1 < src.len) {
+                pos.* += 1;
+                const esc = switch (src[pos.*]) {
+                    'n' => @as(u8, '\n'),
+                    't' => @as(u8, '\t'),
+                    'r' => @as(u8, '\r'),
+                    '"' => @as(u8, '"'),
+                    '\\' => @as(u8, '\\'),
+                    else => src[pos.*],
+                };
+                try out.append(allocator, esc);
+                pos.* += 1;
+            } else {
+                try out.append(allocator, src[pos.*]);
+                pos.* += 1;
+            }
+        }
+        if (pos.* >= src.len or src[pos.*] != '"') return error.SyntaxError;
+        pos.* += 1;
+        return .{ .str = try out.toOwnedSlice(allocator) };
+    }
+
+    // Atom: integer or symbol.
+    const start = pos.*;
+    while (pos.* < src.len) {
+        const ch = src[pos.*];
+        if (ch == ' ' or ch == '\t' or ch == '\n' or ch == '\r' or ch == '(' or ch == ')' or ch == ';' or ch == '"') break;
+        pos.* += 1;
+    }
+    const tok = src[start..pos.*];
+    if (tok.len == 0) return error.SyntaxError;
+
+    if (std.fmt.parseInt(i64, tok, 10)) |num| {
+        return .{ .int = num };
+    } else |_| {}
+
+    const owned_sym = try allocator.dupe(u8, tok);
+    return .{ .sym = owned_sym };
+}
+
+const CtorInfo = struct {
+    name: []u8,
+    op: u16,
+    arity: u8,
+};
+
+const StoredRewrite = struct {
+    name: []u8,
+    lhs: OwnedPattern(DynNode),
+    rhs: OwnedPattern(DynNode),
+
+    fn deinit(self: *StoredRewrite, allocator: Allocator) void {
+        allocator.free(self.name);
+        self.lhs.deinit(allocator);
+        self.rhs.deinit(allocator);
+    }
+};
+
+const StoredRelRule = struct {
+    name: []u8,
+    atoms: []rel.Atom,
+    atom_terms: [][]rel.QueryTerm,
+    not_in: []rel.NegatedAtom,
+    neg_terms: [][]rel.QueryTerm,
+    filters: []rel.Filter,
+    actions: []rel.RuleAction,
+    action_args: [][]rel.ActionTerm,
+
+    fn deinit(self: *StoredRelRule, allocator: Allocator) void {
+        allocator.free(self.name);
+        for (self.atom_terms) |ts| allocator.free(ts);
+        allocator.free(self.atom_terms);
+        allocator.free(self.atoms);
+        for (self.neg_terms) |ts| allocator.free(ts);
+        allocator.free(self.neg_terms);
+        allocator.free(self.not_in);
+        allocator.free(self.filters);
+        for (self.action_args) |as| allocator.free(as);
+        allocator.free(self.action_args);
+        allocator.free(self.actions);
+    }
+
+    fn asRule(self: *const StoredRelRule) rel.RelationalRule {
+        return .{
+            .name = self.name,
+            .query = .{
+                .atoms = self.atoms,
+                .filters = self.filters,
+                .not_in = self.not_in,
+            },
+            .actions = self.actions,
+        };
+    }
+};
+
+/// Optional host I/O callbacks for `(save-snapshot ...)` and `(load-snapshot ...)`.
+/// When `null`, `DslSession` stores snapshots in an in-memory map keyed by path
+/// (making unit & exhaustive OOM testing 100% deterministic with zero filesystem side effects!).
+pub const FileHooks = struct {
+    ctx: ?*anyopaque = null,
+    writeFile: *const fn (ctx: ?*anyopaque, path: []const u8, bytes: []const u8) anyerror!void,
+    readFile: *const fn (ctx: ?*anyopaque, allocator: Allocator, path: []const u8) anyerror![]u8,
+};
+
+/// Stateful `egglog`-style DSL evaluator combining `EGraph(DynNode, NoAnalysis)`,
+/// `relational.Database`, and G8 `EGRPH01` SHA-256 binary snapshots.
+pub const DslSession = struct {
+    allocator: Allocator,
+    egraph: EGraph(DynNode, NoAnalysis),
+    db: rel.Database,
+    ctors: std.ArrayList(CtorInfo) = .empty,
+    ctor_by_name: std.StringHashMapUnmanaged(usize) = .empty,
+    symbols: std.ArrayList([]u8) = .empty,
+    sym_by_name: std.StringHashMapUnmanaged(u32) = .empty,
+    bindings: std.StringHashMapUnmanaged(Id) = .empty,
+    binding_keys: std.ArrayList([]u8) = .empty,
+    rel_by_name: std.StringHashMapUnmanaged(rel.TableId) = .empty,
+    rel_names: std.ArrayList([]u8) = .empty,
+    rewrites: std.ArrayList(StoredRewrite) = .empty,
+    rel_rules: std.ArrayList(StoredRelRule) = .empty,
+    mem_snapshots: std.StringHashMapUnmanaged([]u8) = .empty,
+    file_hooks: ?FileHooks = null,
+
+    pub fn init(allocator: Allocator) DslSession {
+        return .{
+            .allocator = allocator,
+            .egraph = EGraph(DynNode, NoAnalysis).init(allocator),
+            .db = rel.Database.init(allocator),
+        };
+    }
+
+    pub fn initWithFileHooks(allocator: Allocator, hooks: FileHooks) DslSession {
+        var s = init(allocator);
+        s.file_hooks = hooks;
+        return s;
+    }
+
+    pub fn deinit(self: *DslSession) void {
+        self.egraph.deinit();
+        self.db.deinit();
+
+        for (self.ctors.items) |c| self.allocator.free(c.name);
+        self.ctors.deinit(self.allocator);
+        self.ctor_by_name.deinit(self.allocator);
+
+        for (self.symbols.items) |s| self.allocator.free(s);
+        self.symbols.deinit(self.allocator);
+        self.sym_by_name.deinit(self.allocator);
+
+        for (self.binding_keys.items) |k| self.allocator.free(k);
+        self.binding_keys.deinit(self.allocator);
+        self.bindings.deinit(self.allocator);
+
+        for (self.rel_names.items) |n| self.allocator.free(n);
+        self.rel_names.deinit(self.allocator);
+        self.rel_by_name.deinit(self.allocator);
+
+        for (self.rewrites.items) |*rw| rw.deinit(self.allocator);
+        self.rewrites.deinit(self.allocator);
+
+        for (self.rel_rules.items) |*rr| rr.deinit(self.allocator);
+        self.rel_rules.deinit(self.allocator);
+
+        var sit = self.mem_snapshots.iterator();
+        while (sit.next()) |e| {
+            self.allocator.free(e.key_ptr.*);
+            self.allocator.free(e.value_ptr.*);
+        }
+        self.mem_snapshots.deinit(self.allocator);
+    }
+
+    fn internSymbol(self: *DslSession, name: []const u8) Allocator.Error!u32 {
+        if (self.sym_by_name.get(name)) |sid| return sid;
+        const owned = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(owned);
+        const sid: u32 = @intCast(self.symbols.items.len);
+        try self.symbols.append(self.allocator, owned);
+        errdefer _ = self.symbols.pop();
+        try self.sym_by_name.put(self.allocator, owned, sid);
+        return sid;
+    }
+
+    const sym_val_tag: rel.Value = 0x8000_0000;
+
+    fn intToVal(v: i64) rel.Value {
+        return @bitCast(@as(i32, @truncate(v)));
+    }
+
+    fn internValue(self: *DslSession, expr: SExpr) DslError!rel.Value {
+        return switch (expr) {
+            .int => |v| intToVal(v),
+            .sym => |s| blk: {
+                if (self.bindings.get(s)) |id| break :blk @intFromEnum(self.egraph.find(id));
+                const sid = try self.internSymbol(s);
+                break :blk sym_val_tag | sid;
+            },
+            .str => |s| blk: {
+                const sid = try self.internSymbol(s);
+                break :blk sym_val_tag | sid;
+            },
+            .list => error.SyntaxError,
+        };
+    }
+
+    fn formatValue(self: *const DslSession, v: rel.Value, out: *std.ArrayList(u8)) Allocator.Error!void {
+        if ((v & sym_val_tag) != 0) {
+            const sid: usize = @intCast(v & ~sym_val_tag);
+            if (sid < self.symbols.items.len) {
+                try out.appendSlice(self.allocator, self.symbols.items[sid]);
+                return;
+            }
+        }
+        var num_buf: [32]u8 = undefined;
+        const sl = std.fmt.bufPrint(&num_buf, "{d}", .{v}) catch unreachable;
+        try out.appendSlice(self.allocator, sl);
+    }
+
+    /// Evaluates a full DSL script, appending printed outputs (`(extract ...)`, `(query ...)`, etc.)
+    /// to `out_buf`.
+    pub fn evalSource(self: *DslSession, src: []const u8, out_buf: *std.ArrayList(u8)) DslError!void {
+        const forms = try parseProgram(self.allocator, src);
+        defer {
+            for (forms) |*f| f.deinit(self.allocator);
+            self.allocator.free(forms);
+        }
+        for (forms) |form| {
+            try self.evalCommand(form, out_buf);
+        }
+    }
+
+    fn evalCommand(self: *DslSession, form: SExpr, out_buf: *std.ArrayList(u8)) DslError!void {
+        const list = switch (form) {
+            .list => |l| l,
+            else => return error.SyntaxError,
+        };
+        if (list.len == 0) return error.SyntaxError;
+        const head = switch (list[0]) {
+            .sym => |s| s,
+            else => return error.SyntaxError,
+        };
+
+        if (std.mem.eql(u8, head, "datatype")) {
+            return self.cmdDatatype(list[1..]);
+        } else if (std.mem.eql(u8, head, "relation")) {
+            return self.cmdRelation(list[1..], false);
+        } else if (std.mem.eql(u8, head, "function")) {
+            return self.cmdRelation(list[1..], true);
+        } else if (std.mem.eql(u8, head, "let")) {
+            return self.cmdLet(list[1..]);
+        } else if (std.mem.eql(u8, head, "union")) {
+            if (list.len != 3) return error.ArityMismatch;
+            const a = try self.evalExpr(list[1]);
+            const b = try self.evalExpr(list[2]);
+            _ = try self.egraph.union_(a, b);
+            _ = try self.egraph.rebuild();
+            return;
+        } else if (std.mem.eql(u8, head, "set")) {
+            return self.cmdSet(list[1..]);
+        } else if (std.mem.eql(u8, head, "delete")) {
+            return self.cmdDeleteOrSubsume(list[1..], false);
+        } else if (std.mem.eql(u8, head, "subsume")) {
+            return self.cmdDeleteOrSubsume(list[1..], true);
+        } else if (std.mem.eql(u8, head, "rewrite")) {
+            return self.cmdRewrite(list[1..]);
+        } else if (std.mem.eql(u8, head, "rule")) {
+            return self.cmdRule(list[1..]);
+        } else if (std.mem.eql(u8, head, "run")) {
+            const iters: usize = if (list.len >= 2) switch (list[1]) {
+                .int => |n| if (n < 0) return error.SyntaxError else @intCast(n),
+                else => return error.SyntaxError,
+            } else 1;
+            return self.cmdRun(iters);
+        } else if (std.mem.eql(u8, head, "extract")) {
+            if (list.len != 2) return error.ArityMismatch;
+            return self.cmdExtract(list[1], out_buf);
+        } else if (std.mem.eql(u8, head, "query")) {
+            if (list.len != 2) return error.ArityMismatch;
+            return self.cmdQuery(list[1], out_buf);
+        } else if (std.mem.eql(u8, head, "check")) {
+            if (list.len != 2) return error.ArityMismatch;
+            return self.cmdCheck(list[1]);
+        } else if (std.mem.eql(u8, head, "save-snapshot")) {
+            if (list.len != 2) return error.ArityMismatch;
+            const path = switch (list[1]) {
+                .str => |s| s,
+                else => return error.SyntaxError,
+            };
+            return self.cmdSaveSnapshot(path);
+        } else if (std.mem.eql(u8, head, "load-snapshot")) {
+            if (list.len != 2) return error.ArityMismatch;
+            const path = switch (list[1]) {
+                .str => |s| s,
+                else => return error.SyntaxError,
+            };
+            return self.cmdLoadSnapshot(path);
+        } else if (self.rel_by_name.get(head)) |tid| {
+            // Bare relation fact insertion: `(Edge 1 2)`!
+            var row_buf: [16]rel.Value = undefined;
+            const t = self.db.getTable(tid);
+            if (list.len - 1 != t.spec.arity) return error.ArityMismatch;
+            for (list[1..], 0..) |arg, i| {
+                row_buf[i] = try self.internValue(arg);
+            }
+            _ = try self.db.insert(tid, row_buf[0..t.spec.arity]);
+            return;
+        }
+        return error.UnknownCommand;
+    }
+
+    fn cmdDatatype(self: *DslSession, args: []const SExpr) DslError!void {
+        if (args.len < 2) return error.SyntaxError;
+        // args[0] = type name, args[1..] = `(Ctor ArgT ...)` variants
+        for (args[1..]) |variant| {
+            const vl = switch (variant) {
+                .list => |l| l,
+                else => return error.SyntaxError,
+            };
+            if (vl.len == 0 or vl.len - 1 > DynNode.max_arity) return error.ArityMismatch;
+            const cname = switch (vl[0]) {
+                .sym => |s| s,
+                else => return error.SyntaxError,
+            };
+            if (self.ctor_by_name.contains(cname)) continue;
+            const owned = try self.allocator.dupe(u8, cname);
+            errdefer self.allocator.free(owned);
+            const idx = self.ctors.items.len;
+            const op: u16 = @intCast(DynNode.op_ctor_base + idx);
+            try self.ctors.append(self.allocator, .{
+                .name = owned,
+                .op = op,
+                .arity = @intCast(vl.len - 1),
+            });
+            errdefer _ = self.ctors.pop();
+            try self.ctor_by_name.put(self.allocator, owned, idx);
+        }
+    }
+
+    fn parseMergePolicy(name: []const u8) DslError!rel.MergePolicy {
+        if (std.mem.eql(u8, name, "min")) return .min;
+        if (std.mem.eql(u8, name, "max")) return .max;
+        if (std.mem.eql(u8, name, "sum_sat")) return .sum_sat;
+        if (std.mem.eql(u8, name, "bit_or")) return .bit_or;
+        if (std.mem.eql(u8, name, "bit_and")) return .bit_and;
+        if (std.mem.eql(u8, name, "overwrite")) return .overwrite;
+        if (std.mem.eql(u8, name, "keep_old")) return .keep_old;
+        return error.SyntaxError;
+    }
+
+    fn cmdRelation(self: *DslSession, args: []const SExpr, is_function: bool) DslError!void {
+        if (args.len < 2) return error.SyntaxError;
+        const rname = switch (args[0]) {
+            .sym => |s| s,
+            else => return error.SyntaxError,
+        };
+        const key_types = switch (args[1]) {
+            .list => |l| l,
+            else => return error.SyntaxError,
+        };
+        var merge: rel.MergePolicy = if (is_function) .overwrite else .union_val;
+        var opt_idx: usize = if (is_function) 3 else 2;
+        if (is_function and args.len < 3) return error.SyntaxError;
+        while (opt_idx + 1 < args.len) : (opt_idx += 2) {
+            const flag = switch (args[opt_idx]) {
+                .sym => |s| s,
+                else => return error.SyntaxError,
+            };
+            const val = switch (args[opt_idx + 1]) {
+                .sym => |s| s,
+                else => return error.SyntaxError,
+            };
+            if (std.mem.eql(u8, flag, ":merge")) {
+                merge = try parseMergePolicy(val);
+            }
+        }
+
+        const n_keys: u8 = @intCast(key_types.len);
+        const arity: u8 = if (is_function) n_keys + 1 else n_keys;
+        if (arity == 0 or arity > 16) return error.ArityMismatch;
+
+        const owned = try self.allocator.dupe(u8, rname);
+        errdefer self.allocator.free(owned);
+        try self.rel_names.append(self.allocator, owned);
+        errdefer _ = self.rel_names.pop();
+        const tid = try self.db.addTable(.{
+            .name = owned,
+            .arity = arity,
+            .n_keys = n_keys,
+            .merge = merge,
+        });
+        try self.rel_by_name.put(self.allocator, owned, tid);
+    }
+
+    fn cmdLet(self: *DslSession, args: []const SExpr) DslError!void {
+        if (args.len != 2) return error.ArityMismatch;
+        const name = switch (args[0]) {
+            .sym => |s| s,
+            else => return error.SyntaxError,
+        };
+        const id = try self.evalExpr(args[1]);
+        if (self.bindings.getPtr(name)) |slot| {
+            slot.* = id;
+        } else {
+            const owned = try self.allocator.dupe(u8, name);
+            errdefer self.allocator.free(owned);
+            try self.binding_keys.append(self.allocator, owned);
+            errdefer _ = self.binding_keys.pop();
+            try self.bindings.put(self.allocator, owned, id);
+        }
+    }
+
+    fn cmdSet(self: *DslSession, args: []const SExpr) DslError!void {
+        if (args.len != 2) return error.ArityMismatch;
+        const call = switch (args[0]) {
+            .list => |l| l,
+            else => return error.SyntaxError,
+        };
+        if (call.len == 0) return error.SyntaxError;
+        const rname = switch (call[0]) {
+            .sym => |s| s,
+            else => return error.SyntaxError,
+        };
+        const tid = self.rel_by_name.get(rname) orelse return error.UnknownRelation;
+        const t = self.db.getTable(tid);
+        if (call.len - 1 + 1 != t.spec.arity) return error.ArityMismatch;
+        var row_buf: [16]rel.Value = undefined;
+        for (call[1..], 0..) |ka, i| row_buf[i] = try self.internValue(ka);
+        row_buf[t.spec.arity - 1] = try self.internValue(args[1]);
+        _ = try self.db.insert(tid, row_buf[0..t.spec.arity]);
+    }
+
+    fn cmdDeleteOrSubsume(self: *DslSession, args: []const SExpr, is_subsume: bool) DslError!void {
+        if (args.len != 1) return error.ArityMismatch;
+        const call = switch (args[0]) {
+            .list => |l| l,
+            else => return error.SyntaxError,
+        };
+        if (call.len == 0) return error.SyntaxError;
+        const rname = switch (call[0]) {
+            .sym => |s| s,
+            else => return error.SyntaxError,
+        };
+        const tid = self.rel_by_name.get(rname) orelse return error.UnknownRelation;
+        const t = self.db.getTable(tid);
+        if (call.len - 1 != t.spec.n_keys) return error.ArityMismatch;
+        var key_buf: [16]rel.Value = undefined;
+        for (call[1..], 0..) |ka, i| key_buf[i] = try self.internValue(ka);
+        if (is_subsume) {
+            _ = try self.db.subsumeKey(tid, key_buf[0..t.spec.n_keys]);
+        } else {
+            _ = self.db.deleteKey(tid, key_buf[0..t.spec.n_keys]);
+        }
+    }
+
+    fn evalExpr(self: *DslSession, expr: SExpr) DslError!Id {
+        switch (expr) {
+            .int => |v| return self.egraph.add(DynNode.makeInt(v)),
+            .str => |s| {
+                const sid = try self.internSymbol(s);
+                return self.egraph.add(DynNode.makeSym(sid));
+            },
+            .sym => |s| {
+                if (self.bindings.get(s)) |id| return self.egraph.find(id);
+                if (self.ctor_by_name.get(s)) |ci| {
+                    const c = self.ctors.items[ci];
+                    if (c.arity != 0) return error.ArityMismatch;
+                    return self.egraph.add(DynNode.makeCtor(c.op, &.{}));
+                }
+                const sid = try self.internSymbol(s);
+                return self.egraph.add(DynNode.makeSym(sid));
+            },
+            .list => |l| {
+                if (l.len == 0) return error.SyntaxError;
+                const cname = switch (l[0]) {
+                    .sym => |s| s,
+                    else => return error.SyntaxError,
+                };
+                const ci = self.ctor_by_name.get(cname) orelse return error.UnknownSymbol;
+                const ctor = self.ctors.items[ci];
+                if (l.len - 1 != ctor.arity) return error.ArityMismatch;
+                var chs: [DynNode.max_arity]Id = undefined;
+                for (l[1..], 0..) |arg, i| {
+                    chs[i] = try self.evalExpr(arg);
+                }
+                return self.egraph.add(DynNode.makeCtor(ctor.op, chs[0..ctor.arity]));
+            },
+        }
+    }
+
+    fn buildPatternRec(
+        self: *DslSession,
+        pb: *PatternBuilder(DynNode),
+        var_names: *std.ArrayList([]const u8),
+        expr: SExpr,
+    ) DslError!Id {
+        switch (expr) {
+            .int => |v| return pb.node(DynNode.makeInt(v)),
+            .str => |s| {
+                const sid = try self.internSymbol(s);
+                return pb.node(DynNode.makeSym(sid));
+            },
+            .sym => |s| {
+                if (self.ctor_by_name.get(s)) |ci| {
+                    const c = self.ctors.items[ci];
+                    if (c.arity == 0) return pb.node(DynNode.makeCtor(c.op, &.{}));
+                }
+                // Bind/reuse pattern variable!
+                for (var_names.items, 0..) |vn, vi| {
+                    if (std.mem.eql(u8, vn, s)) return pb.variable(@intCast(vi));
+                }
+                const vi: u32 = @intCast(var_names.items.len);
+                try var_names.append(self.allocator, s);
+                return pb.variable(vi);
+            },
+            .list => |l| {
+                if (l.len == 0) return error.SyntaxError;
+                const cname = switch (l[0]) {
+                    .sym => |s| s,
+                    else => return error.SyntaxError,
+                };
+                const ci = self.ctor_by_name.get(cname) orelse return error.UnknownSymbol;
+                const ctor = self.ctors.items[ci];
+                if (l.len - 1 != ctor.arity) return error.ArityMismatch;
+                var chs: [DynNode.max_arity]Id = undefined;
+                for (l[1..], 0..) |arg, i| {
+                    chs[i] = try self.buildPatternRec(pb, var_names, arg);
+                }
+                return pb.node(DynNode.makeCtor(ctor.op, chs[0..ctor.arity]));
+            },
+        }
+    }
+
+    fn cmdRewrite(self: *DslSession, args: []const SExpr) DslError!void {
+        if (args.len != 2) return error.ArityMismatch;
+        var var_names: std.ArrayList([]const u8) = .empty;
+        defer var_names.deinit(self.allocator);
+
+        var pb_l = PatternBuilder(DynNode).init(self.allocator);
+        defer pb_l.deinit();
+        _ = try self.buildPatternRec(&pb_l, &var_names, args[0]);
+        var lhs = try pb_l.buildOwned();
+        errdefer lhs.deinit(self.allocator);
+
+        var pb_r = PatternBuilder(DynNode).init(self.allocator);
+        defer pb_r.deinit();
+        _ = try self.buildPatternRec(&pb_r, &var_names, args[1]);
+        var rhs = try pb_r.buildOwned();
+        errdefer rhs.deinit(self.allocator);
+
+        const rname = try std.fmt.allocPrint(self.allocator, "rw_{d}", .{self.rewrites.items.len});
+        errdefer self.allocator.free(rname);
+
+        try self.rewrites.append(self.allocator, .{
+            .name = rname,
+            .lhs = lhs,
+            .rhs = rhs,
+        });
+    }
+
+    fn internRelVar(allocator: Allocator, vnames: *std.ArrayList([]const u8), name: []const u8) Allocator.Error!u8 {
+        for (vnames.items, 0..) |vn, vi| {
+            if (std.mem.eql(u8, vn, name)) return @intCast(vi);
+        }
+        const vi: u8 = @intCast(vnames.items.len);
+        try vnames.append(allocator, name);
+        return vi;
+    }
+
+    fn parseQueryTerm(
+        self: *DslSession,
+        vnames: *std.ArrayList([]const u8),
+        expr: SExpr,
+    ) DslError!rel.QueryTerm {
+        return switch (expr) {
+            .int => |v| .{ .constant = intToVal(v) },
+            .str => |s| .{ .constant = try self.internValue(.{ .str = s }) },
+            .sym => |s| .{ .variable = try internRelVar(self.allocator, vnames, s) },
+            .list => error.SyntaxError,
+        };
+    }
+
+    fn cmdRule(self: *DslSession, args: []const SExpr) DslError!void {
+        if (args.len != 2) return error.ArityMismatch;
+        const body_list = switch (args[0]) {
+            .list => |l| l,
+            else => return error.SyntaxError,
+        };
+        const head_list = switch (args[1]) {
+            .list => |l| l,
+            else => return error.SyntaxError,
+        };
+
+        var vnames: std.ArrayList([]const u8) = .empty;
+        defer vnames.deinit(self.allocator);
+
+        var atoms: std.ArrayList(rel.Atom) = .empty;
+        var atom_terms: std.ArrayList([]rel.QueryTerm) = .empty;
+        var negs: std.ArrayList(rel.NegatedAtom) = .empty;
+        var neg_terms: std.ArrayList([]rel.QueryTerm) = .empty;
+        var filters: std.ArrayList(rel.Filter) = .empty;
+        var actions: std.ArrayList(rel.RuleAction) = .empty;
+        var action_args: std.ArrayList([]rel.ActionTerm) = .empty;
+
+        errdefer {
+            for (atom_terms.items) |ts| self.allocator.free(ts);
+            atom_terms.deinit(self.allocator);
+            atoms.deinit(self.allocator);
+            for (neg_terms.items) |ts| self.allocator.free(ts);
+            neg_terms.deinit(self.allocator);
+            negs.deinit(self.allocator);
+            filters.deinit(self.allocator);
+            for (action_args.items) |as| self.allocator.free(as);
+            action_args.deinit(self.allocator);
+            actions.deinit(self.allocator);
+        }
+
+        // Parse body atoms, `(not (Rel ...))` anti-joins, and `(!= a b)` / `(< a b)` / `(<= a b)` filters.
+        for (body_list) |b_item| {
+            const bl = switch (b_item) {
+                .list => |l| l,
+                else => return error.SyntaxError,
+            };
+            if (bl.len == 0) return error.SyntaxError;
+            const op = switch (bl[0]) {
+                .sym => |s| s,
+                else => return error.SyntaxError,
+            };
+            if (std.mem.eql(u8, op, "not")) {
+                if (bl.len != 2) return error.ArityMismatch;
+                const inner = switch (bl[1]) {
+                    .list => |l| l,
+                    else => return error.SyntaxError,
+                };
+                if (inner.len == 0) return error.SyntaxError;
+                const rname = switch (inner[0]) {
+                    .sym => |s| s,
+                    else => return error.SyntaxError,
+                };
+                const tid = self.rel_by_name.get(rname) orelse return error.UnknownRelation;
+                const t = self.db.getTable(tid);
+                if (inner.len - 1 != t.spec.arity) return error.ArityMismatch;
+                try neg_terms.ensureUnusedCapacity(self.allocator, 1);
+                try negs.ensureUnusedCapacity(self.allocator, 1);
+                const ts = try self.allocator.alloc(rel.QueryTerm, t.spec.arity);
+                errdefer self.allocator.free(ts);
+                for (inner[1..], 0..) |a, i| ts[i] = try self.parseQueryTerm(&vnames, a);
+                neg_terms.appendAssumeCapacity(ts);
+                negs.appendAssumeCapacity(.{ .table = tid, .terms = ts });
+            } else if (std.mem.eql(u8, op, "!=") or std.mem.eql(u8, op, "<") or std.mem.eql(u8, op, "<=")) {
+                if (bl.len != 3) return error.ArityMismatch;
+                const lhs_name = switch (bl[1]) {
+                    .sym => |s| s,
+                    else => return error.SyntaxError,
+                };
+                const rhs_name = switch (bl[2]) {
+                    .sym => |s| s,
+                    else => return error.SyntaxError,
+                };
+                const fop: rel.FilterOp = if (std.mem.eql(u8, op, "!=")) .neq else if (std.mem.eql(u8, op, "<")) .lt else .le;
+                try filters.append(self.allocator, .{
+                    .op = fop,
+                    .lhs_var = try internRelVar(self.allocator, &vnames, lhs_name),
+                    .rhs_var = try internRelVar(self.allocator, &vnames, rhs_name),
+                });
+            } else {
+                const tid = self.rel_by_name.get(op) orelse return error.UnknownRelation;
+                const t = self.db.getTable(tid);
+                if (bl.len - 1 != t.spec.arity) return error.ArityMismatch;
+                try atom_terms.ensureUnusedCapacity(self.allocator, 1);
+                try atoms.ensureUnusedCapacity(self.allocator, 1);
+                const ts = try self.allocator.alloc(rel.QueryTerm, t.spec.arity);
+                errdefer self.allocator.free(ts);
+                for (bl[1..], 0..) |a, i| ts[i] = try self.parseQueryTerm(&vnames, a);
+                atom_terms.appendAssumeCapacity(ts);
+                atoms.appendAssumeCapacity(.{ .table = tid, .terms = ts });
+            }
+        }
+
+        // Parse head actions: `(Rel a...)`, `(set (Rel k...) val)`, `(delete (Rel k...))`, `(subsume (Rel k...))`, `(union a b)`!
+        for (head_list) |h_item| {
+            const hl = switch (h_item) {
+                .list => |l| l,
+                else => return error.SyntaxError,
+            };
+            if (hl.len == 0) return error.SyntaxError;
+            const op = switch (hl[0]) {
+                .sym => |s| s,
+                else => return error.SyntaxError,
+            };
+            if (std.mem.eql(u8, op, "set")) {
+                if (hl.len != 3) return error.ArityMismatch;
+                const call = switch (hl[1]) {
+                    .list => |l| l,
+                    else => return error.SyntaxError,
+                };
+                if (call.len == 0) return error.SyntaxError;
+                const rname = switch (call[0]) {
+                    .sym => |s| s,
+                    else => return error.SyntaxError,
+                };
+                const tid = self.rel_by_name.get(rname) orelse return error.UnknownRelation;
+                const t = self.db.getTable(tid);
+                if (call.len - 1 + 1 != t.spec.arity) return error.ArityMismatch;
+                try action_args.ensureUnusedCapacity(self.allocator, 1);
+                try actions.ensureUnusedCapacity(self.allocator, 1);
+                const a_terms = try self.allocator.alloc(rel.ActionTerm, t.spec.arity);
+                errdefer self.allocator.free(a_terms);
+                for (call[1..], 0..) |ka, i| a_terms[i] = try self.parseActionTerm(&vnames, ka);
+                a_terms[t.spec.arity - 1] = try self.parseActionTerm(&vnames, hl[2]);
+                action_args.appendAssumeCapacity(a_terms);
+                actions.appendAssumeCapacity(.{ .insert = .{ .table = tid, .args = a_terms } });
+            } else if (std.mem.eql(u8, op, "delete") or std.mem.eql(u8, op, "subsume")) {
+                if (hl.len != 2) return error.ArityMismatch;
+                const call = switch (hl[1]) {
+                    .list => |l| l,
+                    else => return error.SyntaxError,
+                };
+                if (call.len == 0) return error.SyntaxError;
+                const rname = switch (call[0]) {
+                    .sym => |s| s,
+                    else => return error.SyntaxError,
+                };
+                const tid = self.rel_by_name.get(rname) orelse return error.UnknownRelation;
+                const t = self.db.getTable(tid);
+                if (call.len - 1 != t.spec.n_keys) return error.ArityMismatch;
+                try action_args.ensureUnusedCapacity(self.allocator, 1);
+                try actions.ensureUnusedCapacity(self.allocator, 1);
+                const a_terms = try self.allocator.alloc(rel.ActionTerm, t.spec.n_keys);
+                errdefer self.allocator.free(a_terms);
+                for (call[1..], 0..) |ka, i| a_terms[i] = try self.parseActionTerm(&vnames, ka);
+                action_args.appendAssumeCapacity(a_terms);
+                if (std.mem.eql(u8, op, "delete")) {
+                    actions.appendAssumeCapacity(.{ .delete = .{ .table = tid, .keys = a_terms } });
+                } else {
+                    actions.appendAssumeCapacity(.{ .subsume = .{ .table = tid, .keys = a_terms } });
+                }
+            } else {
+                const tid = self.rel_by_name.get(op) orelse return error.UnknownRelation;
+                const t = self.db.getTable(tid);
+                if (hl.len - 1 != t.spec.arity) return error.ArityMismatch;
+                try action_args.ensureUnusedCapacity(self.allocator, 1);
+                try actions.ensureUnusedCapacity(self.allocator, 1);
+                const a_terms = try self.allocator.alloc(rel.ActionTerm, t.spec.arity);
+                errdefer self.allocator.free(a_terms);
+                for (hl[1..], 0..) |ka, i| a_terms[i] = try self.parseActionTerm(&vnames, ka);
+                action_args.appendAssumeCapacity(a_terms);
+                actions.appendAssumeCapacity(.{ .insert = .{ .table = tid, .args = a_terms } });
+            }
+        }
+
+        try self.rel_rules.ensureUnusedCapacity(self.allocator, 1);
+        const rname = try std.fmt.allocPrint(self.allocator, "rel_{d}", .{self.rel_rules.items.len});
+        errdefer self.allocator.free(rname);
+        const owned_atoms = try atoms.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(owned_atoms);
+        const owned_atom_terms = try atom_terms.toOwnedSlice(self.allocator);
+        errdefer {
+            for (owned_atom_terms) |ts| self.allocator.free(ts);
+            self.allocator.free(owned_atom_terms);
+        }
+        const owned_negs = try negs.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(owned_negs);
+        const owned_neg_terms = try neg_terms.toOwnedSlice(self.allocator);
+        errdefer {
+            for (owned_neg_terms) |ts| self.allocator.free(ts);
+            self.allocator.free(owned_neg_terms);
+        }
+        const owned_filters = try filters.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(owned_filters);
+        const owned_actions = try actions.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(owned_actions);
+        const owned_action_args = try action_args.toOwnedSlice(self.allocator);
+
+        self.rel_rules.appendAssumeCapacity(.{
+            .name = rname,
+            .atoms = owned_atoms,
+            .atom_terms = owned_atom_terms,
+            .not_in = owned_negs,
+            .neg_terms = owned_neg_terms,
+            .filters = owned_filters,
+            .actions = owned_actions,
+            .action_args = owned_action_args,
+        });
+    }
+
+    fn parseActionTerm(self: *DslSession, vnames: *std.ArrayList([]const u8), expr: SExpr) DslError!rel.ActionTerm {
+        return switch (expr) {
+            .int => |v| .{ .constant = intToVal(v) },
+            .str => |s| .{ .constant = try self.internValue(.{ .str = s }) },
+            .sym => |s| .{ .variable = try internRelVar(self.allocator, vnames, s) },
+            .list => |l| blk: {
+                if (l.len == 3) {
+                    const op = switch (l[0]) {
+                        .sym => |s| s,
+                        else => return error.SyntaxError,
+                    };
+                    if (std.mem.eql(u8, op, "+")) {
+                        const va = switch (l[1]) {
+                            .sym => |s| try internRelVar(self.allocator, vnames, s),
+                            else => return error.SyntaxError,
+                        };
+                        switch (l[2]) {
+                            .sym => |s| break :blk .{ .add_vars = .{ va, try internRelVar(self.allocator, vnames, s) } },
+                            .int => |c| break :blk .{ .add_var_const = .{ .variable = va, .delta = intToVal(c) } },
+                            else => return error.SyntaxError,
+                        }
+                    }
+                }
+                return error.SyntaxError;
+            },
+        };
+    }
+
+    fn cmdRun(self: *DslSession, iters: usize) DslError!void {
+        if (self.rewrites.items.len > 0) {
+            const rw_slice = try self.allocator.alloc(Rewrite(DynNode, NoAnalysis), self.rewrites.items.len);
+            defer self.allocator.free(rw_slice);
+            for (self.rewrites.items, 0..) |*sr, i| {
+                rw_slice[i] = Rewrite(DynNode, NoAnalysis).init(sr.name, sr.lhs.asPattern(), sr.rhs.asPattern());
+            }
+            var rep = try Runner(DynNode, NoAnalysis).init(.{
+                .iter_limit = iters,
+                .node_limit = 500_000,
+                .scheduler = .simple,
+            }).run(&self.egraph, rw_slice);
+            rep.deinit(self.allocator);
+        }
+        if (self.rel_rules.items.len > 0) {
+            const rr_slice = try self.allocator.alloc(rel.RelationalRule, self.rel_rules.items.len);
+            defer self.allocator.free(rr_slice);
+            for (self.rel_rules.items, 0..) |*sr, i| rr_slice[i] = sr.asRule();
+            _ = try self.db.runStratified(rr_slice, iters);
+        }
+    }
+
+    fn formatRecExpr(
+        self: *const DslSession,
+        nodes: []const DynNode,
+        idx: usize,
+        out: *std.ArrayList(u8),
+    ) Allocator.Error!void {
+        const n = nodes[idx];
+        if (n.op == DynNode.op_int) {
+            var buf: [32]u8 = undefined;
+            const s = std.fmt.bufPrint(&buf, "{d}", .{n.payload}) catch unreachable;
+            try out.appendSlice(self.allocator, s);
+        } else if (n.op == DynNode.op_sym) {
+            const sid: usize = @intCast(n.payload);
+            if (sid < self.symbols.items.len) {
+                try out.appendSlice(self.allocator, self.symbols.items[sid]);
+            } else {
+                try out.appendSlice(self.allocator, "sym");
+            }
+        } else {
+            const ci: usize = n.op - DynNode.op_ctor_base;
+            const cname = if (ci < self.ctors.items.len) self.ctors.items[ci].name else "op";
+            if (n.arity == 0) {
+                try out.appendSlice(self.allocator, cname);
+            } else {
+                try out.append(self.allocator, '(');
+                try out.appendSlice(self.allocator, cname);
+                for (n.children()) |ch| {
+                    try out.append(self.allocator, ' ');
+                    try self.formatRecExpr(nodes, ch.index(), out);
+                }
+                try out.append(self.allocator, ')');
+            }
+        }
+    }
+
+    fn cmdExtract(self: *DslSession, expr: SExpr, out_buf: *std.ArrayList(u8)) DslError!void {
+        const root = try self.evalExpr(expr);
+        if (!self.egraph.clean) _ = try self.egraph.rebuild();
+        const cf = AstSize(DynNode){};
+        var te = try TreeExtractor(DynNode, NoAnalysis, AstSize(DynNode)).init(self.allocator, &self.egraph, &cf);
+        defer te.deinit();
+        var res = try te.extractBest(root);
+        defer res.deinit(self.allocator);
+        try self.formatRecExpr(res.expr.nodes.items, res.expr.nodes.items.len - 1, out_buf);
+        try out_buf.append(self.allocator, '\n');
+    }
+
+    fn cmdQuery(self: *DslSession, expr: SExpr, out_buf: *std.ArrayList(u8)) DslError!void {
+        const ql = switch (expr) {
+            .list => |l| l,
+            else => return error.SyntaxError,
+        };
+        if (ql.len == 0) return error.SyntaxError;
+        const rname = switch (ql[0]) {
+            .sym => |s| s,
+            else => return error.SyntaxError,
+        };
+        const tid = self.rel_by_name.get(rname) orelse return error.UnknownRelation;
+        const t = self.db.getTable(tid);
+        if (ql.len - 1 != t.spec.arity) return error.ArityMismatch;
+
+        var vnames: std.ArrayList([]const u8) = .empty;
+        defer vnames.deinit(self.allocator);
+        const terms = try self.allocator.alloc(rel.QueryTerm, t.spec.arity);
+        defer self.allocator.free(terms);
+        for (ql[1..], 0..) |a, i| terms[i] = try self.parseQueryTerm(&vnames, a);
+
+        const atom = [_]rel.Atom{.{ .table = tid, .terms = terms }};
+        const Ctx = struct {
+            sess: *const DslSession,
+            rname: []const u8,
+            terms: []const rel.QueryTerm,
+            out: *std.ArrayList(u8),
+            fn cb(c: *@This(), bindings: []const rel.Value) Allocator.Error!void {
+                try c.out.append(c.sess.allocator, '(');
+                try c.out.appendSlice(c.sess.allocator, c.rname);
+                for (c.terms) |tm| {
+                    try c.out.append(c.sess.allocator, ' ');
+                    const v = switch (tm) {
+                        .variable => |vi| bindings[vi],
+                        .constant => |cv| cv,
+                    };
+                    try c.sess.formatValue(v, c.out);
+                }
+                try c.out.appendSlice(c.sess.allocator, ")\n");
+            }
+        };
+        var ctx = Ctx{ .sess = self, .rname = rname, .terms = terms, .out = out_buf };
+        _ = try self.db.rebuild();
+        _ = try self.db.queryFreeJoin(.{ .atoms = &atom }, &ctx, Ctx.cb);
+    }
+
+    fn cmdCheck(self: *DslSession, expr: SExpr) DslError!void {
+        const cl = switch (expr) {
+            .list => |l| l,
+            else => return error.SyntaxError,
+        };
+        if (cl.len == 0) return error.SyntaxError;
+        const head = switch (cl[0]) {
+            .sym => |s| s,
+            else => return error.SyntaxError,
+        };
+        if (std.mem.eql(u8, head, "=")) {
+            if (cl.len != 3) return error.ArityMismatch;
+            const a = try self.evalExpr(cl[1]);
+            const b = try self.evalExpr(cl[2]);
+            if (self.egraph.find(a) != self.egraph.find(b)) return error.CheckFailed;
+            return;
+        }
+        const tid = self.rel_by_name.get(head) orelse return error.UnknownRelation;
+        _ = try self.db.rebuild();
+        const t = self.db.getTable(tid);
+        if (cl.len - 1 != t.spec.arity) return error.ArityMismatch;
+        var row_buf: [16]rel.Value = undefined;
+        for (cl[1..], 0..) |a, i| row_buf[i] = try self.internValue(a);
+        const rid = self.db.lookup(tid, row_buf[0..t.spec.n_keys]) orelse return error.CheckFailed;
+        for (t.spec.n_keys..t.spec.arity) |c| {
+            if (t.getCell(rid, c) != row_buf[c]) return error.CheckFailed;
+        }
+    }
+
+    fn cmdSaveSnapshot(self: *DslSession, path: []const u8) DslError!void {
+        if (!self.egraph.clean) _ = try self.egraph.rebuild();
+        const bytes = try snap.saveSnapshot(DynNode, NoAnalysis, self.allocator, &self.egraph);
+
+        if (self.file_hooks) |hooks| {
+            defer self.allocator.free(bytes);
+            hooks.writeFile(hooks.ctx, path, bytes) catch return error.SnapshotIoError;
+            return;
+        }
+        errdefer self.allocator.free(bytes);
+        if (self.mem_snapshots.getPtr(path)) |existing| {
+            self.allocator.free(existing.*);
+            existing.* = bytes;
+        } else {
+            const pcopy = try self.allocator.dupe(u8, path);
+            errdefer self.allocator.free(pcopy);
+            try self.mem_snapshots.put(self.allocator, pcopy, bytes);
+        }
+    }
+
+    fn cmdLoadSnapshot(self: *DslSession, path: []const u8) DslError!void {
+        var owned_bytes: ?[]u8 = null;
+        defer if (owned_bytes) |b| self.allocator.free(b);
+
+        const bytes: []const u8 = if (self.file_hooks) |hooks| blk: {
+            owned_bytes = hooks.readFile(hooks.ctx, self.allocator, path) catch return error.SnapshotIoError;
+            break :blk owned_bytes.?;
+        } else self.mem_snapshots.get(path) orelse return error.SnapshotIoError;
+
+        var loaded = try snap.loadSnapshot(DynNode, NoAnalysis, self.allocator, bytes);
+        self.egraph.deinit();
+        self.egraph = loaded;
+        // Re-canonicalize existing `let` bindings into the reloaded e-graph safely.
+        var it = self.bindings.iterator();
+        while (it.next()) |e| {
+            if (e.value_ptr.*.index() < self.egraph.slab_len) {
+                e.value_ptr.* = self.egraph.find(e.value_ptr.*);
+            }
+        }
+        _ = &loaded;
+    }
+};

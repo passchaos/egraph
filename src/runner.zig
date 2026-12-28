@@ -127,11 +127,33 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
 
         /// Runs bounded equality saturation using an optional pre-warmed `ParallelPool`
         /// (avoiding per-run thread creation latency in multi-pass compiler pipelines).
+        /// Incremental reactive delta saturation starting from a pre-sealed `delta_epoch`:
+        /// treats every rule as already complete through `delta_epoch - 1`, scanning ONLY
+        /// classes/nodes added or modified at `>= delta_epoch` on iteration 0!
+        pub fn runIncremental(
+            self: Self,
+            egraph: *EG,
+            rules: []const RW,
+            delta_epoch: u64,
+        ) Allocator.Error!RunReport {
+            return self.runWithPoolInternal(egraph, rules, null, delta_epoch);
+        }
+
         pub fn runWithPool(
             self: Self,
             egraph: *EG,
             rules: []const RW,
             external_pool: ?*ParallelPool,
+        ) Allocator.Error!RunReport {
+            return self.runWithPoolInternal(egraph, rules, external_pool, null);
+        }
+
+        fn runWithPoolInternal(
+            self: Self,
+            egraph: *EG,
+            rules: []const RW,
+            external_pool: ?*ParallelPool,
+            initial_delta_epoch: ?u64,
         ) Allocator.Error!RunReport {
             const allocator = egraph.allocator;
             const start_ts: ?std.Io.Timestamp = if (self.config.io) |io|
@@ -146,7 +168,9 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
 
             // Enable op-tag inverted index and semi-naive delta epoch tracking.
             try egraph.ensureOpIndex();
-            try egraph.beginEpochTracking();
+            if (initial_delta_epoch == null) {
+                try egraph.beginEpochTracking();
+            }
 
             var report = RunReport{
                 .stop_reason = .saturated,
@@ -180,6 +204,9 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
             var rule_states = try allocator.alloc(RuleBackoffState, rules.len);
             defer allocator.free(rule_states);
             @memset(rule_states, .{});
+            if (initial_delta_epoch) |delta_ep| {
+                for (rule_states) |*rs| rs.last_complete_epoch = delta_ep;
+            }
 
             const RuleBatch = struct {
                 rule_idx: usize,

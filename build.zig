@@ -64,4 +64,24 @@ pub fn build(b: *std.Build) void {
 
     const bench_vs_step = b.step("bench-vs", "Run head-to-head benchmark suite vs egg & egglog");
     bench_vs_step.dependOn(&run_bench_vs.step);
+
+    const cli_exe = b.addExecutable(.{
+        .name = "egraph",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/cli.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "egraph", .module = egraph_mod },
+            },
+        }),
+    });
+    b.installArtifact(cli_exe);
+
+    const run_cli = b.addRunArtifact(cli_exe);
+    if (b.args) |args| {
+        run_cli.addArgs(args);
+    }
+    const cli_step = b.step("cli", "Run standalone zero-dependency egraph S-expression CLI");
+    cli_step.dependOn(&run_cli.step);
 }

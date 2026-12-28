@@ -40,6 +40,49 @@ pub const Explanation = struct {
     }
 };
 
+pub const ProofError = error{
+    /// Proof chain is empty despite distinct start and end endpoints.
+    EmptyChain,
+    /// Consecutive steps do not connect (`step[i].to != step[i+1].from`) or endpoints mismatch.
+    BrokenChain,
+    /// Step does not correspond to any recorded justification edge in `ExplanationForest`.
+    InvalidProofStep,
+    /// Proof chain revisits an already-seen node (non-simple / cyclic proof).
+    CyclicProof,
+    /// Claimed endpoints are not currently equivalent in the e-graph.
+    EndpointsNotEquivalent,
+    /// Explanations were not enabled on the e-graph.
+    ExplanationsDisabled,
+};
+
+pub fn justificationEql(a: Justification, b: Justification) bool {
+    return switch (a) {
+        .rule => |ra| switch (b) {
+            .rule => |rb| std.mem.eql(u8, ra, rb),
+            else => false,
+        },
+        .congruence => b == .congruence,
+        .external => b == .external,
+    };
+}
+
+/// Self-checking equational proof certificate produced from shortest-proof BFS compression.
+/// Can be independently audited against the `EGraph`'s `ExplanationForest` via
+/// `EGraph.verifyProofCertificate`.
+pub const ProofCertificate = struct {
+    explanation: Explanation,
+    verified: bool = false,
+
+    pub fn deinit(self: *ProofCertificate, allocator: Allocator) void {
+        self.explanation.deinit(allocator);
+        self.verified = false;
+    }
+
+    pub inline fn len(self: *const ProofCertificate) usize {
+        return self.explanation.len();
+    }
+};
+
 /// Optional Nieuwenhuis-Oliveras proof forest + flat justification shortcut graph
 /// for equational proof generation (`explain` and BFS shortest-proof `explainShortest`).
 ///
@@ -426,6 +469,58 @@ pub fn ExplanationForest(comptime Language: type) type {
             }
 
             return result;
+        }
+
+        /// Independently audits an `Explanation` against the forest's recorded
+        /// justification edges (`adj_edges`), rejecting broken chains, non-simple cycles,
+        /// or tampered steps (`ProofError`).
+        pub fn verifyExplanation(
+            self: *const Self,
+            allocator: Allocator,
+            expl: *const Explanation,
+        ) (Allocator.Error || ProofError)!void {
+            if (expl.start.index() >= self.nodes.items.len or expl.end.index() >= self.nodes.items.len) {
+                return error.InvalidProofStep;
+            }
+            if (expl.start == expl.end) {
+                if (expl.steps.items.len != 0) return error.CyclicProof;
+                return;
+            }
+            if (expl.steps.items.len == 0) return error.EmptyChain;
+
+            var visited = std.AutoHashMapUnmanaged(Id, void){};
+            defer visited.deinit(allocator);
+            try visited.put(allocator, expl.start, {});
+
+            var expected_from = expl.start;
+            for (expl.steps.items) |step| {
+                if (step.from != expected_from) return error.BrokenChain;
+                if (step.from.index() >= self.nodes.items.len or step.to.index() >= self.nodes.items.len) {
+                    return error.InvalidProofStep;
+                }
+                if (visited.contains(step.to)) return error.CyclicProof;
+
+                // Confirm an exact recorded justification edge exists in `adj_edges`!
+                var edge_ok = false;
+                var ei = self.nodes.items[step.from.index()].adj_head;
+                while (ei != invalid_edge) {
+                    const edge = self.adj_edges.items[ei];
+                    if (edge.to == step.to and
+                        edge.reversed == step.reversed and
+                        justificationEql(edge.justification, step.justification))
+                    {
+                        edge_ok = true;
+                        break;
+                    }
+                    ei = edge.next;
+                }
+                if (!edge_ok) return error.InvalidProofStep;
+
+                try visited.put(allocator, step.to, {});
+                expected_from = step.to;
+            }
+
+            if (expected_from != expl.end) return error.BrokenChain;
         }
     };
 }

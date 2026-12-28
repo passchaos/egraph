@@ -4185,3 +4185,382 @@ fn oomScenarioG8LagrangianExtract(allocator: Allocator) !void {
 test "OOM safety: zero leaks in G8 Lagrangian LP-Dual OptimalDagExtractor" {
     try testing.checkAllAllocationFailures(testing.allocator, oomScenarioG8LagrangianExtract, .{});
 }
+
+// ============================================================================
+// G9 Tests: Slotted E-Graphs, Standalone CLI S-Expression DSL,
+//           Reactive Incremental addAndReSaturate & Self-Checking ProofCertificate!
+// ============================================================================
+
+test "G9 Slotted E-Graphs: alpha-equivalence, einsum contraction renaming, symmetry orbits & beta/eta" {
+    const sl = eg.slotted;
+    const OP_VAR: u32 = 1;
+    const OP_LAM: u32 = 2;
+    const OP_APP: u32 = 3;
+    const OP_TENSOR: u32 = 4;
+    const OP_MUL: u32 = 5;
+    const OP_SUM: u32 = 6;
+
+    var sg = sl.SlottedEGraph.init(testing.allocator);
+    defer sg.deinit();
+
+    // 1. O(1) Lambda Alpha-Equivalence: `λx. λy. app(x, y) == λp. λq. app(p, q)`!
+    const sx = sl.Slot.fromIndex(10);
+    const sy = sl.Slot.fromIndex(11);
+    const sp = sl.Slot.fromIndex(20);
+    const sq = sl.Slot.fromIndex(21);
+
+    var vx = try sg.add(.{ .op = OP_VAR, .direct_slots = &.{sx} });
+    defer vx.deinit(testing.allocator);
+    var vy = try sg.add(.{ .op = OP_VAR, .direct_slots = &.{sy} });
+    defer vy.deinit(testing.allocator);
+    var axy = try sg.add(.{ .op = OP_APP, .children = &.{ vx, vy } });
+    defer axy.deinit(testing.allocator);
+    var ly1 = try sg.add(.{ .op = OP_LAM, .binders = &.{sy}, .children = &.{axy} });
+    defer ly1.deinit(testing.allocator);
+    var lxy = try sg.add(.{ .op = OP_LAM, .binders = &.{sx}, .children = &.{ly1} });
+    defer lxy.deinit(testing.allocator);
+
+    var vp = try sg.add(.{ .op = OP_VAR, .direct_slots = &.{sp} });
+    defer vp.deinit(testing.allocator);
+    var vq = try sg.add(.{ .op = OP_VAR, .direct_slots = &.{sq} });
+    defer vq.deinit(testing.allocator);
+    var apq = try sg.add(.{ .op = OP_APP, .children = &.{ vp, vq } });
+    defer apq.deinit(testing.allocator);
+    var lq1 = try sg.add(.{ .op = OP_LAM, .binders = &.{sq}, .children = &.{apq} });
+    defer lq1.deinit(testing.allocator);
+    var lpq = try sg.add(.{ .op = OP_LAM, .binders = &.{sp}, .children = &.{lq1} });
+    defer lpq.deinit(testing.allocator);
+
+    try testing.expectEqual(lxy.id, lpq.id);
+    try testing.expect(try sg.areEquiv(lxy, lpq));
+
+    // 2. O(1) Einstein Tensor Contraction Alpha-Equivalence:
+    //    `sum_i sum_j A[i,j] * B[j,k] == sum_p sum_q A[p,q] * B[q,k]`!
+    const si = sl.Slot.fromIndex(30);
+    const sj = sl.Slot.fromIndex(31);
+    const sk = sl.Slot.fromIndex(32);
+    const s_p = sl.Slot.fromIndex(40);
+    const s_q = sl.Slot.fromIndex(41);
+
+    var a_ij = try sg.add(.{ .op = OP_TENSOR, .payload = 1, .direct_slots = &.{ si, sj } });
+    defer a_ij.deinit(testing.allocator);
+    var b_jk = try sg.add(.{ .op = OP_TENSOR, .payload = 2, .direct_slots = &.{ sj, sk } });
+    defer b_jk.deinit(testing.allocator);
+    var mul1 = try sg.add(.{ .op = OP_MUL, .children = &.{ a_ij, b_jk } });
+    defer mul1.deinit(testing.allocator);
+    var sum_j = try sg.add(.{ .op = OP_SUM, .binders = &.{sj}, .children = &.{mul1} });
+    defer sum_j.deinit(testing.allocator);
+    var ein1 = try sg.add(.{ .op = OP_SUM, .binders = &.{si}, .children = &.{sum_j} });
+    defer ein1.deinit(testing.allocator);
+
+    var a_pq = try sg.add(.{ .op = OP_TENSOR, .payload = 1, .direct_slots = &.{ s_p, s_q } });
+    defer a_pq.deinit(testing.allocator);
+    var b_qk = try sg.add(.{ .op = OP_TENSOR, .payload = 2, .direct_slots = &.{ s_q, sk } });
+    defer b_qk.deinit(testing.allocator);
+    var mul2 = try sg.add(.{ .op = OP_MUL, .children = &.{ a_pq, b_qk } });
+    defer mul2.deinit(testing.allocator);
+    var sum_q = try sg.add(.{ .op = OP_SUM, .binders = &.{s_q}, .children = &.{mul2} });
+    defer sum_q.deinit(testing.allocator);
+    var ein2 = try sg.add(.{ .op = OP_SUM, .binders = &.{s_p}, .children = &.{sum_q} });
+    defer ein2.deinit(testing.allocator);
+
+    try testing.expectEqual(ein1.id, ein2.id);
+    try testing.expect(try sg.areEquiv(ein1, ein2));
+    try testing.expectEqual(@as(usize, 1), ein1.slots.len()); // free slot `{k}`!
+
+    // 3. Group-Theoretic Symmetry Orbit Discovery & Redundancy Elimination:
+    //    Symmetric tensor `S[i, j] == S[j, i]` adds transposition `($0 <-> $1)` to `SymmetryGroup`!
+    var sym_ij = try sg.add(.{ .op = OP_TENSOR, .payload = 99, .direct_slots = &.{ si, sj } });
+    defer sym_ij.deinit(testing.allocator);
+    var sym_ji = try sg.add(.{ .op = OP_TENSOR, .payload = 99, .direct_slots = &.{ sj, si } });
+    defer sym_ji.deinit(testing.allocator);
+    try testing.expect(try sg.unionApplied(sym_ij, sym_ji));
+    _ = try sg.rebuild();
+    try testing.expect(try sg.areEquiv(sym_ij, sym_ji));
+    try testing.expect(sg.stats().non_trivial_symmetry_classes >= 1);
+
+    // 4. Capture-Avoiding Beta Reduction: `(λx. λy. app(x, y)) y  -->  λz. app(y, z)` (NOT `λy. app(y, y)`!)
+    var redex = try sg.add(.{ .op = OP_APP, .children = &.{ lxy, vy } });
+    defer redex.deinit(testing.allocator);
+    const beta_merges = try sg.betaReduceStep(OP_VAR, OP_LAM, OP_APP);
+    try testing.expect(beta_merges >= 1);
+
+    const sz = sl.Slot.fromIndex(50);
+    var vz = try sg.add(.{ .op = OP_VAR, .direct_slots = &.{sz} });
+    defer vz.deinit(testing.allocator);
+    var ayz = try sg.add(.{ .op = OP_APP, .children = &.{ vy, vz } });
+    defer ayz.deinit(testing.allocator);
+    var expected_capture_free = try sg.add(.{ .op = OP_LAM, .binders = &.{sz}, .children = &.{ayz} });
+    defer expected_capture_free.deinit(testing.allocator);
+
+    var ayy = try sg.add(.{ .op = OP_APP, .children = &.{ vy, vy } });
+    defer ayy.deinit(testing.allocator);
+    var captured_wrong = try sg.add(.{ .op = OP_LAM, .binders = &.{sy}, .children = &.{ayy} });
+    defer captured_wrong.deinit(testing.allocator);
+
+    try testing.expect(try sg.areEquiv(redex, expected_capture_free));
+    try testing.expect(!try sg.areEquiv(redex, captured_wrong));
+
+    // 5. Eta Reduction: `λz. app(y, z) --> y` (since `z` is not free in `y`)!
+    const eta_merges = try sg.etaReduceStep(OP_VAR, OP_LAM, OP_APP);
+    try testing.expect(eta_merges >= 1);
+    try testing.expect(try sg.areEquiv(expected_capture_free, vy));
+    try testing.expect(try sg.areEquiv(redex, vy));
+}
+
+fn oomScenarioG9Slotted(allocator: Allocator) !void {
+    const sl = eg.slotted;
+    var sg = sl.SlottedEGraph.init(allocator);
+    defer sg.deinit();
+
+    const s0 = sl.Slot.fromIndex(1);
+    const s1 = sl.Slot.fromIndex(2);
+    var v0 = try sg.add(.{ .op = 1, .direct_slots = &.{s0} });
+    defer v0.deinit(allocator);
+    var v1 = try sg.add(.{ .op = 1, .direct_slots = &.{s1} });
+    defer v1.deinit(allocator);
+    var app0 = try sg.add(.{ .op = 3, .children = &.{ v0, v1 } });
+    defer app0.deinit(allocator);
+    var lam0 = try sg.add(.{ .op = 2, .binders = &.{s0}, .children = &.{app0} });
+    defer lam0.deinit(allocator);
+    var redex = try sg.add(.{ .op = 3, .children = &.{ lam0, v1 } });
+    defer redex.deinit(allocator);
+
+    _ = try sg.commuteBinaryOp(3);
+    _ = try sg.betaReduceStep(1, 2, 3);
+    _ = try sg.etaReduceStep(1, 2, 3);
+}
+
+test "OOM safety: zero leaks in G9 SlottedEGraph alpha-equivalence, orbits & beta/eta" {
+    try testing.checkAllAllocationFailures(testing.allocator, oomScenarioG9Slotted, .{});
+}
+
+test "G9 CLI S-Expression DSL: datatypes, rewrites, stratified anti-join, queries, checks & EGRPH01 snapshots" {
+    const dsl = eg.dsl;
+    var sess = dsl.DslSession.init(testing.allocator);
+    defer sess.deinit();
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+
+    const script =
+        \\; Algebraic E-Graph saturation + EGRPH01 SHA-256 snapshot round-trip
+        \\(datatype Expr (Add Expr Expr) (Mul Expr Expr))
+        \\(rewrite (Add x 0) x)
+        \\(rewrite (Mul x 1) x)
+        \\(let e (Mul (Add x 0) 1))
+        \\(run 5)
+        \\(check (= e x))
+        \\(extract e)
+        \\(save-snapshot "mem://cache.egrph")
+        \\(load-snapshot "mem://cache.egrph")
+        \\(check (= e x))
+        \\; Stratified Weighted SSSP (min merge) + `not` anti-join unreachable nodes
+        \\(relation Node (i64))
+        \\(function Edge (i64 i64) i64 :merge min)
+        \\(function Dist (i64) i64 :merge min)
+        \\(relation Reach (i64))
+        \\(relation Dead (i64))
+        \\(Node 0) (Node 1) (Node 2) (Node 3)
+        \\(set (Edge 0 1) 10)
+        \\(set (Edge 0 2) 2)
+        \\(set (Edge 2 1) 3)
+        \\(set (Dist 0) 0)
+        \\(rule ((Dist x d) (Edge x y w)) ((set (Dist y) (+ d w))))
+        \\(rule ((Dist x d)) ((Reach x)))
+        \\(rule ((Node x) (not (Reach x))) ((Dead x)))
+        \\(run 10)
+        \\(check (Dist 1 5))
+        \\(check (Dead 3))
+        \\(query (Dead x))
+    ;
+    try sess.evalSource(script, &out);
+    try testing.expectEqualStrings("x\n(Dead 3)\n", out.items);
+
+    // Failing check returns `error.CheckFailed` cleanly!
+    try testing.expectError(error.CheckFailed, sess.evalSource("(check (Dead 1))", &out));
+}
+
+fn oomScenarioG9CliDsl(allocator: Allocator) !void {
+    const dsl = eg.dsl;
+    var sess = dsl.DslSession.init(allocator);
+    defer sess.deinit();
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+
+    const script =
+        \\(datatype Expr (Add Expr Expr))
+        \\(rewrite (Add x 0) x)
+        \\(let e (Add a 0))
+        \\(run 3)
+        \\(check (= e a))
+        \\(extract e)
+        \\(save-snapshot "mem://oom.egrph")
+        \\(load-snapshot "mem://oom.egrph")
+        \\(relation N (i64))
+        \\(relation R (i64))
+        \\(relation D (i64))
+        \\(N 1) (N 2) (R 1)
+        \\(rule ((N x) (not (R x))) ((D x)))
+        \\(run 3)
+        \\(query (D x))
+    ;
+    try sess.evalSource(script, &out);
+    try testing.expectEqualStrings("a\n(D 2)\n", out.items);
+}
+
+test "OOM safety: zero leaks in G9 CLI S-Expression DSL parser, evaluator & EGRPH01 snapshots" {
+    try testing.checkAllAllocationFailures(testing.allocator, oomScenarioG9CliDsl, .{});
+}
+
+test "G9 Reactive Incremental addAndReSaturate & Self-Checking ProofCertificate" {
+    const v0: Id = .fromIndex(0);
+    const v1: Id = .fromIndex(1);
+    const rules = [_]Rewrite(Math, NoAnalysis){
+        Rewrite(Math, NoAnalysis).init(
+            "add-zero",
+            Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .enode = .{ .num = 0 } }, .{ .enode = .{ .add = .{ v0, v1 } } } }),
+            Pattern(Math).fromSlice(&.{.{ .variable = .fromIndex(0) }}),
+        ),
+        Rewrite(Math, NoAnalysis).init(
+            "mul-one",
+            Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .enode = .{ .num = 1 } }, .{ .enode = .{ .mul = .{ v0, v1 } } } }),
+            Pattern(Math).fromSlice(&.{.{ .variable = .fromIndex(0) }}),
+        ),
+        Rewrite(Math, NoAnalysis).init(
+            "mul-zero",
+            Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .enode = .{ .num = 0 } }, .{ .enode = .{ .mul = .{ v0, v1 } } } }),
+            Pattern(Math).fromSlice(&.{.{ .enode = .{ .num = 0 } }}),
+        ),
+    };
+
+    // 1. Saturate a 1,000+ node e-graph, then incrementally append 3 new terms via `addAndReSaturate`!
+    var g = EGraph(Math, NoAnalysis).init(testing.allocator);
+    defer g.deinit();
+    try g.enableExplanations();
+
+    const zero = try g.add(.{ .num = 0 });
+    const one = try g.add(.{ .num = 1 });
+    for (0..400) |i| {
+        const k = try g.add(.{ .num = @intCast(i + 2) });
+        const a = try g.add(.{ .add = .{ k, zero } });
+        _ = try g.add(.{ .mul = .{ a, one } });
+    }
+    var init_rep = try Runner(Math, NoAnalysis).init(.{ .iter_limit = 5, .scheduler = .simple }).run(&g, &rules);
+    defer init_rep.deinit(testing.allocator);
+
+    const x = try g.add(.{ .sym = 'x' });
+    const new_a = try g.add(.{ .add = .{ x, zero } });
+    const new_m_node = Math{ .mul = .{ new_a, one } };
+    var inc = try g.addAndReSaturate(&.{new_m_node}, &rules, .{ .iter_limit = 5, .scheduler = .simple });
+    defer inc.deinit(testing.allocator);
+    try testing.expectEqual(g.find(x), g.find(inc.ids[0]));
+
+    // 2. Self-checking `ProofCertificate` audit + tamper rejection!
+    var cert = try g.certifyEquivalence(testing.allocator, inc.ids[0], x);
+    defer cert.deinit(testing.allocator);
+    try testing.expect(cert.verified);
+    try testing.expect(cert.len() >= 1);
+    try g.verifyProofCertificate(testing.allocator, &cert);
+
+    // Tamper with step justification rule -> `error.InvalidProofStep`!
+    const orig_just = cert.explanation.steps.items[0].justification;
+    cert.explanation.steps.items[0].justification = .{ .rule = "forged-rule" };
+    try testing.expectError(error.InvalidProofStep, g.verifyProofCertificate(testing.allocator, &cert));
+    cert.explanation.steps.items[0].justification = orig_just;
+
+    // Tamper with step endpoint -> `error.BrokenChain`!
+    const orig_from = cert.explanation.steps.items[0].from;
+    cert.explanation.steps.items[0].from = zero;
+    try testing.expectError(error.BrokenChain, g.verifyProofCertificate(testing.allocator, &cert));
+    cert.explanation.steps.items[0].from = orig_from;
+
+    // Tamper with start/end to inequivalent classes -> `error.EndpointsNotEquivalent`!
+    var bad_cert = eg.ProofCertificate{
+        .explanation = .{ .start = x, .end = zero },
+        .verified = false,
+    };
+    try testing.expectError(error.EndpointsNotEquivalent, g.verifyProofCertificate(testing.allocator, &bad_cert));
+}
+
+fn oomScenarioG9IncrementalAndProof(allocator: Allocator) !void {
+    const v0: Id = .fromIndex(0);
+    const v1: Id = .fromIndex(1);
+    const rules = [_]Rewrite(Math, NoAnalysis){
+        Rewrite(Math, NoAnalysis).init(
+            "add-zero",
+            Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .enode = .{ .num = 0 } }, .{ .enode = .{ .add = .{ v0, v1 } } } }),
+            Pattern(Math).fromSlice(&.{.{ .variable = .fromIndex(0) }}),
+        ),
+    };
+    var g = EGraph(Math, NoAnalysis).init(allocator);
+    defer g.deinit();
+    try g.enableExplanations();
+    const zero = try g.add(.{ .num = 0 });
+    const a = try g.add(.{ .sym = 'a' });
+    var r0 = try Runner(Math, NoAnalysis).init(.{ .iter_limit = 3, .scheduler = .simple }).run(&g, &rules);
+    defer r0.deinit(allocator);
+
+    var inc = try g.addAndReSaturate(&.{.{ .add = .{ a, zero } }}, &rules, .{ .iter_limit = 3, .scheduler = .simple });
+    defer inc.deinit(allocator);
+    try testing.expectEqual(g.find(a), g.find(inc.ids[0]));
+
+    var cert = try g.certifyEquivalence(allocator, inc.ids[0], a);
+    defer cert.deinit(allocator);
+    try testing.expect(cert.verified);
+}
+
+test "OOM safety: zero leaks in G9 Reactive addAndReSaturate & ProofCertificate" {
+    try testing.checkAllAllocationFailures(testing.allocator, oomScenarioG9IncrementalAndProof, .{});
+}
+
+fn oomScenarioG9SnapshotIoError(allocator: Allocator) !void {
+    const dsl = eg.dsl;
+    const FailingHooks = struct {
+        fn writeFail(_: ?*anyopaque, _: []const u8, _: []const u8) anyerror!void {
+            return error.FileNotFound;
+        }
+        fn readFail(_: ?*anyopaque, _: Allocator, _: []const u8) anyerror![]u8 {
+            return error.FileNotFound;
+        }
+    };
+
+    var sess = dsl.DslSession.initWithFileHooks(allocator, .{
+        .ctx = null,
+        .writeFile = FailingHooks.writeFail,
+        .readFile = FailingHooks.readFail,
+    });
+    defer sess.deinit();
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+
+    try sess.evalSource(
+        \\(datatype Expr (Add Expr Expr))
+        \\(let e (Add x 1))
+    , &out);
+
+    // Trigger both save and load SnapshotIoError paths through FileHooks — must never double-free or leak!
+    const save_res = sess.evalSource("(save-snapshot \"/nonexistent_dir_xyz/out.egsnap\")", &out);
+    if (save_res) |_| {
+        return error.TestUnexpectedResult;
+    } else |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.SnapshotIoError => {},
+        else => return error.TestUnexpectedResult,
+    }
+
+    const load_res = sess.evalSource("(load-snapshot \"/nonexistent/path/missing.egsnap\")", &out);
+    if (load_res) |_| {
+        return error.TestUnexpectedResult;
+    } else |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.SnapshotIoError => {},
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "OOM safety & zero double-free: G9 CLI SnapshotIoError save/load error-unwind paths" {
+    try testing.checkAllAllocationFailures(testing.allocator, oomScenarioG9SnapshotIoError, .{});
+}

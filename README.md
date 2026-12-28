@@ -33,8 +33,14 @@ A standalone, zero-dependency **Zig 0.16.0** E-Graph, Equality Saturation, and R
   - Dirty-worklist bottom-up `TreeExtractor` (guaranteed cycle-free even on zero-cost cycles).
   - Fast single-root & multi-root **`DagExtractor`** with incremental local search + CSR coordinated shared-subexpression swaps scaling to 20,000+ nodes in milliseconds.
   - Zero-dependency **Exact & Anytime `OptimalDagExtractor` / `extractMultiRootOptimal`**: provably finds the global minimum shared-subexpression DAG cost across single or multiple output roots with private-subtree collapsing, cascading dominance pruning, **`O(V · (V/64))` Bitset Hypergraph Dominators + Iterative Tarjan SCC + Reverse-CSR Mandatory-Cut Decomposition**, and **Lagrangian / Fractional LP-Dual Lower Bound Pruning** — solving 24L 4-root Transformer DAGs in **`0.548 ms`** and adversarial 32L/48L coupled dense diamond 3-root DAGs in **`0.435 ms` / `0.902 ms`** (`exact=true, states=0`) with zero external ILP deps! When `state_budget` is hit on non-cut graphs, returns a verified acyclic anytime DAG with proven `lower_bound` and exact `optimality_gap_pct`.
-- **Optional Zero-Overhead Explanations & Visualization (`ExplanationForest`, `serialize`)**:
-  - Opt-in Nieuwenhuis-Oliveras LCA proof forest (`enableExplanations`) plus **BFS shortest-proof compression** (`explainShortestEquivalence`) exploiting redundant shortcut unions — 0 bytes and 0 ns overhead when disabled.
+- **Slotted E-Graphs (`src/slotted.zig`: `SlottedEGraph`, `Slot`, `SlotMap`, `AppliedId`, `SymmetryGroup`)**:
+  - First-class slot-mapped alpha-equivalence & group-theoretic symmetry orbit redundancy elimination (inspired by Rudi Schneider's *Slotted E-Graphs*, PLDI 2024): normalizes free slots to canonical `$0, $1, ...` and bound slots to `#0, #1, ...`, giving **O(1) hashcons alpha-equivalence** for lambdas (`λx. λy. app(x, y) == λp. λq. app(p, q)`) and **Einstein tensor contractions** (`sum_i sum_j A[i,j]*B[j,k] == sum_p sum_q A[p,q]*B[q,k]`) without de Bruijn index shifting.
+  - Includes finite `SymmetryGroup` orbit closure & lex-minimal representative collapsing, capture-avoiding `substitute`, `betaReduceStep`, `etaReduceStep`, and `commuteBinaryOp`.
+- **Standalone Zero-Dependency `egraph` CLI & S-Expression DSL (`zig-out/bin/egraph`, `src/cli.zig`, `src/cli_dsl.zig`)**:
+  - Runs `egglog`-style S-expression scripts from `.eg` files, `-e "..."`, or stdin: `(datatype ...)`, `(relation ...)`, `(function ... :merge ...)`, `(let ...)`, `(union ...)`, `(set ...)`, `(delete ...)`, `(subsume ...)`, `(rewrite ...)`, `(rule ... (not ...) ...)`, `(run N)`, `(extract ...)`, `(query ...)`, `(check ...)`, and `(save-snapshot ...)` / `(load-snapshot ...)` backed by G8's SHA-256 `EGRPH01` binary format.
+- **Reactive Incremental Re-Saturation & Self-Checking Proof Certificates (`addAndReSaturate`, `ProofCertificate`, `ExplanationForest`, `serialize`)**:
+  - `EGraph.addAndReSaturate` / `addExprAndReSaturate` & `Runner.runIncremental` append new expressions into an already-saturated e-graph and run O(delta) semi-naive re-saturation via `DeltaNodeTracker` (**`65.0 µs` vs `288.7 µs` full** on a 10,000-node saturated e-graph, `4.4×` speedup!).
+  - Opt-in Nieuwenhuis-Oliveras LCA proof forest (`enableExplanations`), **BFS shortest-proof compression** (`explainShortestEquivalence`), and **self-checking `ProofCertificate`** (`certifyEquivalence` / `verifyProofCertificate`) independently auditing connectivity, acyclicity, and recorded justification edges — 0 bytes and 0 ns overhead when disabled.
   - Zero-dependency Graphviz `.dot` (`serialize.toDot`) and `egraph-serialize`-compatible JSON (`serialize.toJson`, directly compatible with `egg`/`egglog` and `egraph-visualizer`).
 
 ---
@@ -65,7 +71,11 @@ Measured back-to-back on **ARM64 Linux (`aarch64`, 14 cores, 2.6 GHz)** comparin
 | **G8a. Stratified SSSP (`min`) + `not_in` Anti-Join (`500v`)** | **0.334 ms** (`31 iters, dist=400, dead=100`) | *(no stratified Datalog)* | — | **2-stratum semi-naive + lattice merge** |
 | **G8b. Compiler Register-Interference Anti-Join (`80 blk`)** | **1.325 ms** (`2,496 edges`) | *(no anti-join)* | — | **O(1) key-probe `not_in` coalesced-move filter** |
 | **G8c. `EGRPH01` SHA-256 Binary Snapshot (`5k nodes, 69.9 KB`)** | **save `0.090 ms` / sha256 `0.046 ms` / load `0.513 ms`** | *(JSON only)* | *(no binary cache)* | **Sub-ms zero-churn reload + tamper rejection** |
-| **G8d. 32L / 48L Dense Diamond 3-Root (Lagrangian LP-Dual)** | **0.435 ms (32L)** / **0.902 ms (48L)** | *(requires external ILP)* | *(requires external ILP)* | **`exact=true, states=0` + anytime `optimality_gap_pct`** |
+| **G8d. 32L / 48L Dense Diamond 3-Root (Lagrangian LP-Dual)** | **0.423 ms (32L)** / **0.907 ms (48L)** | *(requires external ILP)* | *(requires external ILP)* | **`exact=true, states=0` + anytime `optimality_gap_pct`** |
+| **G9a. Slotted Einsum (`100` renamed → `1` canonical class)** | **0.119 ms** (`5` classes) | *(no slotted alpha-equiv)* | *(no slotted alpha-equiv)* | **O(1) hashcons alpha-equivalence & symmetry orbits** |
+| **G9b. Slotted Lambda Capture-Avoiding Beta + Eta (`50` redexes)** | **0.070 ms** | *(requires de Bruijn)* | *(requires de Bruijn)* | **Zero de Bruijn shifting explosion** |
+| **G9c. Reactive `addAndReSaturate` (`10k` saturated nodes)** | **65.0 µs** (vs `288.7 µs` full) | — | — | **4.4× faster incremental O(delta) re-saturation** |
+| **G9d. Standalone CLI S-Expr DSL End-to-End (+`EGRPH01`)** | **25.7 µs** | — | — | **Zero-dep native `zig-out/bin/egraph` binary** |
 | **Parallel Deep 8-Rule E-Machine Sat (`1T → 4T → 8T`)** | **1.520 → 0.799 → 0.719 ms** | — | — | **2.11×–2.31× bit-exact deterministic scaling** |
 | **Parallel W4a-XL 800v Triangle WCOJ (`1T → 4T → 8T`)** | **13.08 → 4.54 → 3.62 ms** | — | — | **3.62×–3.90× deterministic scaling** |
 

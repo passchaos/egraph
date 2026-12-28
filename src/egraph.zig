@@ -401,6 +401,115 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
             return ex.explainShortest(allocator, a, b);
         }
 
+        /// Produces a compressed shortest-proof `ProofCertificate` connecting `a == b`
+        /// and self-audits every step against the `ExplanationForest`!
+        pub fn certifyEquivalence(
+            self: *const Self,
+            allocator: Allocator,
+            a: Id,
+            b: Id,
+        ) (Allocator.Error || explain_mod.ProofError || error{NotEquivalent})!explain_mod.ProofCertificate {
+            var expl = try self.explainShortestEquivalence(allocator, a, b);
+            errdefer expl.deinit(allocator);
+            var cert = explain_mod.ProofCertificate{
+                .explanation = expl,
+                .verified = false,
+            };
+            try self.verifyProofCertificate(allocator, &cert);
+            cert.verified = true;
+            return cert;
+        }
+
+        /// Independently audits a `ProofCertificate` against both `self`'s union-find
+        /// equivalence classes and recorded `ExplanationForest` justification edges!
+        pub fn verifyProofCertificate(
+            self: *const Self,
+            allocator: Allocator,
+            cert: *const explain_mod.ProofCertificate,
+        ) (Allocator.Error || explain_mod.ProofError)!void {
+            const ex = self.explanations orelse return error.ExplanationsDisabled;
+            if (cert.explanation.start.index() >= self.slab_len or cert.explanation.end.index() >= self.slab_len) {
+                return error.InvalidProofStep;
+            }
+            if (self.find(cert.explanation.start) != self.find(cert.explanation.end)) {
+                return error.EndpointsNotEquivalent;
+            }
+            try ex.verifyExplanation(allocator, &cert.explanation);
+        }
+
+        /// Reactive Incremental Re-Saturation (`addAndReSaturate`):
+        /// Appends `new_nodes` into an already-saturated `EGraph`, records ONLY the newly
+        /// created/modified e-classes in G6's `DeltaNodeTracker` at a fresh delta epoch, and
+        /// runs semi-naive delta re-saturation touching ONLY the O(delta) neighborhood!
+        pub fn addAndReSaturate(
+            self: *Self,
+            new_nodes: []const Language,
+            rules: []const @import("pattern.zig").Rewrite(Language, Analysis),
+            config: @import("runner.zig").RunnerConfig,
+        ) Allocator.Error!struct {
+            ids: []Id,
+            report: @import("runner.zig").RunReport,
+
+            pub fn deinit(r: *@This(), allocator: Allocator) void {
+                allocator.free(r.ids);
+                r.report.deinit(allocator);
+            }
+        } {
+            const RunnerT = @import("runner.zig").Runner(Language, Analysis);
+            if (!self.clean) _ = try self.rebuild();
+            try self.ensureOpIndex();
+            if (!self.epoch_tracking) {
+                try self.beginEpochTracking();
+            }
+            try self.advanceEpoch();
+            const delta_ep = self.current_epoch;
+
+            const ids = try self.allocator.alloc(Id, new_nodes.len);
+            errdefer self.allocator.free(ids);
+            for (new_nodes, 0..) |node, i| {
+                ids[i] = try self.add(node);
+            }
+
+            var cfg = config;
+            cfg.semi_naive = true;
+            const runner = RunnerT.init(cfg);
+            const report = try runner.runIncremental(self, rules, delta_ep);
+            return .{ .ids = ids, .report = report };
+        }
+
+        /// Reactive Incremental Re-Saturation for a `RecExpr` tree!
+        /// Inserts `expr` into an already-saturated `EGraph` and runs O(delta) re-saturation.
+        pub fn addExprAndReSaturate(
+            self: *Self,
+            expr: *const lang_mod.RecExpr(Language),
+            rules: []const @import("pattern.zig").Rewrite(Language, Analysis),
+            config: @import("runner.zig").RunnerConfig,
+        ) Allocator.Error!struct {
+            root: Id,
+            report: @import("runner.zig").RunReport,
+
+            pub fn deinit(r: *@This(), allocator: Allocator) void {
+                r.report.deinit(allocator);
+            }
+        } {
+            const RunnerT = @import("runner.zig").Runner(Language, Analysis);
+            if (!self.clean) _ = try self.rebuild();
+            try self.ensureOpIndex();
+            if (!self.epoch_tracking) {
+                try self.beginEpochTracking();
+            }
+            try self.advanceEpoch();
+            const delta_ep = self.current_epoch;
+
+            const root = try self.addExpr(expr);
+
+            var cfg = config;
+            cfg.semi_naive = true;
+            const runner = RunnerT.init(cfg);
+            const report = try runner.runIncremental(self, rules, delta_ep);
+            return .{ .root = root, .report = report };
+        }
+
         /// Returns the canonical representative `Id` for `id` (non-mutating).
         pub inline fn find(self: *const Self, id: Id) Id {
             if (!self.has_unions) return id;

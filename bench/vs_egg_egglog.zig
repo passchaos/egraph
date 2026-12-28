@@ -1820,5 +1820,200 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
+    try out.print("\n--- G9 Slotted E-Graphs, Reactive addAndReSaturate & Standalone CLI DSL ---\n", .{});
+
+    // G9a: Slotted E-Graph Tensor Einstein Contraction Alpha-Equivalence & Symmetry Orbits
+    {
+        const sl = eg.slotted;
+        const runs: usize = 20;
+        var total_ns: u64 = 0;
+        var final_classes: usize = 0;
+        var sym_orbits: usize = 0;
+        for (0..runs) |_| {
+            const t0 = Io.Clock.awake.now(io);
+            var sg = sl.SlottedEGraph.init(gpa);
+            defer sg.deinit();
+
+            const sk = sl.Slot.fromIndex(1);
+            var first_id: Id = .invalid;
+            // Insert 100 alpha-renamed variants of `sum_i sum_j A[i,j] * B[j,k]` -> ALL collapse to 1 class!
+            for (0..100) |r| {
+                const si = sl.Slot.fromIndex(10 + r * 2);
+                const sj = sl.Slot.fromIndex(11 + r * 2);
+                var a = try sg.add(.{ .op = 4, .payload = 1, .direct_slots = &.{ si, sj } });
+                defer a.deinit(gpa);
+                var b = try sg.add(.{ .op = 4, .payload = 2, .direct_slots = &.{ sj, sk } });
+                defer b.deinit(gpa);
+                var m = try sg.add(.{ .op = 5, .children = &.{ a, b } });
+                defer m.deinit(gpa);
+                var s1 = try sg.add(.{ .op = 6, .binders = &.{sj}, .children = &.{m} });
+                defer s1.deinit(gpa);
+                var s2 = try sg.add(.{ .op = 6, .binders = &.{si}, .children = &.{s1} });
+                defer s2.deinit(gpa);
+                if (r == 0) first_id = s2.id else std.debug.assert(s2.id == first_id);
+            }
+            _ = try sg.commuteBinaryOp(5);
+            total_ns += elapsedNs(t0, Io.Clock.awake.now(io));
+            const st = sg.stats();
+            final_classes = st.live_classes;
+            sym_orbits = st.non_trivial_symmetry_classes;
+        }
+        const avg_ms = @as(f64, @floatFromInt(total_ns)) / @as(f64, @floatFromInt(runs)) / 1e6;
+        try out.print("G9a.Slotted Einsum (100 renamed->1 cls):  {d:8.3} ms  (classes={}, sym_orbits={})\n", .{
+            avg_ms, final_classes, sym_orbits,
+        });
+    }
+
+    // G9b: Slotted E-Graph Lambda Calculus Capture-Avoiding Beta + Eta Saturation
+    {
+        const sl = eg.slotted;
+        const runs: usize = 20;
+        var total_ns: u64 = 0;
+        var merges_total: usize = 0;
+        for (0..runs) |_| {
+            const t0 = Io.Clock.awake.now(io);
+            var sg = sl.SlottedEGraph.init(gpa);
+            defer sg.deinit();
+
+            var merges: usize = 0;
+            for (0..50) |k| {
+                const sx = sl.Slot.fromIndex(10 + k * 3);
+                const sy = sl.Slot.fromIndex(11 + k * 3);
+                var vx = try sg.add(.{ .op = 1, .direct_slots = &.{sx} });
+                defer vx.deinit(gpa);
+                var vy = try sg.add(.{ .op = 1, .direct_slots = &.{sy} });
+                defer vy.deinit(gpa);
+                var axy = try sg.add(.{ .op = 3, .children = &.{ vx, vy } });
+                defer axy.deinit(gpa);
+                var ly = try sg.add(.{ .op = 2, .binders = &.{sy}, .children = &.{axy} });
+                defer ly.deinit(gpa);
+                var lxy = try sg.add(.{ .op = 2, .binders = &.{sx}, .children = &.{ly} });
+                defer lxy.deinit(gpa);
+                var redex = try sg.add(.{ .op = 3, .children = &.{ lxy, vy } });
+                defer redex.deinit(gpa);
+            }
+            merges += try sg.betaReduceStep(1, 2, 3);
+            merges += try sg.etaReduceStep(1, 2, 3);
+            total_ns += elapsedNs(t0, Io.Clock.awake.now(io));
+            merges_total = merges;
+        }
+        const avg_ms = @as(f64, @floatFromInt(total_ns)) / @as(f64, @floatFromInt(runs)) / 1e6;
+        try out.print("G9b.Slotted Lambda Beta+Eta (50 redexes): {d:8.3} ms  (merges={})\n", .{
+            avg_ms, merges_total,
+        });
+    }
+
+    // G9c: Reactive Incremental `addAndReSaturate` vs Full Re-Saturation on 10,000-Node Saturated E-Graph
+    {
+        const v0: Id = .fromIndex(0);
+        const v1: Id = .fromIndex(1);
+        const v2: Id = .fromIndex(2);
+        const rules = [_]Rewrite(Math, NoAnalysis){
+            // Non-ground algebraic compiler rewrites (no constant anchor -> full search scans all add/sub/div classes!)
+            Rewrite(Math, NoAnalysis).init("factor-left", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .mul = .{ v0, v1 } } }, .{ .enode = .{ .mul = .{ v0, v2 } } }, .{ .enode = .{ .add = .{ .fromIndex(3), .fromIndex(4) } } } }), Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .add = .{ v1, v2 } } }, .{ .enode = .{ .mul = .{ v0, .fromIndex(3) } } } })),
+            Rewrite(Math, NoAnalysis).init("sub-add-cancel", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .enode = .{ .add = .{ v0, v1 } } }, .{ .enode = .{ .sub = .{ .fromIndex(2), v1 } } } }), Pattern(Math).fromSlice(&.{.{ .variable = .fromIndex(0) }})),
+            Rewrite(Math, NoAnalysis).init("div-mul-cancel", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .enode = .{ .mul = .{ v0, v1 } } }, .{ .enode = .{ .div = .{ .fromIndex(2), v1 } } } }), Pattern(Math).fromSlice(&.{.{ .variable = .fromIndex(0) }})),
+            Rewrite(Math, NoAnalysis).init("add-self-shl", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .enode = .{ .add = .{ v0, v0 } } } }), Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .enode = .{ .num = 1 } }, .{ .enode = .{ .shl = .{ v0, v1 } } } })),
+        };
+
+        var g_inc = EGraph(Math, NoAnalysis).init(gpa);
+        defer g_inc.deinit();
+        var g_full = EGraph(Math, NoAnalysis).init(gpa);
+        defer g_full.deinit();
+
+        const x_i = try g_inc.add(.{ .sym = 'x' });
+        const x_f = try g_full.add(.{ .sym = 'x' });
+        for (0..3400) |i| {
+            const k_i = try g_inc.add(.{ .num = @intCast(i + 2) });
+            const m_i = try g_inc.add(.{ .mul = .{ x_i, k_i } });
+            _ = try g_inc.add(.{ .add = .{ m_i, k_i } });
+
+            const k_f = try g_full.add(.{ .num = @intCast(i + 2) });
+            const m_f = try g_full.add(.{ .mul = .{ x_f, k_f } });
+            _ = try g_full.add(.{ .add = .{ m_f, k_f } });
+        }
+        const cfg = eg.RunnerConfig{ .iter_limit = 5, .node_limit = 100_000, .scheduler = .simple };
+        var r_i = try Runner(Math, NoAnalysis).init(cfg).run(&g_inc, &rules);
+        r_i.deinit(gpa);
+        var r_f = try Runner(Math, NoAnalysis).init(cfg).run(&g_full, &rules);
+        r_f.deinit(gpa);
+
+        const runs: usize = 20;
+        var inc_ns: u64 = 0;
+        var full_ns: u64 = 0;
+        for (0..runs) |r| {
+            const a_i = try g_inc.add(.{ .num = @intCast(900_000 + r * 2) });
+            const b_i = try g_inc.add(.{ .num = @intCast(900_001 + r * 2) });
+            const ab_i = try g_inc.add(.{ .add = .{ a_i, b_i } });
+            const t0 = Io.Clock.awake.now(io);
+            var inc_res = try g_inc.addAndReSaturate(&.{
+                .{ .sub = .{ ab_i, b_i } },
+                .{ .add = .{ a_i, a_i } },
+            }, &rules, cfg);
+            inc_ns += elapsedNs(t0, Io.Clock.awake.now(io));
+            if (g_inc.find(inc_res.ids[0]) != g_inc.find(a_i)) return error.BenchmarkMismatch;
+            inc_res.deinit(gpa);
+
+            const a_f = try g_full.add(.{ .num = @intCast(900_000 + r * 2) });
+            const b_f = try g_full.add(.{ .num = @intCast(900_001 + r * 2) });
+            const ab_f = try g_full.add(.{ .add = .{ a_f, b_f } });
+            const t1 = Io.Clock.awake.now(io);
+            const sub_f = try g_full.add(.{ .sub = .{ ab_f, b_f } });
+            _ = try g_full.add(.{ .add = .{ a_f, a_f } });
+            var full_res = try Runner(Math, NoAnalysis).init(cfg).run(&g_full, &rules);
+            full_ns += elapsedNs(t1, Io.Clock.awake.now(io));
+            if (g_full.find(sub_f) != g_full.find(a_f)) return error.BenchmarkMismatch;
+            full_res.deinit(gpa);
+        }
+        const inc_us = @as(f64, @floatFromInt(inc_ns)) / @as(f64, @floatFromInt(runs)) / 1e3;
+        const full_us = @as(f64, @floatFromInt(full_ns)) / @as(f64, @floatFromInt(runs)) / 1e3;
+        try out.print("G9c.Reactive addAndReSaturate (10k nodes): {d:7.1} us vs {d:7.1} us full ({d:.1}x speedup)\n", .{
+            inc_us, full_us, full_us / @max(inc_us, 0.001),
+        });
+    }
+
+    // G9d: Standalone CLI S-Expression DSL (`DslSession` end-to-end incl. stratified anti-join + EGRPH01 snapshot)
+    {
+        const dsl = eg.dsl;
+        const script =
+            \\(datatype Expr (Add Expr Expr) (Mul Expr Expr))
+            \\(rewrite (Add x 0) x)
+            \\(rewrite (Mul x 1) x)
+            \\(let e (Mul (Add a 0) 1))
+            \\(run 5)
+            \\(check (= e a))
+            \\(extract e)
+            \\(save-snapshot "mem://b.egrph")
+            \\(load-snapshot "mem://b.egrph")
+            \\(relation Node (i64))
+            \\(function Edge (i64 i64) i64 :merge min)
+            \\(function Dist (i64) i64 :merge min)
+            \\(relation Reach (i64))
+            \\(relation Dead (i64))
+            \\(Node 0) (Node 1) (Node 2) (Node 3)
+            \\(set (Edge 0 1) 10) (set (Edge 0 2) 2) (set (Edge 2 1) 3)
+            \\(set (Dist 0) 0)
+            \\(rule ((Dist x d) (Edge x y w)) ((set (Dist y) (+ d w))))
+            \\(rule ((Dist x d)) ((Reach x)))
+            \\(rule ((Node x) (not (Reach x))) ((Dead x)))
+            \\(run 10)
+            \\(check (Dist 1 5))
+            \\(query (Dead x))
+        ;
+        const runs: usize = 50;
+        var total_ns: u64 = 0;
+        for (0..runs) |_| {
+            const t0 = Io.Clock.awake.now(io);
+            var sess = dsl.DslSession.init(gpa);
+            defer sess.deinit();
+            var buf: std.ArrayList(u8) = .empty;
+            defer buf.deinit(gpa);
+            try sess.evalSource(script, &buf);
+            total_ns += elapsedNs(t0, Io.Clock.awake.now(io));
+        }
+        const avg_us = @as(f64, @floatFromInt(total_ns)) / @as(f64, @floatFromInt(runs)) / 1e3;
+        try out.print("G9d.CLI S-Expr DSL End-to-End (+EGRPH01):  {d:7.1} us\n", .{avg_us});
+    }
+
     try out.flush();
 }
