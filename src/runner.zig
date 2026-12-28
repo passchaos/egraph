@@ -5,9 +5,12 @@ const egraph_mod = @import("egraph.zig");
 const pattern_mod = @import("pattern.zig");
 const machine_mod = @import("machine.zig");
 const parallel_mod = @import("parallel.zig");
+const schedule_mod = @import("schedule.zig");
 
 const Id = id_mod.Id;
 const ParallelPool = parallel_mod.ParallelPool;
+pub const RulesetId = schedule_mod.RulesetId;
+pub const Schedule = schedule_mod.Schedule;
 
 pub const StopReason = enum {
     saturated,
@@ -640,6 +643,621 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
                     break;
                 }
             }
+
+            report.egraph_nodes = egraph.nodeCount();
+            report.egraph_classes = egraph.classCount();
+            report.total_elapsed_ns = if (self.config.io) |io|
+                elapsedNs(start_ts.?, std.Io.Clock.awake.now(io))
+            else
+                0;
+            return report;
+        }
+
+        /// Executes a composable declarative `Schedule` (`run_ruleset`, `seq`,
+        /// `repeat`, `saturate`) across multiple named `rulesets` on `egraph`,
+        /// pre-compiling all rules once and tracking per-ruleset semi-naive
+        /// delta epochs and `BackoffScheduler` state cleanly across stages!
+        pub fn runSchedule(
+            self: Self,
+            egraph: *EG,
+            rulesets: []const []const RW,
+            sched: Schedule,
+        ) Allocator.Error!RunReport {
+            const allocator = egraph.allocator;
+            const start_ts: ?std.Io.Timestamp = if (self.config.io) |io|
+                std.Io.Clock.awake.now(io)
+            else
+                null;
+
+            if (!egraph.clean) {
+                _ = try egraph.rebuild();
+            }
+            try egraph.ensureOpIndex();
+            try egraph.beginEpochTracking();
+
+            var report = RunReport{
+                .stop_reason = .saturated,
+                .iterations = 0,
+                .egraph_nodes = egraph.nodeCount(),
+                .egraph_classes = egraph.classCount(),
+                .total_matches = 0,
+                .total_applications = 0,
+                .total_elapsed_ns = 0,
+            };
+            errdefer report.deinit(allocator);
+
+            // Count total rules and maximum ruleset width for flat pre-compilation.
+            var total_rules: usize = 0;
+            var max_rs_len: usize = 0;
+            for (rulesets) |rs| {
+                total_rules += rs.len;
+                if (rs.len > max_rs_len) max_rs_len = rs.len;
+            }
+
+            const rs_offsets = try allocator.alloc(usize, rulesets.len);
+            defer allocator.free(rs_offsets);
+
+            const compiled_all = try allocator.alloc(?Program, total_rules);
+            @memset(compiled_all, null);
+            defer {
+                for (compiled_all) |*opt_p| {
+                    if (opt_p.*) |*p| p.deinit(allocator);
+                }
+                allocator.free(compiled_all);
+            }
+
+            var off: usize = 0;
+            for (rulesets, 0..) |rs, rs_i| {
+                rs_offsets[rs_i] = off;
+                for (rs, 0..) |*rule, r_i| {
+                    switch (rule.searcher) {
+                        .pattern => |pat| {
+                            compiled_all[off + r_i] = try Program.compile(allocator, pat);
+                        },
+                        .custom => {},
+                    }
+                }
+                off += rs.len;
+            }
+
+            const states_all = try allocator.alloc(RuleBackoffState, total_rules);
+            defer allocator.free(states_all);
+            @memset(states_all, .{});
+
+            const RuleBatch = struct {
+                rule_idx: usize,
+                matches: std.ArrayList(Match) = .empty,
+                hit_limit: bool = false,
+
+                fn deinit(b: *@This(), gpa: Allocator) void {
+                    for (b.matches.items) |*m| m.deinit(gpa);
+                    b.matches.deinit(gpa);
+                }
+            };
+
+            const batches = try allocator.alloc(RuleBatch, max_rs_len);
+            for (batches) |*b| b.* = .{ .rule_idx = 0 };
+            defer {
+                for (batches) |*b| b.deinit(allocator);
+                allocator.free(batches);
+            }
+
+            var delta_candidates: std.ArrayList(Id) = .empty;
+            defer delta_candidates.deinit(allocator);
+            var frontier_a: std.ArrayList(Id) = .empty;
+            defer frontier_a.deinit(allocator);
+            var frontier_b: std.ArrayList(Id) = .empty;
+            defer frontier_b.deinit(allocator);
+            var delta_stamp: std.ArrayList(u32) = .empty;
+            defer delta_stamp.deinit(allocator);
+            var delta_gen: u32 = 0;
+
+            var pool: ?*ParallelPool = null;
+            if (self.config.num_threads != 1) {
+                pool = ParallelPool.init(allocator, self.config.num_threads) catch null;
+            }
+            defer if (pool) |p| p.deinit();
+
+            const SearchTask = struct {
+                batch_idx: usize,
+                rule_idx: usize,
+                classes: ?[]const Id,
+                limit: ?usize,
+                matches: std.ArrayList(Match) = .empty,
+                err: ?Allocator.Error = null,
+            };
+            var search_tasks: std.ArrayList(SearchTask) = .empty;
+            defer {
+                for (search_tasks.items) |*t| {
+                    for (t.matches.items) |*m| m.deinit(allocator);
+                    t.matches.deinit(allocator);
+                }
+                search_tasks.deinit(allocator);
+            }
+            var delta_pool: std.ArrayList(Id) = .empty;
+            defer delta_pool.deinit(allocator);
+            const DeltaSpan = struct { start: usize, len: usize };
+            var task_delta_spans: std.ArrayList(?DeltaSpan) = .empty;
+            defer task_delta_spans.deinit(allocator);
+
+            const SchedExec = struct {
+                cfg: RunnerConfig,
+                allocator: Allocator,
+                egraph: *EG,
+                rulesets: []const []const RW,
+                rs_offsets: []const usize,
+                compiled_all: []const ?Program,
+                states_all: []RuleBackoffState,
+                batches: []RuleBatch,
+                delta_candidates: *std.ArrayList(Id),
+                frontier_a: *std.ArrayList(Id),
+                frontier_b: *std.ArrayList(Id),
+                delta_stamp: *std.ArrayList(u32),
+                delta_gen: *u32,
+                pool: ?*ParallelPool,
+                search_tasks: *std.ArrayList(SearchTask),
+                delta_pool: *std.ArrayList(Id),
+                task_delta_spans: *std.ArrayList(?DeltaSpan),
+                start_ts: ?std.Io.Timestamp,
+                report: *RunReport,
+                stopped_by_limit: bool = false,
+
+                fn checkLimits(ex: *@This()) bool {
+                    if (ex.report.iterations >= ex.cfg.iter_limit) {
+                        ex.report.stop_reason = .iteration_limit;
+                        ex.stopped_by_limit = true;
+                        return false;
+                    }
+                    if (ex.egraph.nodeCount() >= ex.cfg.node_limit) {
+                        ex.report.stop_reason = .node_limit;
+                        ex.stopped_by_limit = true;
+                        return false;
+                    }
+                    if (ex.cfg.time_limit_ns > 0) {
+                        if (ex.cfg.io) |io| {
+                            const elapsed_now = elapsedNs(ex.start_ts.?, std.Io.Clock.awake.now(io));
+                            if (elapsed_now >= ex.cfg.time_limit_ns) {
+                                ex.report.stop_reason = .time_limit;
+                                ex.stopped_by_limit = true;
+                                return false;
+                            }
+                        }
+                    }
+                    return true;
+                }
+
+                fn stepRuleset(ex: *@This(), rs_id: RulesetId) Allocator.Error!bool {
+                    if (!ex.checkLimits()) return false;
+
+                    const rs_idx = rs_id.index();
+                    std.debug.assert(rs_idx < ex.rulesets.len);
+                    const rules = ex.rulesets[rs_idx];
+                    const base = ex.rs_offsets[rs_idx];
+                    const compiled = ex.compiled_all[base .. base + rules.len];
+                    const rule_states = ex.states_all[base .. base + rules.len];
+                    const iter = ex.report.iterations;
+
+                    const iter_start: ?std.Io.Timestamp = if (ex.cfg.io) |io|
+                        std.Io.Clock.awake.now(io)
+                    else
+                        null;
+
+                    try ex.egraph.ensureOpIndex();
+
+                    // Fast-forward bans if all rules in this ruleset are banned.
+                    if (rules.len > 0) {
+                        switch (ex.cfg.scheduler) {
+                            .simple => {},
+                            .backoff => {
+                                var any_active = false;
+                                var min_banned_until: usize = std.math.maxInt(usize);
+                                for (rule_states) |st| {
+                                    if (iter >= st.banned_until) {
+                                        any_active = true;
+                                        break;
+                                    }
+                                    if (st.banned_until < min_banned_until) min_banned_until = st.banned_until;
+                                }
+                                if (!any_active and min_banned_until > iter) {
+                                    const d = min_banned_until - iter;
+                                    for (rule_states) |*st| st.banned_until -= d;
+                                }
+                            },
+                        }
+                    }
+
+                    const search_epoch = ex.egraph.current_epoch;
+                    const version_before = ex.egraph.memo_version;
+                    var rules_searched: usize = 0;
+                    var rules_banned: usize = 0;
+                    var iter_matches: usize = 0;
+                    var batch_count: usize = 0;
+
+                    if (ex.pool != null and ex.pool.?.num_workers > 1 and rules.len > 0) {
+                        const p = ex.pool.?;
+                        for (ex.search_tasks.items) |*t| {
+                            for (t.matches.items) |*m| m.deinit(ex.allocator);
+                            t.matches.deinit(ex.allocator);
+                        }
+                        ex.search_tasks.clearRetainingCapacity();
+                        ex.delta_pool.clearRetainingCapacity();
+                        ex.task_delta_spans.clearRetainingCapacity();
+
+                        for (rules, 0..) |*rule, r_idx| {
+                            var search_limit: ?usize = null;
+                            switch (ex.cfg.scheduler) {
+                                .simple => {},
+                                .backoff => |cfg| {
+                                    const st = rule_states[r_idx];
+                                    if (iter < st.banned_until) {
+                                        rules_banned += 1;
+                                        continue;
+                                    }
+                                    search_limit = st.effectiveMatchLimit(cfg) +| 1;
+                                },
+                            }
+                            rules_searched += 1;
+                            const b_idx = batch_count;
+                            var batch = &ex.batches[b_idx];
+                            for (batch.matches.items) |*m| m.deinit(ex.allocator);
+                            batch.matches.clearRetainingCapacity();
+                            batch.rule_idx = r_idx;
+                            batch.hit_limit = false;
+                            batch_count += 1;
+
+                            if (compiled[r_idx]) |*prog| {
+                                const op_slice: []const Id = if (prog.root_op_tag) |tag|
+                                    ex.egraph.classesForOp(tag) orelse ex.egraph.classIds()
+                                else
+                                    ex.egraph.classIds();
+                                var used_delta = false;
+                                var d_span: DeltaSpan = .{ .start = 0, .len = 0 };
+
+                                if (rule_states[r_idx].last_complete_epoch) |last_ep| {
+                                    const raw_mod = ex.egraph.modifiedSinceEpoch(last_ep);
+                                    if (raw_mod.len == 0) continue;
+                                    if (op_slice.len > 32) {
+                                        const hops: u16 = if (rule.condition != null) prog.total_depth else prog.non_var_depth;
+                                        const use_d = try collectDeltaCandidates(
+                                            ex.allocator,
+                                            ex.egraph,
+                                            raw_mod,
+                                            hops,
+                                            op_slice.len / 2,
+                                            ex.delta_candidates,
+                                            ex.frontier_a,
+                                            ex.frontier_b,
+                                            ex.delta_stamp,
+                                            ex.delta_gen,
+                                        );
+                                        if (use_d) {
+                                            used_delta = true;
+                                            d_span = .{ .start = ex.delta_pool.items.len, .len = ex.delta_candidates.items.len };
+                                            try ex.delta_pool.appendSlice(ex.allocator, ex.delta_candidates.items);
+                                        }
+                                    }
+                                }
+                                const cand_len = if (used_delta) d_span.len else op_slice.len;
+                                if (cand_len == 0) continue;
+                                const num_chunks: usize = if (cand_len >= 512)
+                                    @min(p.num_workers * 2, (cand_len + 255) / 256)
+                                else
+                                    1;
+                                for (0..num_chunks) |ci| {
+                                    const s = (ci * cand_len) / num_chunks;
+                                    const e = ((ci + 1) * cand_len) / num_chunks;
+                                    if (s >= e) continue;
+                                    if (used_delta) {
+                                        try ex.search_tasks.append(ex.allocator, .{
+                                            .batch_idx = b_idx,
+                                            .rule_idx = r_idx,
+                                            .classes = null,
+                                            .limit = search_limit,
+                                        });
+                                        try ex.task_delta_spans.append(ex.allocator, .{ .start = d_span.start + s, .len = e - s });
+                                    } else {
+                                        try ex.search_tasks.append(ex.allocator, .{
+                                            .batch_idx = b_idx,
+                                            .rule_idx = r_idx,
+                                            .classes = op_slice[s..e],
+                                            .limit = search_limit,
+                                        });
+                                        try ex.task_delta_spans.append(ex.allocator, null);
+                                    }
+                                }
+                            } else {
+                                try ex.search_tasks.append(ex.allocator, .{
+                                    .batch_idx = b_idx,
+                                    .rule_idx = r_idx,
+                                    .classes = null,
+                                    .limit = search_limit,
+                                });
+                                try ex.task_delta_spans.append(ex.allocator, null);
+                            }
+                        }
+
+                        for (ex.search_tasks.items, ex.task_delta_spans.items) |*t, opt_sp| {
+                            if (opt_sp) |sp| {
+                                t.classes = ex.delta_pool.items[sp.start .. sp.start + sp.len];
+                            }
+                        }
+
+                        if (ex.search_tasks.items.len > 0) {
+                            const ParSearchCtx = struct {
+                                alloc: Allocator,
+                                eg: *const EG,
+                                rules: []const RW,
+                                compiled: []const ?Program,
+                                tasks: []SearchTask,
+                                next_task: std.atomic.Value(usize),
+
+                                fn runWorker(raw: *anyopaque, _: usize, _: usize) void {
+                                    const sc: *@This() = @ptrCast(@alignCast(raw));
+                                    while (true) {
+                                        const tid = sc.next_task.fetchAdd(1, .monotonic);
+                                        if (tid >= sc.tasks.len) break;
+                                        const task = &sc.tasks[tid];
+                                        if (sc.compiled[task.rule_idx]) |*prog| {
+                                            prog.runOnClasses(sc.alloc, sc.eg, task.classes.?, &task.matches, task.limit) catch |e| {
+                                                task.err = e;
+                                            };
+                                        } else {
+                                            sc.rules[task.rule_idx].search(sc.alloc, sc.eg, &task.matches, task.limit) catch |e| {
+                                                task.err = e;
+                                            };
+                                        }
+                                    }
+                                }
+                            };
+                            var pctx = ParSearchCtx{
+                                .alloc = ex.allocator,
+                                .eg = ex.egraph,
+                                .rules = rules,
+                                .compiled = compiled,
+                                .tasks = ex.search_tasks.items,
+                                .next_task = std.atomic.Value(usize).init(0),
+                            };
+                            p.dispatch(&pctx, ParSearchCtx.runWorker);
+                            for (ex.search_tasks.items) |*t| {
+                                if (t.err) |e| return e;
+                            }
+                            for (ex.search_tasks.items) |*t| {
+                                if (t.matches.items.len == 0) continue;
+                                var batch = &ex.batches[t.batch_idx];
+                                if (batch.matches.items.len == 0) {
+                                    std.mem.swap(std.ArrayList(Match), &batch.matches, &t.matches);
+                                } else {
+                                    try batch.matches.appendSlice(ex.allocator, t.matches.items);
+                                    t.matches.clearRetainingCapacity();
+                                }
+                            }
+                        }
+
+                        for (ex.batches[0..batch_count]) |*batch| {
+                            const r_idx = batch.rule_idx;
+                            var truncated = false;
+                            switch (ex.cfg.scheduler) {
+                                .simple => {},
+                                .backoff => |cfg| {
+                                    const lim = rule_states[r_idx].effectiveMatchLimit(cfg);
+                                    if (batch.matches.items.len > lim) {
+                                        batch.hit_limit = true;
+                                        truncated = true;
+                                        const ban_len = rule_states[r_idx].nextBanLength(cfg);
+                                        rule_states[r_idx].banned_until = iter + ban_len;
+                                        rule_states[r_idx].times_banned +|= 1;
+                                        for (batch.matches.items) |*m| m.deinit(ex.allocator);
+                                        batch.matches.clearRetainingCapacity();
+                                    }
+                                },
+                            }
+                            rule_states[r_idx].last_complete_epoch = if (!truncated) search_epoch else null;
+                            iter_matches += batch.matches.items.len;
+                        }
+                    } else {
+                        for (rules, 0..) |*rule, r_idx| {
+                            var search_limit: ?usize = null;
+                            switch (ex.cfg.scheduler) {
+                                .simple => {},
+                                .backoff => |cfg| {
+                                    const st = rule_states[r_idx];
+                                    if (iter < st.banned_until) {
+                                        rules_banned += 1;
+                                        continue;
+                                    }
+                                    search_limit = st.effectiveMatchLimit(cfg) +| 1;
+                                },
+                            }
+                            rules_searched += 1;
+                            var batch = &ex.batches[batch_count];
+                            for (batch.matches.items) |*m| m.deinit(ex.allocator);
+                            batch.matches.clearRetainingCapacity();
+                            batch.rule_idx = r_idx;
+                            batch.hit_limit = false;
+
+                            if (compiled[r_idx]) |*prog| {
+                                if (rule_states[r_idx].last_complete_epoch) |last_ep| {
+                                    const raw_mod = ex.egraph.modifiedSinceEpoch(last_ep);
+                                    if (raw_mod.len > 0) {
+                                        const op_slice: []const Id = if (prog.root_op_tag) |tag|
+                                            ex.egraph.classesForOp(tag) orelse ex.egraph.classIds()
+                                        else
+                                            ex.egraph.classIds();
+                                        if (op_slice.len <= 32) {
+                                            try prog.runOnClasses(ex.allocator, ex.egraph, op_slice, &batch.matches, search_limit);
+                                        } else {
+                                            const hops: u16 = if (rule.condition != null) prog.total_depth else prog.non_var_depth;
+                                            const use_delta = try collectDeltaCandidates(
+                                                ex.allocator,
+                                                ex.egraph,
+                                                raw_mod,
+                                                hops,
+                                                op_slice.len / 2,
+                                                ex.delta_candidates,
+                                                ex.frontier_a,
+                                                ex.frontier_b,
+                                                ex.delta_stamp,
+                                                ex.delta_gen,
+                                            );
+                                            if (use_delta) {
+                                                try prog.runOnClasses(ex.allocator, ex.egraph, ex.delta_candidates.items, &batch.matches, search_limit);
+                                            } else {
+                                                try prog.runOnClasses(ex.allocator, ex.egraph, op_slice, &batch.matches, search_limit);
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    try prog.runAll(ex.allocator, ex.egraph, &batch.matches, search_limit);
+                                }
+                            } else {
+                                try rule.search(ex.allocator, ex.egraph, &batch.matches, search_limit);
+                            }
+
+                            var truncated = false;
+                            switch (ex.cfg.scheduler) {
+                                .simple => {},
+                                .backoff => |cfg| {
+                                    const lim = rule_states[r_idx].effectiveMatchLimit(cfg);
+                                    if (batch.matches.items.len > lim) {
+                                        batch.hit_limit = true;
+                                        truncated = true;
+                                        const ban_len = rule_states[r_idx].nextBanLength(cfg);
+                                        rule_states[r_idx].banned_until = iter + ban_len;
+                                        rule_states[r_idx].times_banned +|= 1;
+                                        for (batch.matches.items) |*m| m.deinit(ex.allocator);
+                                        batch.matches.clearRetainingCapacity();
+                                    }
+                                },
+                            }
+                            rule_states[r_idx].last_complete_epoch = if (!truncated) search_epoch else null;
+                            iter_matches += batch.matches.items.len;
+                            batch_count += 1;
+                        }
+                    }
+
+                    // Phase 2: Apply
+                    var iter_merges: usize = 0;
+                    var hit_node_limit = false;
+                    for (ex.batches[0..batch_count]) |*batch| {
+                        const rule = &rules[batch.rule_idx];
+                        for (batch.matches.items) |*m| {
+                            if (ex.egraph.nodeCount() >= ex.cfg.node_limit) {
+                                hit_node_limit = true;
+                                break;
+                            }
+                            if (try rule.applyMatch(ex.egraph, m)) {
+                                iter_merges += 1;
+                            }
+                        }
+                        if (hit_node_limit) break;
+                    }
+
+                    // Phase 3: Rebuild
+                    const rebuild_merges = try ex.egraph.rebuild();
+                    try ex.egraph.advanceEpoch();
+
+                    const iter_elapsed: u64 = if (ex.cfg.io) |io|
+                        elapsedNs(iter_start.?, std.Io.Clock.awake.now(io))
+                    else
+                        0;
+                    const cur_nodes = ex.egraph.nodeCount();
+                    const cur_classes = ex.egraph.classCount();
+
+                    try ex.report.history.append(ex.allocator, .{
+                        .iteration = iter,
+                        .egraph_nodes = cur_nodes,
+                        .egraph_classes = cur_classes,
+                        .rules_searched = rules_searched,
+                        .rules_banned = rules_banned,
+                        .matches_found = iter_matches,
+                        .merges_applied = iter_merges,
+                        .rebuild_merges = rebuild_merges,
+                        .elapsed_ns = iter_elapsed,
+                    });
+
+                    ex.report.total_matches += iter_matches;
+                    ex.report.total_applications += iter_merges;
+                    ex.report.iterations = iter + 1;
+
+                    if (hit_node_limit or cur_nodes >= ex.cfg.node_limit) {
+                        ex.report.stop_reason = .node_limit;
+                        ex.stopped_by_limit = true;
+                        return false;
+                    }
+
+                    const any_still_banned = blk: {
+                        switch (ex.cfg.scheduler) {
+                            .simple => break :blk false,
+                            .backoff => {
+                                for (rule_states) |st| {
+                                    if (ex.report.iterations < st.banned_until) break :blk true;
+                                }
+                                break :blk false;
+                            },
+                        }
+                    };
+                    return ex.egraph.memo_version != version_before or any_still_banned;
+                }
+
+                fn eval(ex: *@This(), s: Schedule) Allocator.Error!bool {
+                    if (ex.stopped_by_limit) return false;
+                    switch (s) {
+                        .run_ruleset => |rs_id| return ex.stepRuleset(rs_id),
+                        .seq => |steps| {
+                            var any_changed = false;
+                            for (steps) |st| {
+                                if (ex.stopped_by_limit) break;
+                                if (try ex.eval(st)) any_changed = true;
+                            }
+                            return any_changed;
+                        },
+                        .repeat => |rep| {
+                            var any_changed = false;
+                            for (0..rep.count) |_| {
+                                if (ex.stopped_by_limit) break;
+                                if (try ex.eval(rep.body.*)) any_changed = true;
+                            }
+                            return any_changed;
+                        },
+                        .saturate => |body| {
+                            var any_changed = false;
+                            while (!ex.stopped_by_limit) {
+                                const changed = try ex.eval(body.*);
+                                if (changed) {
+                                    any_changed = true;
+                                } else {
+                                    break;
+                                }
+                            }
+                            return any_changed;
+                        },
+                    }
+                }
+            };
+
+            var ex = SchedExec{
+                .cfg = self.config,
+                .allocator = allocator,
+                .egraph = egraph,
+                .rulesets = rulesets,
+                .rs_offsets = rs_offsets,
+                .compiled_all = compiled_all,
+                .states_all = states_all,
+                .batches = batches,
+                .delta_candidates = &delta_candidates,
+                .frontier_a = &frontier_a,
+                .frontier_b = &frontier_b,
+                .delta_stamp = &delta_stamp,
+                .delta_gen = &delta_gen,
+                .pool = pool,
+                .search_tasks = &search_tasks,
+                .delta_pool = &delta_pool,
+                .task_delta_spans = &task_delta_spans,
+                .start_ts = start_ts,
+                .report = &report,
+            };
+
+            _ = try ex.eval(sched);
 
             report.egraph_nodes = egraph.nodeCount();
             report.egraph_classes = egraph.classCount();

@@ -373,7 +373,7 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
             self.explanations = ex;
         }
 
-        /// Produces a minimal equational proof chain explaining why `a == b`.
+        /// Produces an equational proof chain explaining why `a == b` via LCA in the proof forest.
         pub fn explainEquivalence(
             self: *const Self,
             allocator: Allocator,
@@ -382,6 +382,19 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
         ) (Allocator.Error || error{ ExplanationsDisabled, NotEquivalent })!Explanation {
             const ex = self.explanations orelse return error.ExplanationsDisabled;
             return ex.explain(allocator, a, b);
+        }
+
+        /// Produces a provably shortest (minimum-step) equational proof chain
+        /// explaining why `a == b` using BFS shortcut compression across all
+        /// recorded rewrite and congruence justifications.
+        pub fn explainShortestEquivalence(
+            self: *const Self,
+            allocator: Allocator,
+            a: Id,
+            b: Id,
+        ) (Allocator.Error || error{ ExplanationsDisabled, NotEquivalent })!Explanation {
+            const ex = self.explanations orelse return error.ExplanationsDisabled;
+            return ex.explainShortest(allocator, a, b);
         }
 
         /// Returns the canonical representative `Id` for `id` (non-mutating).
@@ -1029,7 +1042,14 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
         ) Allocator.Error!bool {
             const r1 = self.findMut(id1);
             const r2 = self.findMut(id2);
-            if (r1 == r2) return false;
+            if (r1 == r2) {
+                if (self.explanations) |ex| {
+                    if (id1 != id2) {
+                        try ex.recordEdge(self.allocator, id1, id2, justification);
+                    }
+                }
+                return false;
+            }
 
             if (!self.has_unions) {
                 try self.materializeUnionArrays();
@@ -1061,6 +1081,9 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
             if (self.epoch_tracking) {
                 try self.modified_log.ensureUnusedCapacity(self.allocator, 1);
             }
+            if (self.explanations) |ex| {
+                try ex.ensureEdgeCapacity(self.allocator);
+            }
 
             const did_merge = try analysis_mod.callMerge(Analysis, &self.analysis, &winner_class.data, loser_class.data);
 
@@ -1068,7 +1091,7 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
             self.has_unions = true;
             self.unionfind.unionTo(loser, winner);
             if (self.explanations) |ex| {
-                ex.recordUnion(id1, id2, justification);
+                ex.recordUnionAssumeCapacity(id1, id2, justification);
             }
 
             if (swap_nodes) {

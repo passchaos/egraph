@@ -12,6 +12,9 @@ const Allocator = std.mem.Allocator;
 const id_mod = @import("id.zig");
 const lang_mod = @import("language.zig");
 const ParallelPool = @import("parallel.zig").ParallelPool;
+const schedule_mod = @import("schedule.zig");
+pub const RulesetId = schedule_mod.RulesetId;
+pub const Schedule = schedule_mod.Schedule;
 
 pub const Value = u32;
 pub const RowId = u32;
@@ -167,8 +170,13 @@ pub const Relation = struct {
     spec: RelationSpec,
     cols: [max_arity]std.ArrayList(Value) = [_]std.ArrayList(Value){.empty} ** max_arity,
     alive_bits: std.ArrayList(u64) = .empty,
+    /// Lazily allocated subsumption bitset (0 bytes / 0 ns overhead when unused).
+    /// Subsumed rows remain alive & extractable (isAlive == true, lookupKey succeeds)
+    /// while being masked out of PackedTrie / FreeJoin rule matching.
+    subsumed_bits: std.ArrayList(u64) = .empty,
     num_rows: u32 = 0,
     live_rows: u32 = 0,
+    subsumed_rows: u32 = 0,
 
     /// Monotonic row counts at epoch boundaries: rows inserted during epoch `e`
     /// lie in `epoch_offsets[e] .. epoch_offsets[e + 1]`.
@@ -204,6 +212,7 @@ pub const Relation = struct {
             self.cols[c].deinit(allocator);
         }
         self.alive_bits.deinit(allocator);
+        self.subsumed_bits.deinit(allocator);
         self.epoch_offsets.deinit(allocator);
         if (self.key_slots.len > 0) allocator.free(self.key_slots);
         if (self.key_hashes.len > 0) allocator.free(self.key_hashes);
@@ -225,8 +234,38 @@ pub const Relation = struct {
         self.alive_bits.items[row >> 6] &= ~(@as(u64, 1) << @as(u6, @intCast(row & 63)));
     }
 
+    pub inline fn isSubsumed(self: *const Relation, row: RowId) bool {
+        if (self.subsumed_rows == 0) return false;
+        const word = row >> 6;
+        if (word >= self.subsumed_bits.items.len) return false;
+        return (self.subsumed_bits.items[word] & (@as(u64, 1) << @as(u6, @intCast(row & 63)))) != 0;
+    }
+
+    inline fn clearSubsumed(self: *Relation, row: RowId) void {
+        if (self.subsumed_rows == 0) return;
+        const word = row >> 6;
+        if (word >= self.subsumed_bits.items.len) return;
+        const mask = @as(u64, 1) << @as(u6, @intCast(row & 63));
+        if ((self.subsumed_bits.items[word] & mask) != 0) {
+            self.subsumed_bits.items[word] &= ~mask;
+            self.subsumed_rows -= 1;
+        }
+    }
+
+    /// Total live rows (including subsumed rows that remain extractable).
     pub inline fn rowCount(self: *const Relation) usize {
         return self.live_rows;
+    }
+
+    /// Live non-subsumed rows eligible to match rules in FreeJoin.
+    pub inline fn activeRowCount(self: *const Relation) usize {
+        return self.live_rows - self.subsumed_rows;
+    }
+
+    /// O(1) key probe returning a live, non-subsumed RowId, or null.
+    pub inline fn lookupActiveKey(self: *const Relation, keys: []const Value) ?RowId {
+        const row = self.lookupKey(keys) orelse return null;
+        return if (self.isSubsumed(row)) null else row;
     }
 
     pub inline fn totalSlots(self: *const Relation) usize {
@@ -442,11 +481,24 @@ pub const Relation = struct {
                     try self.alive_bits.append(allocator, 0);
                 }
 
+                const was_subsumed = self.isSubsumed(slot);
+                if (was_subsumed) {
+                    const needed_sub = (@as(usize, row_id) >> 6) + 1;
+                    while (self.subsumed_bits.items.len < needed_sub) {
+                        try self.subsumed_bits.append(allocator, 0);
+                    }
+                }
+
                 self.clearAlive(slot);
+                if (was_subsumed) self.clearSubsumed(slot);
                 for (0..self.spec.arity) |c| {
                     self.cols[c].appendAssumeCapacity(new_vals[c]);
                 }
                 self.setAlive(row_id);
+                if (was_subsumed) {
+                    self.subsumed_bits.items[row_id >> 6] |= (@as(u64, 1) << @as(u6, @intCast(row_id & 63)));
+                    self.subsumed_rows += 1;
+                }
                 self.num_rows += 1;
                 self.key_slots[idx] = row_id;
                 return true;
@@ -455,13 +507,143 @@ pub const Relation = struct {
         }
     }
 
-    /// Marks the row matching `keys` as deleted (subsumed). Returns `true` if deleted.
-    pub fn deleteKey(self: *Relation, keys: []const Value) bool {
-        const row = self.lookupKey(keys) orelse return false;
+    /// Deletes a specific live `row` in O(1), removing it from the key index,
+    /// clearing its liveness & subsumption bits, and decrementing `live_rows`.
+    /// Returns `true` if `row` was alive and is now deleted.
+    pub fn deleteRow(self: *Relation, row: RowId) bool {
+        if (row >= self.num_rows or !self.isAlive(row)) return false;
         self.removeKeySlot(row);
         self.clearAlive(row);
+        self.clearSubsumed(row);
         self.live_rows -= 1;
         return true;
+    }
+
+    /// Deletes the row matching primary `keys[0..n_keys]` (`(delete ...)`).
+    /// Returns `true` if a matching live row was deleted.
+    pub fn deleteKey(self: *Relation, keys: []const Value) bool {
+        const row = self.lookupKey(keys) orelse return false;
+        return self.deleteRow(row);
+    }
+
+    /// Subsumes a specific live `row` (`(subsume ...)`): the row remains alive
+    /// and queryable/extractable via `lookupKey`/`getRow`, but is masked out of
+    /// `PackedTrie`/`FreeJoin` rule matching so it stops firing rules.
+    /// Returns `true` if `row` transitioned from active to subsumed.
+    pub fn subsumeRow(self: *Relation, allocator: Allocator, row: RowId) Allocator.Error!bool {
+        if (row >= self.num_rows or !self.isAlive(row)) return false;
+        if (self.isSubsumed(row)) return false;
+        const word: usize = row >> 6;
+        if (self.subsumed_bits.items.len <= word) {
+            const old_len = self.subsumed_bits.items.len;
+            try self.subsumed_bits.resize(allocator, word + 1);
+            @memset(self.subsumed_bits.items[old_len .. word + 1], 0);
+        }
+        self.subsumed_bits.items[word] |= (@as(u64, 1) << @as(u6, @intCast(row & 63)));
+        self.subsumed_rows += 1;
+        return true;
+    }
+
+    /// Subsumes the live row matching primary `keys[0..n_keys]`.
+    /// Returns `true` if a live non-subsumed row was newly subsumed.
+    pub fn subsumeKey(self: *Relation, allocator: Allocator, keys: []const Value) Allocator.Error!bool {
+        const row = self.lookupKey(keys) orelse return false;
+        return self.subsumeRow(allocator, row);
+    }
+
+    /// Zero-allocation in-place compaction reclaiming deleted tombstone row slots
+    /// while preserving exact monotonic `epoch_offsets`, `subsumed_bits`, and `key_slots`.
+    pub fn compact(self: *Relation) void {
+        if (self.live_rows == self.num_rows) return;
+
+        const arity = self.spec.arity;
+        const old_num = self.num_rows;
+        const has_sub = self.subsumed_rows > 0;
+        var write_r: u32 = 0;
+        var ep_idx: usize = 0;
+        const n_ep = self.epoch_offsets.items.len;
+
+        var r: u32 = 0;
+        while (r < old_num) : (r += 1) {
+            while (ep_idx < n_ep and self.epoch_offsets.items[ep_idx] == r) : (ep_idx += 1) {
+                self.epoch_offsets.items[ep_idx] = write_r;
+            }
+            if (!self.isAlive(r)) continue;
+
+            if (write_r != r) {
+                for (0..arity) |c| {
+                    self.cols[c].items[write_r] = self.cols[c].items[r];
+                }
+            }
+            if (has_sub) {
+                const src_sub = self.isSubsumed(r);
+                const w_word = write_r >> 6;
+                const w_mask = @as(u64, 1) << @as(u6, @intCast(write_r & 63));
+                if (src_sub) {
+                    self.subsumed_bits.items[w_word] |= w_mask;
+                } else if (w_word < self.subsumed_bits.items.len) {
+                    self.subsumed_bits.items[w_word] &= ~w_mask;
+                }
+            }
+            write_r += 1;
+        }
+        while (ep_idx < n_ep) : (ep_idx += 1) {
+            self.epoch_offsets.items[ep_idx] = write_r;
+        }
+
+        // Shrink column slices and refresh bitsets in-place (zero allocations!).
+        for (0..arity) |c| {
+            self.cols[c].items.len = write_r;
+        }
+        self.num_rows = write_r;
+        std.debug.assert(write_r == self.live_rows);
+
+        const needed_words: usize = if (write_r == 0) 0 else ((@as(usize, write_r) - 1) >> 6) + 1;
+        self.alive_bits.items.len = needed_words;
+        if (needed_words > 0) {
+            @memset(self.alive_bits.items[0 .. needed_words - 1], ~@as(u64, 0));
+            const rem_bits: u32 = write_r & 63;
+            self.alive_bits.items[needed_words - 1] = if (rem_bits == 0)
+                ~@as(u64, 0)
+            else
+                (@as(u64, 1) << @as(u6, @intCast(rem_bits))) - 1;
+        }
+        if (has_sub and self.subsumed_bits.items.len > needed_words) {
+            @memset(self.subsumed_bits.items[needed_words..], 0);
+            self.subsumed_bits.items.len = needed_words;
+        } else if (has_sub and needed_words > 0) {
+            const rem_bits: u32 = write_r & 63;
+            if (rem_bits != 0) {
+                self.subsumed_bits.items[needed_words - 1] &= (@as(u64, 1) << @as(u6, @intCast(rem_bits))) - 1;
+            }
+        }
+
+        // Rebuild primary-key hash index in-place (zero allocations, eliminates tombstones!).
+        if (self.key_slots.len > 0) {
+            @memset(self.key_slots, empty_slot);
+            self.key_count = 0;
+            self.key_tombstones = 0;
+            const mask = self.key_slots.len - 1;
+            const n_keys = self.spec.n_keys;
+            var key_buf: [max_arity]Value = undefined;
+            for (0..write_r) |nr_us| {
+                const nr: RowId = @intCast(nr_us);
+                for (0..n_keys) |c| key_buf[c] = self.cols[c].items[nr];
+                const h32: u32 = @truncate(hashTuple(key_buf[0..n_keys]));
+                var slot_i: usize = @as(usize, h32) & mask;
+                while (self.key_slots[slot_i] != empty_slot) {
+                    slot_i = (slot_i + 1) & mask;
+                }
+                self.key_slots[slot_i] = nr;
+                self.key_hashes[slot_i] = h32;
+                self.key_count += 1;
+            }
+        }
+
+        // Reset occurrence index so next incremental rebuild re-indexes compacted IDs cleanly.
+        @memset(self.occ_head.items, empty_slot);
+        self.occ_pool.clearRetainingCapacity();
+        self.occ_indexed_rows = 0;
     }
 
     fn refreshOccurrenceIndex(self: *Relation, allocator: Allocator) Allocator.Error!void {
@@ -580,22 +762,48 @@ pub const Relation = struct {
         if (scratch_dirty_rows.items.len == 0) return false;
 
         // Remove all dirty rows from KeyIndex & mark dead first, then re-insert
-        // canonicalized versions (triggering congruence merges on key collisions!).
+        // canonicalized versions (preserving subsumption & triggering congruence merges!).
         var row_buf: [max_arity]Value = undefined;
+        var was_sub_flags: std.ArrayList(bool) = .empty;
+        defer was_sub_flags.deinit(allocator);
+        if (self.subsumed_rows > 0) {
+            try was_sub_flags.ensureTotalCapacity(allocator, scratch_dirty_rows.items.len);
+        }
+
         for (scratch_dirty_rows.items) |r| {
+            const sub = self.isSubsumed(r);
+            if (self.subsumed_rows > 0) {
+                was_sub_flags.appendAssumeCapacity(sub);
+            }
             self.removeKeySlot(r);
             self.clearAlive(r);
+            if (sub) self.clearSubsumed(r);
             self.live_rows -= 1;
         }
 
         var changed = false;
-        for (scratch_dirty_rows.items) |r| {
+        for (scratch_dirty_rows.items, 0..) |r, idx| {
             for (0..arity) |c| {
                 row_buf[c] = self.cols[c].items[r];
             }
             if (try self.insert(allocator, row_buf[0..arity], uf)) {
                 changed = true;
             }
+            if (idx < was_sub_flags.items.len and was_sub_flags.items[idx]) {
+                // Canonicalize key columns to re-apply subsumption to the surviving canonical row.
+                var canon_keys: [max_arity]Value = undefined;
+                for (0..self.spec.n_keys) |c| {
+                    var v = row_buf[c];
+                    if (((eq_mask >> @as(u4, @intCast(c))) & 1) != 0) v = uf.findMut(v);
+                    canon_keys[c] = v;
+                }
+                _ = try self.subsumeKey(allocator, canon_keys[0..self.spec.n_keys]);
+            }
+        }
+
+        // Automatically compact dead tombstone rows in-place when fragmentation > 50%.
+        if (self.num_rows >= 256 and self.live_rows * 2 < self.num_rows) {
+            self.compact();
         }
 
         return changed or scratch_dirty_rows.items.len > 0;
@@ -670,8 +878,12 @@ fn buildPackedTrie(
     var rows: std.ArrayList(RowId) = .empty;
     const start_word = range.start >> 6;
     const end_word = (range.end + 63) >> 6;
+    const has_subsumed = rel.subsumed_rows > 0;
     for (start_word..@min(end_word, rel.alive_bits.items.len)) |w| {
         var bits = rel.alive_bits.items[w];
+        if (has_subsumed and w < rel.subsumed_bits.items.len) {
+            bits &= ~rel.subsumed_bits.items[w];
+        }
         const base: u32 = @intCast(w << 6);
         if (base < range.start) {
             bits &= (~@as(u64, 0)) << @as(u6, @intCast(range.start - base));
@@ -852,6 +1064,17 @@ pub const RuleAction = union(enum) {
         table: TableId,
         args: []const ActionTerm,
     },
+    /// Declarative row deletion (`(delete (table k0 ...))`) matching `egglog`.
+    delete: struct {
+        table: TableId,
+        keys: []const ActionTerm,
+    },
+    /// Declarative row subsumption (`(subsume (table k0 ...))`) matching `egglog`:
+    /// row stays alive/extractable while stopping further rule matches.
+    subsume: struct {
+        table: TableId,
+        keys: []const ActionTerm,
+    },
     union_vars: [2]u8,
     custom: struct {
         ctx: ?*anyopaque = null,
@@ -878,6 +1101,12 @@ const StagedInsert = struct {
     row: [max_arity]Value,
 };
 
+const StagedKeyOp = struct {
+    table: TableId,
+    n_keys: u8,
+    keys: [max_arity]Value,
+};
+
 pub const Database = struct {
     allocator: Allocator,
     uf: RelUnionFind = .{},
@@ -890,6 +1119,8 @@ pub const Database = struct {
 
     // Staged mutation buffers for batched semi-naive rule application.
     staged_inserts: std.ArrayList(StagedInsert) = .empty,
+    staged_deletes: std.ArrayList(StagedKeyOp) = .empty,
+    staged_subsumes: std.ArrayList(StagedKeyOp) = .empty,
     staged_unions: std.ArrayList([2]Value) = .empty,
 
     pub fn init(allocator: Allocator) Database {
@@ -908,8 +1139,49 @@ pub const Database = struct {
         self.query_arena.deinit();
         self.scratch_dirty_rows.deinit(self.allocator);
         self.staged_inserts.deinit(self.allocator);
+        self.staged_deletes.deinit(self.allocator);
+        self.staged_subsumes.deinit(self.allocator);
         self.staged_unions.deinit(self.allocator);
         self.* = undefined;
+    }
+
+    pub fn deleteRow(self: *Database, table: TableId, row: RowId) bool {
+        return self.tables.items[table.index()].deleteRow(row);
+    }
+
+    pub fn deleteKey(self: *Database, table: TableId, raw_keys: []const Value) bool {
+        const rel = &self.tables.items[table.index()];
+        var keys: [max_arity]Value = undefined;
+        const eq_mask = rel.spec.eq_sort_mask;
+        for (0..rel.spec.n_keys) |c| {
+            var v = raw_keys[c];
+            if (((eq_mask >> @as(u4, @intCast(c))) & 1) != 0) v = self.uf.findMut(v);
+            keys[c] = v;
+        }
+        return rel.deleteKey(keys[0..rel.spec.n_keys]);
+    }
+
+    pub fn subsumeRow(self: *Database, table: TableId, row: RowId) Allocator.Error!bool {
+        return self.tables.items[table.index()].subsumeRow(self.allocator, row);
+    }
+
+    pub fn subsumeKey(self: *Database, table: TableId, raw_keys: []const Value) Allocator.Error!bool {
+        const rel = &self.tables.items[table.index()];
+        var keys: [max_arity]Value = undefined;
+        const eq_mask = rel.spec.eq_sort_mask;
+        for (0..rel.spec.n_keys) |c| {
+            var v = raw_keys[c];
+            if (((eq_mask >> @as(u4, @intCast(c))) & 1) != 0) v = self.uf.findMut(v);
+            keys[c] = v;
+        }
+        return rel.subsumeKey(self.allocator, keys[0..rel.spec.n_keys]);
+    }
+
+    /// Compacts deleted tombstone rows in-place across all tables in the database.
+    pub fn compactAll(self: *Database) void {
+        for (self.tables.items) |*t| {
+            t.compact();
+        }
     }
 
     pub fn addTable(self: *Database, spec: RelationSpec) Allocator.Error!TableId {
@@ -1039,8 +1311,9 @@ pub const Database = struct {
         for (q.atoms) |atom| {
             const rel = self.getTable(atom.table);
             const range = rel.resolveEpochRange(atom.epoch_filter);
-            if (range.start >= range.end or rel.live_rows == 0) return;
-            const est_card = @min(@as(usize, range.end - range.start), rel.live_rows);
+            const active_rows = rel.activeRowCount();
+            if (range.start >= range.end or active_rows == 0) return;
+            const est_card = @min(@as(usize, range.end - range.start), active_rows);
 
             var atom_seen: [max_vars]bool = [_]bool{false} ** max_vars;
             for (atom.terms) |t| {
@@ -1256,7 +1529,7 @@ pub const Database = struct {
                             .constant => |cv| cv,
                         };
                     }
-                    if (rel.lookupKey(key_buf[0..rel.spec.n_keys]) == null) return false;
+                    if (rel.lookupActiveKey(key_buf[0..rel.spec.n_keys]) == null) return false;
                 }
                 return true;
             }
@@ -1523,7 +1796,7 @@ pub const Database = struct {
                                                 .constant => |cv| cv,
                                             };
                                         }
-                                        if (rel.lookupKey(key_buf[0..rel.spec.n_keys]) == null) return false;
+                                        if (rel.lookupActiveKey(key_buf[0..rel.spec.n_keys]) == null) return false;
                                     }
                                     return true;
                                 }
@@ -1787,6 +2060,71 @@ pub const Database = struct {
         return self.runRulesWithPool(rules, max_iters, pool);
     }
 
+    const StageCtx = struct {
+        db: *Database,
+        actions: []const RuleAction,
+        matches: *usize,
+    };
+
+    fn stageRuleActions(c: *StageCtx, bindings: []const Value) Allocator.Error!void {
+        c.matches.* += 1;
+        for (c.actions) |act| {
+            switch (act) {
+                .insert => |ins| {
+                    var row: [max_arity]Value = undefined;
+                    for (ins.args, 0..) |arg, idx| {
+                        row[idx] = switch (arg) {
+                            .variable => |v| bindings[v],
+                            .constant => |cv| cv,
+                            .fresh_id => try c.db.makeId(),
+                        };
+                    }
+                    try c.db.staged_inserts.append(c.db.allocator, .{
+                        .table = ins.table,
+                        .arity = @intCast(ins.args.len),
+                        .row = row,
+                    });
+                },
+                .delete => |del| {
+                    var keys: [max_arity]Value = undefined;
+                    for (del.keys, 0..) |arg, idx| {
+                        keys[idx] = switch (arg) {
+                            .variable => |v| bindings[v],
+                            .constant => |cv| cv,
+                            .fresh_id => unreachable,
+                        };
+                    }
+                    try c.db.staged_deletes.append(c.db.allocator, .{
+                        .table = del.table,
+                        .n_keys = @intCast(del.keys.len),
+                        .keys = keys,
+                    });
+                },
+                .subsume => |sub| {
+                    var keys: [max_arity]Value = undefined;
+                    for (sub.keys, 0..) |arg, idx| {
+                        keys[idx] = switch (arg) {
+                            .variable => |v| bindings[v],
+                            .constant => |cv| cv,
+                            .fresh_id => unreachable,
+                        };
+                    }
+                    try c.db.staged_subsumes.append(c.db.allocator, .{
+                        .table = sub.table,
+                        .n_keys = @intCast(sub.keys.len),
+                        .keys = keys,
+                    });
+                },
+                .union_vars => |uv| {
+                    try c.db.staged_unions.append(c.db.allocator, .{ bindings[uv[0]], bindings[uv[1]] });
+                },
+                .custom => |cust| {
+                    try cust.func(cust.ctx, c.db, bindings);
+                },
+            }
+        }
+    }
+
     fn runRulesWithPool(
         self: *Database,
         rules: []const RelationalRule,
@@ -1801,127 +2139,227 @@ pub const Database = struct {
             try self.advanceEpoch();
         }
 
-        const StageCtx = struct {
-            db: *Database,
-            actions: []const RuleAction,
-            matches: *usize,
-        };
-
-        const stageCallback = struct {
-            fn cb(c: *StageCtx, bindings: []const Value) Allocator.Error!void {
-                c.matches.* += 1;
-                for (c.actions) |act| {
-                    switch (act) {
-                        .insert => |ins| {
-                            var row: [max_arity]Value = undefined;
-                            for (ins.args, 0..) |arg, idx| {
-                                row[idx] = switch (arg) {
-                                    .variable => |v| bindings[v],
-                                    .constant => |cv| cv,
-                                    .fresh_id => try c.db.makeId(),
-                                };
-                            }
-                            try c.db.staged_inserts.append(c.db.allocator, .{
-                                .table = ins.table,
-                                .arity = @intCast(ins.args.len),
-                                .row = row,
-                            });
-                        },
-                        .union_vars => |uv| {
-                            try c.db.staged_unions.append(c.db.allocator, .{ bindings[uv[0]], bindings[uv[1]] });
-                        },
-                        .custom => |cust| {
-                            try cust.func(cust.ctx, c.db, bindings);
-                        },
-                    }
-                }
-            }
-        }.cb;
-
         var iter: usize = 0;
         while (iter < max_iters) : (iter += 1) {
-            self.staged_inserts.clearRetainingCapacity();
-            self.staged_unions.clearRetainingCapacity();
-
-            const cur_ep = self.epoch;
-            const prev_ep = cur_ep - 1;
-
-            // Phase 1: Semi-naive delta evaluation across all rules.
-            for (rules) |rule| {
-                const m = rule.query.atoms.len;
-                if (m == 0) continue;
-
-                var atom_buf: [max_arity]Atom = undefined;
-                std.debug.assert(m <= atom_buf.len);
-
-                var stage_ctx = StageCtx{
-                    .db = self,
-                    .actions = rule.actions,
-                    .matches = &stats.total_matches,
-                };
-
-                // Semi-naive expansion: for each atom position `d in 0..m`,
-                // atom `d` scans delta `[prev_ep, cur_ep)`, atoms `< d` scan `[0, prev_ep)`,
-                // and atoms `> d` scan `[0, cur_ep)`.
-                for (0..m) |d| {
-                    const delta_rel = self.getTable(rule.query.atoms[d].table);
-                    const delta_range = delta_rel.resolveEpochRange(.{
-                        .range = .{ .start_epoch = prev_ep, .end_epoch = cur_ep },
-                    });
-                    if (delta_range.start >= delta_range.end) continue;
-
-                    var skip = false;
-                    for (0..m) |j| {
-                        atom_buf[j] = rule.query.atoms[j];
-                        if (j == d) {
-                            atom_buf[j].epoch_filter = .{ .range = .{ .start_epoch = prev_ep, .end_epoch = cur_ep } };
-                        } else if (j < d) {
-                            if (prev_ep == 0) {
-                                skip = true;
-                                break;
-                            }
-                            atom_buf[j].epoch_filter = .{ .range = .{ .start_epoch = 0, .end_epoch = prev_ep } };
-                        } else {
-                            atom_buf[j].epoch_filter = .{ .range = .{ .start_epoch = 0, .end_epoch = cur_ep } };
-                        }
-                    }
-                    if (skip) continue;
-
-                    const subq = Query{
-                        .atoms = atom_buf[0..m],
-                        .filters = rule.query.filters,
-                    };
-                    _ = self.query_arena.reset(.retain_capacity);
-                    try self.queryFreeJoinWithArena(self.query_arena.allocator(), subq, &stage_ctx, stageCallback, pool);
-                }
-            }
-
-            // Phase 2: Commit staged inserts and unions into the new epoch.
-            var any_mutated = false;
-            for (self.staged_unions.items) |u| {
-                if (try self.union_(u[0], u[1])) {
-                    any_mutated = true;
-                }
-            }
-            for (self.staged_inserts.items) |ins| {
-                if (try self.insert(ins.table, ins.row[0..ins.arity])) {
-                    any_mutated = true;
-                }
-            }
-
-            // Phase 3: Congruence closure rebuild across all tables.
-            if (try self.rebuild()) {
-                any_mutated = true;
-            }
-
+            const mutated = try self.stepRulesetOnce(rules, self.epoch - 1, &stats.total_matches, pool);
             stats.iterations = iter + 1;
-            if (!any_mutated) {
+            if (!mutated) {
                 stats.saturated = true;
                 break;
             }
+        }
+
+        return stats;
+    }
+
+    fn stepRulesetOnce(
+        self: *Database,
+        rules: []const RelationalRule,
+        prev_ep: usize,
+        total_matches: *usize,
+        pool: ?*ParallelPool,
+    ) Allocator.Error!bool {
+        self.staged_inserts.clearRetainingCapacity();
+        self.staged_deletes.clearRetainingCapacity();
+        self.staged_subsumes.clearRetainingCapacity();
+        self.staged_unions.clearRetainingCapacity();
+
+        const cur_ep = self.epoch;
+
+        // Phase 1: Semi-naive delta evaluation across all rules in this ruleset.
+        for (rules) |rule| {
+            const m = rule.query.atoms.len;
+            if (m == 0) continue;
+
+            var atom_buf: [max_arity]Atom = undefined;
+            std.debug.assert(m <= atom_buf.len);
+
+            var stage_ctx = StageCtx{
+                .db = self,
+                .actions = rule.actions,
+                .matches = total_matches,
+            };
+
+            for (0..m) |d| {
+                const delta_rel = self.getTable(rule.query.atoms[d].table);
+                const delta_range = delta_rel.resolveEpochRange(.{
+                    .range = .{ .start_epoch = prev_ep, .end_epoch = cur_ep },
+                });
+                if (delta_range.start >= delta_range.end) continue;
+
+                var skip = false;
+                for (0..m) |j| {
+                    atom_buf[j] = rule.query.atoms[j];
+                    if (j == d) {
+                        atom_buf[j].epoch_filter = .{ .range = .{ .start_epoch = prev_ep, .end_epoch = cur_ep } };
+                    } else if (j < d) {
+                        if (prev_ep == 0) {
+                            skip = true;
+                            break;
+                        }
+                        atom_buf[j].epoch_filter = .{ .range = .{ .start_epoch = 0, .end_epoch = prev_ep } };
+                    } else {
+                        atom_buf[j].epoch_filter = .{ .range = .{ .start_epoch = 0, .end_epoch = cur_ep } };
+                    }
+                }
+                if (skip) continue;
+
+                const subq = Query{
+                    .atoms = atom_buf[0..m],
+                    .filters = rule.query.filters,
+                };
+                _ = self.query_arena.reset(.retain_capacity);
+                try self.queryFreeJoinWithArena(self.query_arena.allocator(), subq, &stage_ctx, stageRuleActions, pool);
+            }
+        }
+
+        // Phase 2: Commit staged unions, inserts, deletes, and subsumptions.
+        var any_mutated = false;
+        for (self.staged_unions.items) |u| {
+            if (try self.union_(u[0], u[1])) {
+                any_mutated = true;
+            }
+        }
+        for (self.staged_inserts.items) |ins| {
+            if (try self.insert(ins.table, ins.row[0..ins.arity])) {
+                any_mutated = true;
+            }
+        }
+        for (self.staged_deletes.items) |del| {
+            if (self.deleteKey(del.table, del.keys[0..del.n_keys])) {
+                any_mutated = true;
+            }
+        }
+        for (self.staged_subsumes.items) |sub| {
+            if (try self.subsumeKey(sub.table, sub.keys[0..sub.n_keys])) {
+                any_mutated = true;
+            }
+        }
+
+        // Phase 3: Congruence closure rebuild across all tables.
+        if (try self.rebuild()) {
+            any_mutated = true;
+        }
+
+        if (any_mutated) {
+            try self.advanceEpoch();
+        }
+        return any_mutated;
+    }
+
+    /// Executes a composable declarative `Schedule` (`run_ruleset`, `seq`, `repeat`,
+    /// `saturate`) across multiple `rulesets` with per-ruleset semi-naive delta tracking
+    /// (`last_seen_epoch[ruleset_id]`), matching `egglog`'s `run-schedule`.
+    pub fn runSchedule(
+        self: *Database,
+        rulesets: []const []const RelationalRule,
+        schedule: Schedule,
+        max_steps: usize,
+    ) Allocator.Error!RunStats {
+        return self.runScheduleWithPool(rulesets, schedule, max_steps, null);
+    }
+
+    /// Multi-threaded composable `Schedule` execution across `num_threads` workers.
+    pub fn runScheduleParallel(
+        self: *Database,
+        rulesets: []const []const RelationalRule,
+        schedule: Schedule,
+        max_steps: usize,
+        num_threads: usize,
+    ) !RunStats {
+        if (num_threads <= 1) {
+            return self.runScheduleWithPool(rulesets, schedule, max_steps, null);
+        }
+        const pool = try ParallelPool.init(self.allocator, num_threads);
+        defer pool.deinit();
+        return self.runScheduleWithPool(rulesets, schedule, max_steps, pool);
+    }
+
+    fn runScheduleWithPool(
+        self: *Database,
+        rulesets: []const []const RelationalRule,
+        schedule: Schedule,
+        max_steps: usize,
+        pool: ?*ParallelPool,
+    ) Allocator.Error!RunStats {
+        var stats = RunStats{};
+        _ = try self.rebuild();
+        if (self.epoch == 0) {
             try self.advanceEpoch();
         }
 
+        const last_seen = try self.allocator.alloc(usize, rulesets.len);
+        defer self.allocator.free(last_seen);
+        @memset(last_seen, 0);
+
+        const Exec = struct {
+            db: *Database,
+            rulesets: []const []const RelationalRule,
+            last_seen: []usize,
+            stats: *RunStats,
+            max_steps: usize,
+            pool: ?*ParallelPool,
+
+            fn eval(ex: *@This(), sched: Schedule) Allocator.Error!bool {
+                if (ex.stats.iterations >= ex.max_steps) return false;
+                switch (sched) {
+                    .run_ruleset => |rs_id| {
+                        const idx = rs_id.index();
+                        std.debug.assert(idx < ex.rulesets.len);
+                        const prev_ep = ex.last_seen[idx];
+                        const cur_ep = ex.db.epoch;
+                        const mutated = try ex.db.stepRulesetOnce(
+                            ex.rulesets[idx],
+                            prev_ep,
+                            &ex.stats.total_matches,
+                            ex.pool,
+                        );
+                        ex.last_seen[idx] = cur_ep;
+                        ex.stats.iterations += 1;
+                        return mutated;
+                    },
+                    .seq => |steps| {
+                        var any_changed = false;
+                        for (steps) |st| {
+                            if (ex.stats.iterations >= ex.max_steps) break;
+                            if (try ex.eval(st)) any_changed = true;
+                        }
+                        return any_changed;
+                    },
+                    .repeat => |rep| {
+                        var any_changed = false;
+                        for (0..rep.count) |_| {
+                            if (ex.stats.iterations >= ex.max_steps) break;
+                            if (try ex.eval(rep.body.*)) any_changed = true;
+                        }
+                        return any_changed;
+                    },
+                    .saturate => |body| {
+                        var any_changed = false;
+                        while (ex.stats.iterations < ex.max_steps) {
+                            const changed = try ex.eval(body.*);
+                            if (changed) {
+                                any_changed = true;
+                            } else {
+                                break;
+                            }
+                        }
+                        return any_changed;
+                    },
+                }
+            }
+        };
+
+        var ex = Exec{
+            .db = self,
+            .rulesets = rulesets,
+            .last_seen = last_seen,
+            .stats = &stats,
+            .max_steps = max_steps,
+            .pool = pool,
+        };
+        const changed_final = try ex.eval(schedule);
+        stats.saturated = !changed_final or stats.iterations < max_steps;
         return stats;
     }
 };

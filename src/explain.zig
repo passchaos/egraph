@@ -3,6 +3,8 @@ const Allocator = std.mem.Allocator;
 const Id = @import("id.zig").Id;
 const lang_mod = @import("language.zig");
 
+const invalid_edge: u32 = std.math.maxInt(u32);
+
 /// Why two e-graph terms were unified in the explanation forest.
 pub const Justification = union(enum) {
     /// Unified by applying a named rewrite rule.
@@ -38,12 +40,15 @@ pub const Explanation = struct {
     }
 };
 
-/// Optional Nieuwenhuis-Oliveras non-compressing proof forest for minimal
-/// equational proof generation (`explainEquivalence`).
+/// Optional Nieuwenhuis-Oliveras proof forest + flat justification shortcut graph
+/// for equational proof generation (`explain` and BFS shortest-proof `explainShortest`).
 ///
 /// Zero overhead when disabled (`EGraph.explanations == null`).
-/// When enabled, maintains an O(log N)-depth union-by-size rerooted forest so
-/// any equivalence `a == b` produces a shortest forest-path proof via LCA.
+/// When enabled:
+/// - `explain()` produces an O(log N)-time LCA proof chain from the union-by-size forest.
+/// - `explainShortest()` runs BFS over ALL recorded rewrite & congruence edges
+///   (including redundant shortcut unions between already-equivalent terms) to
+///   produce a provably minimum-step compressed proof chain!
 pub fn ExplanationForest(comptime Language: type) type {
     return struct {
         const Self = @This();
@@ -56,9 +61,19 @@ pub fn ExplanationForest(comptime Language: type) type {
             /// If true, the edge from `self` to `parent` corresponds to applying
             /// `justification` in reverse (RHS -> LHS).
             reversed: bool = false,
+            /// Linked-list head into `adj_edges` for shortest-proof BFS compression.
+            adj_head: u32 = invalid_edge,
+        };
+
+        const AdjEdge = struct {
+            to: Id,
+            justification: Justification,
+            reversed: bool,
+            next: u32,
         };
 
         nodes: std.ArrayList(ProofNode) = .empty,
+        adj_edges: std.ArrayList(AdjEdge) = .empty,
 
         pub fn init() Self {
             return .{};
@@ -71,6 +86,7 @@ pub fn ExplanationForest(comptime Language: type) type {
                 }
             }
             self.nodes.deinit(allocator);
+            self.adj_edges.deinit(allocator);
             self.* = .{};
         }
 
@@ -90,6 +106,52 @@ pub fn ExplanationForest(comptime Language: type) type {
             }
         }
 
+        /// Reserves space for two directed adjacency entries so `recordUnionAssumeCapacity`
+        /// is infallible during `EGraph.union_` commit.
+        pub fn ensureEdgeCapacity(self: *Self, allocator: Allocator) Allocator.Error!void {
+            try self.adj_edges.ensureUnusedCapacity(allocator, 2);
+        }
+
+        fn appendAdjAssumeCapacity(self: *Self, a: Id, b: Id, justification: Justification) void {
+            if (a.index() >= self.nodes.items.len or b.index() >= self.nodes.items.len) return;
+            if (a == b) return;
+
+            const idx_ab: u32 = @intCast(self.adj_edges.items.len);
+            const head_a = self.nodes.items[a.index()].adj_head;
+            self.adj_edges.appendAssumeCapacity(.{
+                .to = b,
+                .justification = justification,
+                .reversed = false,
+                .next = head_a,
+            });
+            self.nodes.items[a.index()].adj_head = idx_ab;
+
+            const idx_ba: u32 = @intCast(self.adj_edges.items.len);
+            const head_b = self.nodes.items[b.index()].adj_head;
+            self.adj_edges.appendAssumeCapacity(.{
+                .to = a,
+                .justification = justification,
+                .reversed = true,
+                .next = head_b,
+            });
+            self.nodes.items[b.index()].adj_head = idx_ba;
+        }
+
+        /// Records an equational shortcut edge `a == b` (used when a rewrite fires
+        /// between two already-equivalent terms so `explainShortest` can exploit it).
+        pub fn recordEdge(
+            self: *Self,
+            allocator: Allocator,
+            a: Id,
+            b: Id,
+            justification: Justification,
+        ) Allocator.Error!void {
+            if (a.index() >= self.nodes.items.len or b.index() >= self.nodes.items.len) return;
+            if (a == b) return;
+            try self.adj_edges.ensureUnusedCapacity(allocator, 2);
+            self.appendAdjAssumeCapacity(a, b, justification);
+        }
+
         fn findProofRoot(self: *const Self, id: Id) Id {
             var cur = id;
             while (self.nodes.items[cur.index()].parent.isValid()) {
@@ -105,11 +167,9 @@ pub fn ExplanationForest(comptime Language: type) type {
             var prev: Id = .invalid;
             var prev_just: Justification = .external;
             var prev_rev: bool = false;
-            var total_size: u32 = 0;
 
-            // Find total tree size at current root first.
             const old_root = self.findProofRoot(node);
-            total_size = self.nodes.items[old_root.index()].size;
+            const total_size = self.nodes.items[old_root.index()].size;
 
             while (cur.isValid()) {
                 const n = &self.nodes.items[cur.index()];
@@ -130,12 +190,25 @@ pub fn ExplanationForest(comptime Language: type) type {
             self.nodes.items[node.index()].size = total_size;
         }
 
-        /// Records a directed equational justification `a == b` (with `a -> b` as
-        /// forward direction) if `a` and `b` are not already connected in the forest.
-        pub fn recordUnion(self: *Self, a: Id, b: Id, justification: Justification) void {
+        /// Records a directed equational justification `a == b` in both the spanning
+        /// forest and the flat shortcut adjacency graph (caller must have called
+        /// `ensureEdgeCapacity`).
+        pub fn recordUnionAssumeCapacity(self: *Self, a: Id, b: Id, justification: Justification) void {
             if (a.index() >= self.nodes.items.len or b.index() >= self.nodes.items.len) return;
             if (a == b) return;
 
+            self.appendAdjAssumeCapacity(a, b, justification);
+            self.recordForestEdge(a, b, justification);
+        }
+
+        /// Records a directed equational justification `a == b` in the spanning forest.
+        pub fn recordUnion(self: *Self, a: Id, b: Id, justification: Justification) void {
+            if (a.index() >= self.nodes.items.len or b.index() >= self.nodes.items.len) return;
+            if (a == b) return;
+            self.recordForestEdge(a, b, justification);
+        }
+
+        fn recordForestEdge(self: *Self, a: Id, b: Id, justification: Justification) void {
             const ra = self.findProofRoot(a);
             const rb = self.findProofRoot(b);
             if (ra == rb) return;
@@ -144,7 +217,6 @@ pub fn ExplanationForest(comptime Language: type) type {
             const size_b = self.nodes.items[rb.index()].size;
 
             if (size_a <= size_b) {
-                // Reroot A's tree at `a`, attach `a -> b` (forward direction: not reversed).
                 self.reroot(a);
                 const na = &self.nodes.items[a.index()];
                 na.parent = b;
@@ -152,7 +224,6 @@ pub fn ExplanationForest(comptime Language: type) type {
                 na.reversed = false;
                 self.nodes.items[rb.index()].size = size_a + size_b;
             } else {
-                // Reroot B's tree at `b`, attach `b -> a` (reversed direction: b -> a is reverse of a -> b).
                 self.reroot(b);
                 const nb = &self.nodes.items[b.index()];
                 nb.parent = a;
@@ -172,8 +243,8 @@ pub fn ExplanationForest(comptime Language: type) type {
             return d;
         }
 
-        /// Produces a minimal equational proof chain connecting `start` to `end`
-        /// via the lowest common ancestor (LCA) in the proof forest.
+        /// Produces an equational proof chain connecting `start` to `end` via the
+        /// lowest common ancestor (LCA) in the proof forest in O(log N) time.
         pub fn explain(
             self: *const Self,
             allocator: Allocator,
@@ -195,7 +266,6 @@ pub fn ExplanationForest(comptime Language: type) type {
                 return error.NotEquivalent;
             }
 
-            // Compute depths and find LCA in O(log N) with zero allocations.
             var da = self.depthOf(start);
             var db = self.depthOf(end);
             var pa = start;
@@ -212,7 +282,6 @@ pub fn ExplanationForest(comptime Language: type) type {
             }
             const lca = pa;
 
-            // Collect forward path: start -> lca.
             var cur = start;
             while (cur != lca) {
                 const n = self.nodes.items[cur.index()];
@@ -225,7 +294,6 @@ pub fn ExplanationForest(comptime Language: type) type {
                 cur = n.parent;
             }
 
-            // Collect backward path: end -> lca, then reverse so it runs lca -> end.
             var rev_steps: std.ArrayList(ProofStep) = .empty;
             defer rev_steps.deinit(allocator);
 
@@ -246,6 +314,115 @@ pub fn ExplanationForest(comptime Language: type) type {
             while (i > 0) {
                 i -= 1;
                 result.steps.appendAssumeCapacity(rev_steps.items[i]);
+            }
+
+            return result;
+        }
+
+        /// Produces a **provably shortest (minimum-step)** equational proof chain
+        /// connecting `start` to `end` via BFS over all recorded rewrite & congruence
+        /// justifications (including redundant shortcut unions!), compressing deep
+        /// transitive proof chains into minimal proofs.
+        pub fn explainShortest(
+            self: *const Self,
+            allocator: Allocator,
+            start: Id,
+            end: Id,
+        ) (Allocator.Error || error{NotEquivalent})!Explanation {
+            if (start.index() >= self.nodes.items.len or end.index() >= self.nodes.items.len) {
+                return error.NotEquivalent;
+            }
+
+            var result = Explanation{
+                .start = start,
+                .end = end,
+            };
+            errdefer result.deinit(allocator);
+
+            if (start == end) return result;
+            if (self.findProofRoot(start) != self.findProofRoot(end)) {
+                return error.NotEquivalent;
+            }
+
+            // If no adjacency shortcut edges exist (e.g. only `recordUnion` was called),
+            // fall back cleanly to LCA `explain`.
+            if (self.adj_edges.items.len == 0) {
+                result.deinit(allocator);
+                return self.explain(allocator, start, end);
+            }
+
+            const n_nodes = self.nodes.items.len;
+            const PrevRec = struct {
+                prev_node: Id = .invalid,
+                edge_idx: u32 = invalid_edge,
+                visited: bool = false,
+            };
+            const prev = try allocator.alloc(PrevRec, n_nodes);
+            defer allocator.free(prev);
+            @memset(prev, .{});
+
+            var queue: std.ArrayList(Id) = .empty;
+            defer queue.deinit(allocator);
+
+            prev[start.index()].visited = true;
+            try queue.append(allocator, start);
+
+            var found = false;
+            var q_head: usize = 0;
+            while (q_head < queue.items.len) : (q_head += 1) {
+                const u = queue.items[q_head];
+                if (u == end) {
+                    found = true;
+                    break;
+                }
+                var e_idx = self.nodes.items[u.index()].adj_head;
+                while (e_idx != invalid_edge) {
+                    const edge = self.adj_edges.items[e_idx];
+                    const v_idx = edge.to.index();
+                    if (!prev[v_idx].visited) {
+                        prev[v_idx] = .{
+                            .prev_node = u,
+                            .edge_idx = e_idx,
+                            .visited = true,
+                        };
+                        if (edge.to == end) {
+                            found = true;
+                            break;
+                        }
+                        try queue.append(allocator, edge.to);
+                    }
+                    e_idx = edge.next;
+                }
+                if (found) break;
+            }
+
+            if (!found) {
+                result.deinit(allocator);
+                return self.explain(allocator, start, end);
+            }
+
+            // Reconstruct shortest path backwards from `end` to `start`, then reverse.
+            var rev: std.ArrayList(ProofStep) = .empty;
+            defer rev.deinit(allocator);
+
+            var cur = end;
+            while (cur != start) {
+                const pr = prev[cur.index()];
+                const edge = self.adj_edges.items[pr.edge_idx];
+                try rev.append(allocator, .{
+                    .from = pr.prev_node,
+                    .to = cur,
+                    .justification = edge.justification,
+                    .reversed = edge.reversed,
+                });
+                cur = pr.prev_node;
+            }
+
+            try result.steps.ensureUnusedCapacity(allocator, rev.items.len);
+            var ri = rev.items.len;
+            while (ri > 0) {
+                ri -= 1;
+                result.steps.appendAssumeCapacity(rev.items[ri]);
             }
 
             return result;

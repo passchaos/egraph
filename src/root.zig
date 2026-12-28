@@ -15,6 +15,7 @@ pub const extract = @import("extract.zig");
 pub const relational = @import("relational.zig");
 pub const parallel = @import("parallel.zig");
 pub const serialize = @import("serialize.zig");
+pub const schedule = @import("schedule.zig");
 
 pub const Justification = explain.Justification;
 pub const ProofStep = explain.ProofStep;
@@ -54,6 +55,8 @@ pub const RunnerConfig = runner.RunnerConfig;
 pub const IterationStats = runner.IterationStats;
 pub const RunReport = runner.RunReport;
 pub const Runner = runner.Runner;
+pub const RulesetId = schedule.RulesetId;
+pub const Schedule = schedule.Schedule;
 
 pub const ExtractError = extract.ExtractError;
 pub const CostOps = extract.CostOps;

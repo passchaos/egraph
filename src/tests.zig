@@ -2191,3 +2191,372 @@ fn oomScenarioG3MultiPatternAndSerialize(allocator: Allocator) !void {
 test "OOM safety: zero leaks in MultiPattern and .dot/JSON Serialization" {
     try testing.checkAllAllocationFailures(testing.allocator, oomScenarioG3MultiPatternAndSerialize, .{});
 }
+
+// ============================================================================
+// Test 15: G4 Composable Schedule Combinators (Runner + Relational Database)
+// ============================================================================
+
+test "Schedule combinators: seq(saturate(alg), repeat(2, strength), saturate(cancel)) on Runner and Database" {
+    // 1. Runner.runSchedule: 3 staged rulesets on EGraph
+    {
+        var g = EGraph(Math, ConstantFold).init(testing.allocator);
+        defer g.deinit();
+
+        const x = try g.add(.{ .sym = 'x' });
+        const zero = try g.add(.{ .num = 0 });
+        const one = try g.add(.{ .num = 1 });
+        const two = try g.add(.{ .num = 2 });
+        const t1 = try g.add(.{ .add = .{ x, zero } }); // -> x (rs0)
+        const t2 = try g.add(.{ .mul = .{ t1, two } }); // -> x << 1 (rs1)
+        const root = try g.add(.{ .mul = .{ t2, one } }); // -> t2 (rs2)
+
+        const v0: Id = .fromIndex(0);
+        const v1: Id = .fromIndex(1);
+
+        const rs0_alg = [_]Rewrite(Math, ConstantFold){
+            Rewrite(Math, ConstantFold).init(
+                "add-zero",
+                Pattern(Math).fromSlice(&.{
+                    .{ .variable = .fromIndex(0) },
+                    .{ .enode = .{ .num = 0 } },
+                    .{ .enode = .{ .add = .{ v0, v1 } } },
+                }),
+                Pattern(Math).fromSlice(&.{.{ .variable = .fromIndex(0) }}),
+            ),
+        };
+        const rs1_strength = [_]Rewrite(Math, ConstantFold){
+            Rewrite(Math, ConstantFold).init(
+                "mul-two-shl",
+                Pattern(Math).fromSlice(&.{
+                    .{ .variable = .fromIndex(0) },
+                    .{ .enode = .{ .num = 2 } },
+                    .{ .enode = .{ .mul = .{ v0, v1 } } },
+                }),
+                Pattern(Math).fromSlice(&.{
+                    .{ .variable = .fromIndex(0) },
+                    .{ .enode = .{ .num = 1 } },
+                    .{ .enode = .{ .shl = .{ v0, v1 } } },
+                }),
+            ),
+        };
+        const rs2_cleanup = [_]Rewrite(Math, ConstantFold){
+            Rewrite(Math, ConstantFold).init(
+                "mul-one",
+                Pattern(Math).fromSlice(&.{
+                    .{ .variable = .fromIndex(0) },
+                    .{ .enode = .{ .num = 1 } },
+                    .{ .enode = .{ .mul = .{ v0, v1 } } },
+                }),
+                Pattern(Math).fromSlice(&.{.{ .variable = .fromIndex(0) }}),
+            ),
+        };
+
+        const rulesets = [_][]const Rewrite(Math, ConstantFold){ &rs0_alg, &rs1_strength, &rs2_cleanup };
+        const s0 = eg.Schedule.run(.fromIndex(0));
+        const s1 = eg.Schedule.run(.fromIndex(1));
+        const s2 = eg.Schedule.run(.fromIndex(2));
+        const plan = eg.Schedule.sequence(&.{
+            eg.Schedule.saturateBody(&s0),
+            eg.Schedule.repeatN(2, &s1),
+            eg.Schedule.saturateBody(&s2),
+        });
+
+        const runner = Runner(Math, ConstantFold).init(.{
+            .iter_limit = 30,
+            .node_limit = 1000,
+            .scheduler = .simple,
+        });
+        var rep = try runner.runSchedule(&g, &rulesets, plan);
+        defer rep.deinit(testing.allocator);
+        try g.checkInvariants();
+
+        const x_shl_1 = try g.add(.{ .shl = .{ x, one } });
+        try testing.expect(g.areEquivalent(root, x_shl_1));
+        try testing.expect(rep.iterations >= 4);
+    }
+
+    // 2. relational.Database.runSchedule + runScheduleParallel: staged Datalog pipeline
+    //    Stage 0 (saturate): compute Path transitive closure from Edge
+    //    Stage 1 (repeat 1): promote reachable pairs (0, y) into ReachFromZero(y)
+    for ([_]usize{ 1, 4 }) |nt| {
+        const rel = eg.relational;
+        var db = rel.Database.init(testing.allocator);
+        defer db.deinit();
+
+        const edge_tbl = try db.addTable(.{ .name = "Edge", .arity = 2, .n_keys = 2 });
+        const path_tbl = try db.addTable(.{ .name = "Path", .arity = 2, .n_keys = 2 });
+        const reach0_tbl = try db.addTable(.{ .name = "Reach0", .arity = 1, .n_keys = 1 });
+
+        // Chain 0 -> 1 -> 2 -> 3 -> 4 plus disconnected 10 -> 11
+        const edges = [_][2]rel.Value{ .{ 0, 1 }, .{ 1, 2 }, .{ 2, 3 }, .{ 3, 4 }, .{ 10, 11 } };
+        for (edges) |e| {
+            _ = try db.insert(edge_tbl, &e);
+            _ = try db.insert(path_tbl, &e);
+        }
+
+        const rs0_tc = [_]rel.RelationalRule{
+            .{
+                .name = "tc-step",
+                .query = .{
+                    .atoms = &.{
+                        .{ .table = path_tbl, .terms = &.{ .{ .variable = 0 }, .{ .variable = 1 } } },
+                        .{ .table = edge_tbl, .terms = &.{ .{ .variable = 1 }, .{ .variable = 2 } } },
+                    },
+                },
+                .actions = &.{
+                    .{ .insert = .{ .table = path_tbl, .args = &.{ .{ .variable = 0 }, .{ .variable = 2 } } } },
+                },
+            },
+        };
+        const rs1_project = [_]rel.RelationalRule{
+            .{
+                .name = "reach-from-zero",
+                .query = .{
+                    .atoms = &.{
+                        .{ .table = path_tbl, .terms = &.{ .{ .constant = 0 }, .{ .variable = 0 } } },
+                    },
+                },
+                .actions = &.{
+                    .{ .insert = .{ .table = reach0_tbl, .args = &.{.{ .variable = 0 }} } },
+                },
+            },
+        };
+
+        const rulesets = [_][]const rel.RelationalRule{ &rs0_tc, &rs1_project };
+        const s_tc = eg.Schedule.run(.fromIndex(0));
+        const s_proj = eg.Schedule.run(.fromIndex(1));
+        const plan = eg.Schedule.sequence(&.{
+            eg.Schedule.saturateBody(&s_tc),
+            eg.Schedule.repeatN(1, &s_proj),
+        });
+
+        const st = try db.runScheduleParallel(&rulesets, plan, 50, nt);
+        try testing.expect(st.saturated);
+        // Reachable from 0: {1, 2, 3, 4} = 4 rows; 10 & 11 NOT reachable!
+        try testing.expectEqual(@as(usize, 4), db.getTable(reach0_tbl).rowCount());
+        try testing.expect(db.lookup(reach0_tbl, &.{4}) != null);
+        try testing.expect(db.lookup(reach0_tbl, &.{11}) == null);
+    }
+}
+
+// ============================================================================
+// Test 16: G4 Relational Row Deletion, Subsumption & In-Place Compaction
+// ============================================================================
+
+test "Relational delete & subsume semantics + declarative RuleAction + auto-compaction" {
+    const rel = eg.relational;
+    var db = rel.Database.init(testing.allocator);
+    defer db.deinit();
+
+    const item_tbl = try db.addTable(.{ .name = "Item", .arity = 2, .n_keys = 1 });
+    const out_tbl = try db.addTable(.{ .name = "Out", .arity = 1, .n_keys = 1 });
+
+    // Insert items: (1, 10), (2, 20), (3, 30)
+    _ = try db.insert(item_tbl, &.{ 1, 10 });
+    _ = try db.insert(item_tbl, &.{ 2, 20 });
+    _ = try db.insert(item_tbl, &.{ 3, 30 });
+
+    // 1. Delete key 2 -> gone from both lookup AND FreeJoin!
+    try testing.expect(db.deleteKey(item_tbl, &.{2}));
+    try testing.expect(!db.deleteKey(item_tbl, &.{2}));
+    try testing.expect(db.lookup(item_tbl, &.{2}) == null);
+    try testing.expectEqual(@as(usize, 2), db.getTable(item_tbl).rowCount());
+
+    // 2. Subsume key 1 -> STILL alive & extractable via lookupKey/getRow,
+    //    but masked out of FreeJoin rule matching!
+    try testing.expect(try db.subsumeKey(item_tbl, &.{1}));
+    try testing.expect(!(try db.subsumeKey(item_tbl, &.{1})));
+    const sub_row = db.lookup(item_tbl, &.{1}).?;
+    try testing.expect(db.getTable(item_tbl).isAlive(sub_row));
+    try testing.expect(db.getTable(item_tbl).isSubsumed(sub_row));
+    try testing.expectEqual(@as(usize, 2), db.getTable(item_tbl).rowCount());
+    try testing.expectEqual(@as(usize, 1), db.getTable(item_tbl).activeRowCount());
+    try testing.expect(db.getTable(item_tbl).lookupActiveKey(&.{1}) == null);
+
+    // 3. Declarative RuleAction.subsume: rule matches only active item (3, 30),
+    //    writes Out(30) and subsumes Item(3) so it won't fire again!
+    const rules = [_]rel.RelationalRule{
+        .{
+            .name = "consume-item",
+            .query = .{
+                .atoms = &.{
+                    .{ .table = item_tbl, .terms = &.{ .{ .variable = 0 }, .{ .variable = 1 } } },
+                },
+            },
+            .actions = &.{
+                .{ .insert = .{ .table = out_tbl, .args = &.{.{ .variable = 1 }} } },
+                .{ .subsume = .{ .table = item_tbl, .keys = &.{.{ .variable = 0 }} } },
+            },
+        },
+    };
+    const st = try db.runRules(&rules, 10);
+    try testing.expect(st.saturated);
+    // Only Out(30) was emitted (Item(1) was subsumed, Item(2) was deleted)!
+    try testing.expectEqual(@as(usize, 1), db.getTable(out_tbl).rowCount());
+    try testing.expect(db.lookup(out_tbl, &.{30}) != null);
+    try testing.expect(db.lookup(out_tbl, &.{10}) == null);
+    // Item(3) is now subsumed (still extractable via lookup, 0 active rows left)!
+    try testing.expect(db.lookup(item_tbl, &.{3}) != null);
+    try testing.expectEqual(@as(usize, 2), db.getTable(item_tbl).rowCount());
+    try testing.expectEqual(@as(usize, 0), db.getTable(item_tbl).activeRowCount());
+
+    // 4. Bulk deletion + zero-allocation in-place compaction preserving lookup & subsumption!
+    for (10..310) |k| {
+        _ = try db.insert(item_tbl, &.{ @intCast(k), @intCast(k * 2) });
+    }
+    for (10..290) |k| {
+        try testing.expect(db.deleteKey(item_tbl, &.{@intCast(k)}));
+    }
+    const slots_before = db.getTable(item_tbl).totalSlots();
+    db.compactAll();
+    const t = db.getTable(item_tbl);
+    try testing.expect(t.totalSlots() < slots_before);
+    try testing.expectEqual(t.rowCount(), t.totalSlots());
+    try testing.expectEqual(@as(usize, 22), t.rowCount()); // keys 1, 3, and 290..310
+    try testing.expectEqual(@as(usize, 20), t.activeRowCount()); // keys 1 and 3 remain subsumed!
+    try testing.expect(t.isSubsumed(t.lookupKey(&.{1}).?));
+    try testing.expect(t.isSubsumed(t.lookupKey(&.{3}).?));
+    const r300 = t.lookupKey(&.{300}).?;
+    try testing.expectEqual(@as(rel.Value, 600), t.getCell(r300, 1));
+    try testing.expect(!t.isSubsumed(r300));
+}
+
+// ============================================================================
+// Test 17: G4 Shortest-Proof Compression in ExplanationForest
+// ============================================================================
+
+test "Explanations: BFS shortest-proof compression exploits redundant shortcut unions" {
+    var g = EGraph(Math, NoAnalysis).init(testing.allocator);
+    defer g.deinit();
+    try g.enableExplanations();
+
+    // Build a 5-step transitive equivalence chain: t0 -r1-> t1 -r2-> t2 -r3-> t3 -r4-> t4 -r5-> t5
+    const t0 = try g.add(.{ .sym = 'a' });
+    const t1 = try g.add(.{ .sym = 'b' });
+    const t2 = try g.add(.{ .sym = 'c' });
+    const t3 = try g.add(.{ .sym = 'd' });
+    const t4 = try g.add(.{ .sym = 'e' });
+    const t5 = try g.add(.{ .sym = 'f' });
+    const unrelated = try g.add(.{ .sym = 'z' });
+
+    _ = try g.unionWithReason(t0, t1, "r1");
+    _ = try g.unionWithReason(t1, t2, "r2");
+    _ = try g.unionWithReason(t2, t3, "r3");
+    _ = try g.unionWithReason(t3, t4, "r4");
+    _ = try g.unionWithReason(t4, t5, "r5");
+
+    // Now fire redundant shortcut rewrites between already-equivalent terms!
+    _ = try g.unionWithReason(t1, t4, "mid-shortcut");
+    _ = try g.unionWithReason(t0, t5, "direct-shortcut");
+    _ = try g.rebuild();
+
+    // LCA spanning-tree proof takes 5 steps; BFS shortest-proof compresses it to 1 step!
+    var lca_proof = try g.explainEquivalence(testing.allocator, t0, t5);
+    defer lca_proof.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 5), lca_proof.len());
+
+    var short_proof = try g.explainShortestEquivalence(testing.allocator, t0, t5);
+    defer short_proof.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), short_proof.len());
+    try testing.expectEqual(t0, short_proof.steps.items[0].from);
+    try testing.expectEqual(t5, short_proof.steps.items[0].to);
+    try testing.expect(!short_proof.steps.items[0].reversed);
+    try testing.expectEqualStrings("direct-shortcut", short_proof.steps.items[0].justification.rule);
+
+    // Reverse direction (t5 -> t0) also compresses to 1 reversed step!
+    var rev_proof = try g.explainShortestEquivalence(testing.allocator, t5, t0);
+    defer rev_proof.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), rev_proof.len());
+    try testing.expect(rev_proof.steps.items[0].reversed);
+    try testing.expectEqual(t5, rev_proof.steps.items[0].from);
+    try testing.expectEqual(t0, rev_proof.steps.items[0].to);
+
+    // Mid shortcut t1 -> t4 compresses 3 steps to 1 step!
+    var mid_proof = try g.explainShortestEquivalence(testing.allocator, t1, t4);
+    defer mid_proof.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), mid_proof.len());
+    try testing.expectEqualStrings("mid-shortcut", mid_proof.steps.items[0].justification.rule);
+
+    // Unrelated term still returns NotEquivalent; reflexive returns 0 steps.
+    try testing.expectError(error.NotEquivalent, g.explainShortestEquivalence(testing.allocator, t0, unrelated));
+    var refl = try g.explainShortestEquivalence(testing.allocator, t2, t2);
+    defer refl.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), refl.len());
+}
+
+fn oomScenarioG4SchedulesSubsumptionAndShortestProof(allocator: Allocator) !void {
+    // 1. Relational runSchedule + delete + subsume + compact
+    const rel = eg.relational;
+    var db = rel.Database.init(allocator);
+    defer db.deinit();
+
+    const tbl = try db.addTable(.{ .name = "T", .arity = 2, .n_keys = 1, .eq_sort_mask = 0b01 });
+    const out = try db.addTable(.{ .name = "O", .arity = 1, .n_keys = 1 });
+    _ = try db.insert(tbl, &.{ 0, 10 });
+    _ = try db.insert(tbl, &.{ 1, 20 });
+    _ = try db.subsumeKey(tbl, &.{0});
+
+    const rs0 = [_]rel.RelationalRule{
+        .{
+            .name = "emit-and-subsume",
+            .query = .{
+                .atoms = &.{
+                    .{ .table = tbl, .terms = &.{ .{ .variable = 0 }, .{ .variable = 1 } } },
+                },
+            },
+            .actions = &.{
+                .{ .insert = .{ .table = out, .args = &.{.{ .variable = 1 }} } },
+                .{ .subsume = .{ .table = tbl, .keys = &.{.{ .variable = 0 }} } },
+            },
+        },
+    };
+    const rulesets = [_][]const rel.RelationalRule{&rs0};
+    const s0 = eg.Schedule.run(.fromIndex(0));
+    const plan = eg.Schedule.saturateBody(&s0);
+    _ = try db.runSchedule(&rulesets, plan, 5);
+    _ = db.deleteKey(tbl, &.{0});
+    db.compactAll();
+
+    // 2. Runner.runSchedule + Shortest-Proof Explanation compression
+    var g = EGraph(Math, NoAnalysis).init(allocator);
+    defer g.deinit();
+    try g.enableExplanations();
+    const a = try g.add(.{ .sym = 'a' });
+    const b = try g.add(.{ .sym = 'b' });
+    const c = try g.add(.{ .sym = 'c' });
+    _ = try g.unionWithReason(a, b, "r1");
+    _ = try g.unionWithReason(b, c, "r2");
+    _ = try g.unionWithReason(a, c, "shortcut");
+    _ = try g.rebuild();
+
+    var sp = try g.explainShortestEquivalence(allocator, a, c);
+    defer sp.deinit(allocator);
+
+    const v0: Id = .fromIndex(0);
+    const v1: Id = .fromIndex(1);
+    const e_rs0 = [_]Rewrite(Math, NoAnalysis){
+        Rewrite(Math, NoAnalysis).init(
+            "add-comm",
+            Pattern(Math).fromSlice(&.{
+                .{ .variable = .fromIndex(0) },
+                .{ .variable = .fromIndex(1) },
+                .{ .enode = .{ .add = .{ v0, v1 } } },
+            }),
+            Pattern(Math).fromSlice(&.{
+                .{ .variable = .fromIndex(0) },
+                .{ .variable = .fromIndex(1) },
+                .{ .enode = .{ .add = .{ v1, v0 } } },
+            }),
+        ),
+    };
+    _ = try g.add(.{ .add = .{ a, b } });
+    const e_rulesets = [_][]const Rewrite(Math, NoAnalysis){&e_rs0};
+    const e_s0 = eg.Schedule.run(.fromIndex(0));
+    const runner = Runner(Math, NoAnalysis).init(.{ .iter_limit = 3, .node_limit = 100, .scheduler = .simple });
+    var rep = try runner.runSchedule(&g, &e_rulesets, eg.Schedule.repeatN(2, &e_s0));
+    defer rep.deinit(allocator);
+}
+
+test "OOM safety: zero leaks in G4 Schedule combinators, Subsumption/Delete, and Shortest-Proof Compression" {
+    try testing.checkAllAllocationFailures(testing.allocator, oomScenarioG4SchedulesSubsumptionAndShortestProof, .{});
+}
