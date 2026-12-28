@@ -4,8 +4,10 @@ const id_mod = @import("id.zig");
 const egraph_mod = @import("egraph.zig");
 const pattern_mod = @import("pattern.zig");
 const machine_mod = @import("machine.zig");
+const parallel_mod = @import("parallel.zig");
 
 const Id = id_mod.Id;
+const ParallelPool = parallel_mod.ParallelPool;
 
 pub const StopReason = enum {
     saturated,
@@ -39,6 +41,10 @@ pub const RunnerConfig = struct {
     /// wall-clock time via `std.Io.Clock.awake`.
     io: ?std.Io = null,
     scheduler: SchedulerConfig = .{ .backoff = .{} },
+    /// Number of worker threads for parallel read-only rule search (`1` = single-threaded,
+    /// `0` = auto-detect CPU count). Apply + Rebuild always run sequentially in deterministic
+    /// rule order, guaranteeing bit-for-bit identical saturation results across thread counts.
+    num_threads: usize = 1,
 };
 
 pub const IterationStats = struct {
@@ -187,6 +193,35 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
             defer delta_stamp.deinit(allocator);
             var delta_gen: u32 = 0;
 
+            // Opt-in reusable worker pool when `num_threads != 1` (0 = auto CPU count).
+            var pool: ?*ParallelPool = null;
+            if (self.config.num_threads != 1) {
+                pool = ParallelPool.init(allocator, self.config.num_threads) catch null;
+            }
+            defer if (pool) |p| p.deinit();
+
+            const SearchTask = struct {
+                batch_idx: usize,
+                rule_idx: usize,
+                classes: ?[]const Id,
+                limit: ?usize,
+                matches: std.ArrayList(Match) = .empty,
+                err: ?Allocator.Error = null,
+            };
+            var search_tasks: std.ArrayList(SearchTask) = .empty;
+            defer {
+                for (search_tasks.items) |*t| {
+                    for (t.matches.items) |*m| m.deinit(allocator);
+                    t.matches.deinit(allocator);
+                }
+                search_tasks.deinit(allocator);
+            }
+            var delta_pool: std.ArrayList(Id) = .empty;
+            defer delta_pool.deinit(allocator);
+            const DeltaSpan = struct { start: usize, len: usize };
+            var task_delta_spans: std.ArrayList(?DeltaSpan) = .empty;
+            defer task_delta_spans.deinit(allocator);
+
             var iter: usize = 0;
             while (true) {
                 // Check limits before starting iteration.
@@ -250,99 +285,291 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
                 var batch_count: usize = 0;
 
                 // Phase 1: Compiled E-Machine Semi-Naive Search (read-only over current e-graph).
-                for (rules, 0..) |*rule, r_idx| {
-                    var search_limit: ?usize = null;
-                    switch (self.config.scheduler) {
-                        .simple => {},
-                        .backoff => |cfg| {
-                            const st = rule_states[r_idx];
-                            if (iter < st.banned_until) {
-                                rules_banned += 1;
-                                continue;
-                            }
-                            search_limit = st.effectiveMatchLimit(cfg) +| 1;
-                        },
+                if (pool != null and pool.?.num_workers > 1 and rules.len > 0) {
+                    const p = pool.?;
+                    for (search_tasks.items) |*t| {
+                        for (t.matches.items) |*m| m.deinit(allocator);
+                        t.matches.deinit(allocator);
                     }
+                    search_tasks.clearRetainingCapacity();
+                    delta_pool.clearRetainingCapacity();
+                    task_delta_spans.clearRetainingCapacity();
 
-                    rules_searched += 1;
-                    var batch = &batches[batch_count];
-                    for (batch.matches.items) |*m| m.deinit(allocator);
-                    batch.matches.clearRetainingCapacity();
-                    batch.rule_idx = r_idx;
-                    batch.hit_limit = false;
+                    for (rules, 0..) |*rule, r_idx| {
+                        var search_limit: ?usize = null;
+                        switch (self.config.scheduler) {
+                            .simple => {},
+                            .backoff => |cfg| {
+                                const st = rule_states[r_idx];
+                                if (iter < st.banned_until) {
+                                    rules_banned += 1;
+                                    continue;
+                                }
+                                search_limit = st.effectiveMatchLimit(cfg) +| 1;
+                            },
+                        }
 
-                    if (compiled[r_idx]) |*prog| {
-                        if (rule_states[r_idx].last_complete_epoch) |last_ep| {
-                            const raw_mod = egraph.modifiedSinceEpoch(last_ep);
-                            if (raw_mod.len > 0) {
-                                const op_slice: []const Id = if (prog.root_op_tag) |tag|
-                                    egraph.classesForOp(tag) orelse egraph.classIds()
-                                else
-                                    egraph.classIds();
+                        rules_searched += 1;
+                        const b_idx = batch_count;
+                        var batch = &batches[b_idx];
+                        for (batch.matches.items) |*m| m.deinit(allocator);
+                        batch.matches.clearRetainingCapacity();
+                        batch.rule_idx = r_idx;
+                        batch.hit_limit = false;
+                        batch_count += 1;
 
-                                if (op_slice.len <= 32) {
-                                    try prog.runOnClasses(allocator, egraph, op_slice, &batch.matches, search_limit);
-                                } else {
+                        if (compiled[r_idx]) |*prog| {
+                            var op_slice: []const Id = if (prog.root_op_tag) |tag|
+                                egraph.classesForOp(tag) orelse egraph.classIds()
+                            else
+                                egraph.classIds();
+                            var used_delta = false;
+                            var d_span: DeltaSpan = .{ .start = 0, .len = 0 };
+
+                            if (rule_states[r_idx].last_complete_epoch) |last_ep| {
+                                const raw_mod = egraph.modifiedSinceEpoch(last_ep);
+                                if (raw_mod.len == 0) continue;
+                                if (op_slice.len > 32) {
                                     const hops: u16 = if (rule.condition != null) prog.total_depth else prog.non_var_depth;
-                                    const fallback_threshold = op_slice.len / 2;
-
-                                    const use_delta = try collectDeltaCandidates(
+                                    const use_d = try collectDeltaCandidates(
                                         allocator,
                                         egraph,
                                         raw_mod,
                                         hops,
-                                        fallback_threshold,
+                                        op_slice.len / 2,
                                         &delta_candidates,
                                         &frontier_a,
                                         &frontier_b,
                                         &delta_stamp,
                                         &delta_gen,
                                     );
-
-                                    if (use_delta) {
-                                        try prog.runOnClasses(allocator, egraph, delta_candidates.items, &batch.matches, search_limit);
-                                    } else {
-                                        try prog.runOnClasses(allocator, egraph, op_slice, &batch.matches, search_limit);
+                                    if (use_d) {
+                                        used_delta = true;
+                                        d_span = .{ .start = delta_pool.items.len, .len = delta_candidates.items.len };
+                                        try delta_pool.appendSlice(allocator, delta_candidates.items);
                                     }
                                 }
                             }
-                        } else {
-                            try prog.runAll(allocator, egraph, &batch.matches, search_limit);
-                        }
-                    } else {
-                        try rule.search(allocator, egraph, &batch.matches, search_limit);
-                    }
 
-                    var truncated = false;
-                    switch (self.config.scheduler) {
-                        .simple => {},
-                        .backoff => |cfg| {
-                            const lim = rule_states[r_idx].effectiveMatchLimit(cfg);
-                            if (batch.matches.items.len > lim) {
-                                batch.hit_limit = true;
-                                truncated = true;
-                                const ban_len = rule_states[r_idx].nextBanLength(cfg);
-                                rule_states[r_idx].banned_until = iter + 1 + ban_len;
-                                rule_states[r_idx].times_banned +|= 1;
-                                while (batch.matches.items.len > lim) {
-                                    var popped = batch.matches.pop().?;
-                                    popped.deinit(allocator);
+                            const cand_len = if (used_delta) d_span.len else op_slice.len;
+                            if (cand_len == 0) continue;
+
+                            // Sub-partition large candidate class slices across workers for linear scaling!
+                            const num_chunks: usize = if (cand_len >= 512)
+                                @min(p.num_workers * 2, (cand_len + 255) / 256)
+                            else
+                                1;
+
+                            for (0..num_chunks) |ci| {
+                                const s = (ci * cand_len) / num_chunks;
+                                const e = ((ci + 1) * cand_len) / num_chunks;
+                                if (s >= e) continue;
+                                if (used_delta) {
+                                    try search_tasks.append(allocator, .{
+                                        .batch_idx = b_idx,
+                                        .rule_idx = r_idx,
+                                        .classes = null,
+                                        .limit = search_limit,
+                                    });
+                                    try task_delta_spans.append(allocator, .{ .start = d_span.start + s, .len = e - s });
+                                } else {
+                                    try search_tasks.append(allocator, .{
+                                        .batch_idx = b_idx,
+                                        .rule_idx = r_idx,
+                                        .classes = op_slice[s..e],
+                                        .limit = search_limit,
+                                    });
+                                    try task_delta_spans.append(allocator, null);
                                 }
                             }
-                        },
+                        } else {
+                            try search_tasks.append(allocator, .{
+                                .batch_idx = b_idx,
+                                .rule_idx = r_idx,
+                                .classes = null,
+                                .limit = search_limit,
+                            });
+                            try task_delta_spans.append(allocator, null);
+                        }
                     }
 
-                    if (!truncated) {
-                        // All matches up through `search_epoch` have been enumerated;
-                        // future iterations only need delta modifications logged from `search_epoch` onward.
-                        rule_states[r_idx].last_complete_epoch = search_epoch;
-                    } else {
-                        // Some matches were discarded by backoff; force full op-indexed scan on unban.
-                        rule_states[r_idx].last_complete_epoch = null;
+                    // Bind delta slices now that `delta_pool` will not reallocate.
+                    for (search_tasks.items, task_delta_spans.items) |*t, opt_sp| {
+                        if (opt_sp) |sp| {
+                            t.classes = delta_pool.items[sp.start .. sp.start + sp.len];
+                        }
                     }
 
-                    iter_matches += batch.matches.items.len;
-                    batch_count += 1;
+                    if (search_tasks.items.len > 0) {
+                        const ParSearchCtx = struct {
+                            alloc: Allocator,
+                            eg: *const EG,
+                            rules: []const RW,
+                            compiled: []const ?Program,
+                            tasks: []SearchTask,
+                            next_task: std.atomic.Value(usize),
+
+                            fn runWorker(raw: *anyopaque, _: usize, _: usize) void {
+                                const sc: *@This() = @ptrCast(@alignCast(raw));
+                                while (true) {
+                                    const tid = sc.next_task.fetchAdd(1, .monotonic);
+                                    if (tid >= sc.tasks.len) break;
+                                    const task = &sc.tasks[tid];
+                                    if (sc.compiled[task.rule_idx]) |*prog| {
+                                        prog.runOnClasses(sc.alloc, sc.eg, task.classes.?, &task.matches, task.limit) catch |e| {
+                                            task.err = e;
+                                        };
+                                    } else {
+                                        sc.rules[task.rule_idx].search(sc.alloc, sc.eg, &task.matches, task.limit) catch |e| {
+                                            task.err = e;
+                                        };
+                                    }
+                                }
+                            }
+                        };
+
+                        var pctx = ParSearchCtx{
+                            .alloc = allocator,
+                            .eg = egraph,
+                            .rules = rules,
+                            .compiled = compiled,
+                            .tasks = search_tasks.items,
+                            .next_task = std.atomic.Value(usize).init(0),
+                        };
+                        p.dispatch(&pctx, ParSearchCtx.runWorker);
+
+                        // Check errors and merge deterministically in exact task order!
+                        for (search_tasks.items) |*t| {
+                            if (t.err) |e| return e;
+                        }
+                        for (search_tasks.items) |*t| {
+                            if (t.matches.items.len == 0) continue;
+                            var batch = &batches[t.batch_idx];
+                            if (batch.matches.items.len == 0) {
+                                std.mem.swap(std.ArrayList(Match), &batch.matches, &t.matches);
+                            } else {
+                                try batch.matches.appendSlice(allocator, t.matches.items);
+                                t.matches.clearRetainingCapacity();
+                            }
+                        }
+                    }
+
+                    // Enforce scheduler limits deterministically across batches!
+                    for (batches[0..batch_count]) |*batch| {
+                        const r_idx = batch.rule_idx;
+                        var truncated = false;
+                        switch (self.config.scheduler) {
+                            .simple => {},
+                            .backoff => |cfg| {
+                                const lim = rule_states[r_idx].effectiveMatchLimit(cfg);
+                                if (batch.matches.items.len > lim) {
+                                    batch.hit_limit = true;
+                                    truncated = true;
+                                    const ban_len = rule_states[r_idx].nextBanLength(cfg);
+                                    rule_states[r_idx].banned_until = iter + ban_len;
+                                    rule_states[r_idx].times_banned +|= 1;
+                                    for (batch.matches.items) |*m| m.deinit(allocator);
+                                    batch.matches.clearRetainingCapacity();
+                                }
+                            },
+                        }
+                        if (!truncated) {
+                            rule_states[r_idx].last_complete_epoch = search_epoch;
+                        } else {
+                            rule_states[r_idx].last_complete_epoch = null;
+                        }
+                        iter_matches += batch.matches.items.len;
+                    }
+                } else {
+                    for (rules, 0..) |*rule, r_idx| {
+                        var search_limit: ?usize = null;
+                        switch (self.config.scheduler) {
+                            .simple => {},
+                            .backoff => |cfg| {
+                                const st = rule_states[r_idx];
+                                if (iter < st.banned_until) {
+                                    rules_banned += 1;
+                                    continue;
+                                }
+                                search_limit = st.effectiveMatchLimit(cfg) +| 1;
+                            },
+                        }
+
+                        rules_searched += 1;
+                        var batch = &batches[batch_count];
+                        for (batch.matches.items) |*m| m.deinit(allocator);
+                        batch.matches.clearRetainingCapacity();
+                        batch.rule_idx = r_idx;
+                        batch.hit_limit = false;
+
+                        if (compiled[r_idx]) |*prog| {
+                            if (rule_states[r_idx].last_complete_epoch) |last_ep| {
+                                const raw_mod = egraph.modifiedSinceEpoch(last_ep);
+                                if (raw_mod.len > 0) {
+                                    const op_slice: []const Id = if (prog.root_op_tag) |tag|
+                                        egraph.classesForOp(tag) orelse egraph.classIds()
+                                    else
+                                        egraph.classIds();
+
+                                    if (op_slice.len <= 32) {
+                                        try prog.runOnClasses(allocator, egraph, op_slice, &batch.matches, search_limit);
+                                    } else {
+                                        const hops: u16 = if (rule.condition != null) prog.total_depth else prog.non_var_depth;
+                                        const fallback_threshold = op_slice.len / 2;
+
+                                        const use_delta = try collectDeltaCandidates(
+                                            allocator,
+                                            egraph,
+                                            raw_mod,
+                                            hops,
+                                            fallback_threshold,
+                                            &delta_candidates,
+                                            &frontier_a,
+                                            &frontier_b,
+                                            &delta_stamp,
+                                            &delta_gen,
+                                        );
+
+                                        if (use_delta) {
+                                            try prog.runOnClasses(allocator, egraph, delta_candidates.items, &batch.matches, search_limit);
+                                        } else {
+                                            try prog.runOnClasses(allocator, egraph, op_slice, &batch.matches, search_limit);
+                                        }
+                                    }
+                                }
+                            } else {
+                                try prog.runAll(allocator, egraph, &batch.matches, search_limit);
+                            }
+                        } else {
+                            try rule.search(allocator, egraph, &batch.matches, search_limit);
+                        }
+
+                        var truncated = false;
+                        switch (self.config.scheduler) {
+                            .simple => {},
+                            .backoff => |cfg| {
+                                const lim = rule_states[r_idx].effectiveMatchLimit(cfg);
+                                if (batch.matches.items.len > lim) {
+                                    batch.hit_limit = true;
+                                    truncated = true;
+                                    const ban_len = rule_states[r_idx].nextBanLength(cfg);
+                                    rule_states[r_idx].banned_until = iter + ban_len;
+                                    rule_states[r_idx].times_banned +|= 1;
+                                    for (batch.matches.items) |*m| m.deinit(allocator);
+                                    batch.matches.clearRetainingCapacity();
+                                }
+                            },
+                        }
+
+                        if (!truncated) {
+                            rule_states[r_idx].last_complete_epoch = search_epoch;
+                        } else {
+                            rule_states[r_idx].last_complete_epoch = null;
+                        }
+
+                        iter_matches += batch.matches.items.len;
+                        batch_count += 1;
+                    }
                 }
 
                 // Phase 2: Apply all matched rewrites.
@@ -441,7 +668,7 @@ fn collectDeltaCandidates(
     gen: *u32,
 ) Allocator.Error!bool {
     const EG = @TypeOf(egraph.*);
-    const needed = egraph.unionfind.len();
+    const needed = egraph.slab_len;
     if (stamp.items.len < needed) {
         const old_len = stamp.items.len;
         try stamp.resize(allocator, needed);

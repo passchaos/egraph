@@ -705,6 +705,243 @@ pub fn main(init: std.process.Init) !void {
         try out.print("M2. union + rebuild (2k chain):          {d:8.2} us  ({d:6.1} ns/merge)\n", .{ avg_us, avg_us * 1000.0 / 2_000.0 });
     }
 
-    try out.print("Peak RSS: {} KB\n", .{peakRssKb()});
+    try out.print("Peak RSS (Serial Suite): {} KB\n", .{peakRssKb()});
+
+    // -------------------------------------------------------------------------
+    // G3 Multi-Threaded Scaling Suite (1T vs 4T vs 8T — 100% Deterministic!)
+    // -------------------------------------------------------------------------
+    try out.print("\n--- G3 Multi-Threaded Parallel Scaling (1T vs 4T vs 8T) ---\n", .{});
+
+    // P1: W3 20k-Node Physics SSA Parallel Runner Search (1T vs 4T vs 8T)
+    {
+        const v0: Id = .fromIndex(0);
+        const v1: Id = .fromIndex(1);
+        const rules = [_]Rewrite(Math, ConstantFold){
+            Rewrite(Math, ConstantFold).init(
+                "add-zero",
+                Pattern(Math).fromSlice(&.{
+                    .{ .variable = .fromIndex(0) },
+                    .{ .enode = .{ .num = 0 } },
+                    .{ .enode = .{ .add = .{ v0, .fromIndex(1) } } },
+                }),
+                Pattern(Math).fromSlice(&.{.{ .variable = .fromIndex(0) }}),
+            ),
+            Rewrite(Math, ConstantFold).init(
+                "mul-one",
+                Pattern(Math).fromSlice(&.{
+                    .{ .variable = .fromIndex(0) },
+                    .{ .enode = .{ .num = 1 } },
+                    .{ .enode = .{ .mul = .{ v0, .fromIndex(1) } } },
+                }),
+                Pattern(Math).fromSlice(&.{.{ .variable = .fromIndex(0) }}),
+            ),
+            Rewrite(Math, ConstantFold).init(
+                "sub-add-cancel",
+                Pattern(Math).fromSlice(&.{
+                    .{ .variable = .fromIndex(0) },
+                    .{ .variable = .fromIndex(1) },
+                    .{ .enode = .{ .add = .{ v0, v1 } } },
+                    .{ .enode = .{ .sub = .{ .fromIndex(2), v1 } } },
+                }),
+                Pattern(Math).fromSlice(&.{.{ .variable = .fromIndex(0) }}),
+            ),
+            Rewrite(Math, ConstantFold).init(
+                "mul-zero",
+                Pattern(Math).fromSlice(&.{
+                    .{ .variable = .fromIndex(0) },
+                    .{ .enode = .{ .num = 0 } },
+                    .{ .enode = .{ .mul = .{ v0, .fromIndex(1) } } },
+                }),
+                Pattern(Math).fromSlice(&.{.{ .enode = .{ .num = 0 } }}),
+            ),
+        };
+
+        for ([_]usize{ 1, 4, 8 }) |nt| {
+            const runs: usize = 3;
+            var total_ns: u64 = 0;
+            var last_nodes: usize = 0;
+            for (0..runs) |_| {
+                var g = EGraph(Math, ConstantFold).init(gpa);
+                defer g.deinit();
+                const x = try g.add(.{ .sym = 'x' });
+                const zero = try g.add(.{ .num = 0 });
+                const one = try g.add(.{ .num = 1 });
+                var cur = x;
+                for (0..5_000) |i| {
+                    const k = try g.add(.{ .num = @intCast((i & 15) + 1) });
+                    const t1 = try g.add(.{ .add = .{ cur, zero } });
+                    const t2 = try g.add(.{ .mul = .{ t1, one } });
+                    const t3 = try g.add(.{ .add = .{ t2, k } });
+                    cur = try g.add(.{ .sub = .{ t3, k } });
+                }
+
+                const t0 = Io.Clock.awake.now(io);
+                const runner = Runner(Math, ConstantFold).init(.{
+                    .iter_limit = 8,
+                    .node_limit = 100_000,
+                    .scheduler = .simple,
+                    .num_threads = nt,
+                });
+                var rep = try runner.run(&g, &rules);
+                defer rep.deinit(gpa);
+                total_ns += elapsedNs(t0, Io.Clock.awake.now(io));
+                last_nodes = rep.egraph_nodes;
+            }
+            const avg_ms = @as(f64, @floatFromInt(total_ns)) / @as(f64, @floatFromInt(runs)) / 1e6;
+            try out.print("P1. W3 20k Physics SSA Saturate ({}T):    {d:8.3} ms  (nodes={})\n", .{ nt, avg_ms, last_nodes });
+        }
+    }
+
+    // P1b: Multi-Rule Search-Heavy Algebra Forest (10 rules, 2,400+ classes, 1T vs 4T vs 8T)
+    {
+        const v0: Id = .fromIndex(0);
+        const v1: Id = .fromIndex(1);
+        const v2: Id = .fromIndex(2);
+        const rules = [_]Rewrite(Math, ConstantFold){
+            Rewrite(Math, ConstantFold).init("add-comm", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .enode = .{ .add = .{ v0, v1 } } } }), Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .enode = .{ .add = .{ v1, v0 } } } })),
+            Rewrite(Math, ConstantFold).init("mul-comm", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .enode = .{ .mul = .{ v0, v1 } } } }), Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .enode = .{ .mul = .{ v1, v0 } } } })),
+            Rewrite(Math, ConstantFold).init("add-assoc", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .add = .{ v1, v2 } } }, .{ .enode = .{ .add = .{ v0, .fromIndex(3) } } } }), Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .add = .{ v0, v1 } } }, .{ .enode = .{ .add = .{ .fromIndex(3), v2 } } } })),
+            Rewrite(Math, ConstantFold).init("mul-assoc", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .mul = .{ v1, v2 } } }, .{ .enode = .{ .mul = .{ v0, .fromIndex(3) } } } }), Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .mul = .{ v0, v1 } } }, .{ .enode = .{ .mul = .{ .fromIndex(3), v2 } } } })),
+            Rewrite(Math, ConstantFold).init("dist-mul-add", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .add = .{ v1, v2 } } }, .{ .enode = .{ .mul = .{ v0, .fromIndex(3) } } } }), Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .mul = .{ v0, v1 } } }, .{ .enode = .{ .mul = .{ v0, v2 } } }, .{ .enode = .{ .add = .{ .fromIndex(3), .fromIndex(4) } } } })),
+            Rewrite(Math, ConstantFold).init("factor-mul-add", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .mul = .{ v0, v1 } } }, .{ .enode = .{ .mul = .{ v0, v2 } } }, .{ .enode = .{ .add = .{ .fromIndex(3), .fromIndex(4) } } } }), Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .add = .{ v1, v2 } } }, .{ .enode = .{ .mul = .{ v0, .fromIndex(3) } } } })),
+            Rewrite(Math, ConstantFold).init("mul-div-assoc", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .mul = .{ v0, v1 } } }, .{ .enode = .{ .div = .{ .fromIndex(3), v2 } } } }), Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .div = .{ v1, v2 } } }, .{ .enode = .{ .mul = .{ v0, .fromIndex(3) } } } })),
+            Rewrite(Math, ConstantFold).init("mul-two-shl", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .enode = .{ .num = 2 } }, .{ .enode = .{ .mul = .{ v0, v1 } } } }), Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .enode = .{ .num = 1 } }, .{ .enode = .{ .shl = .{ v0, v1 } } } })),
+            Rewrite(Math, ConstantFold).init("mul-one", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .enode = .{ .num = 1 } }, .{ .enode = .{ .mul = .{ v0, v1 } } } }), Pattern(Math).fromSlice(&.{.{ .variable = .fromIndex(0) }})),
+            Rewrite(Math, ConstantFold).init("add-zero", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .enode = .{ .num = 0 } }, .{ .enode = .{ .add = .{ v0, v1 } } } }), Pattern(Math).fromSlice(&.{.{ .variable = .fromIndex(0) }})),
+        };
+
+        for ([_]usize{ 1, 4, 8 }) |nt| {
+            const runs: usize = 3;
+            var total_ns: u64 = 0;
+            var last_nodes: usize = 0;
+            var last_matches: usize = 0;
+            for (0..runs) |_| {
+                var g = EGraph(Math, ConstantFold).init(gpa);
+                defer g.deinit();
+                const x = try g.add(.{ .sym = 'x' });
+                const y = try g.add(.{ .sym = 'y' });
+                const z = try g.add(.{ .sym = 'z' });
+                const one = try g.add(.{ .num = 1 });
+                const two = try g.add(.{ .num = 2 });
+                for (0..400) |i| {
+                    const k = try g.add(.{ .num = @intCast(i + 3) });
+                    const a = try g.add(.{ .add = .{ x, k } });
+                    const b = try g.add(.{ .mul = .{ a, y } });
+                    const c = try g.add(.{ .add = .{ b, z } });
+                    const d = try g.add(.{ .mul = .{ c, two } });
+                    const e = try g.add(.{ .div = .{ d, two } });
+                    _ = try g.add(.{ .mul = .{ e, one } });
+                }
+                const t0 = Io.Clock.awake.now(io);
+                // Pre-saturate 2 iterations to build a rich e-graph, then benchmark deep multi-rule search+saturate!
+                const runner = Runner(Math, ConstantFold).init(.{
+                    .iter_limit = 5,
+                    .node_limit = 25_000,
+                    .scheduler = .{ .backoff = .{ .match_limit = 2_000, .ban_length = 4 } },
+                    .num_threads = nt,
+                });
+                var rep = try runner.run(&g, &rules);
+                defer rep.deinit(gpa);
+                total_ns += elapsedNs(t0, Io.Clock.awake.now(io));
+                last_nodes = rep.egraph_nodes;
+                last_matches = rep.total_matches;
+            }
+            const avg_ms = @as(f64, @floatFromInt(total_ns)) / @as(f64, @floatFromInt(runs)) / 1e6;
+            try out.print("P1b.Multi-Rule Forest Saturate ({}T):     {d:8.3} ms  (nodes={}, matches={})\n", .{ nt, avg_ms, last_nodes, last_matches });
+        }
+    }
+
+    // P2: W4a Cyclic Triangle WCOJ Parallel FreeJoin (250-vertex + 800-vertex XL, 1T vs 4T vs 8T)
+    {
+        var db = rel.Database.init(gpa);
+        defer db.deinit();
+        const edge_tbl = try db.addTable(.{ .name = "Edge", .arity = 2, .n_keys = 2 });
+        const n_verts: rel.Value = 800;
+        for (0..n_verts) |u_us| {
+            const u: rel.Value = @intCast(u_us);
+            for (1..41) |k_us| {
+                const k: rel.Value = @intCast(k_us);
+                const v: rel.Value = (u + k * 13 + (u * 7) % 19) % n_verts;
+                if (v != u) _ = try db.insert(edge_tbl, &.{ u, v });
+            }
+        }
+        const tri_q = rel.Query{
+            .atoms = &.{
+                .{ .table = edge_tbl, .terms = &.{ .{ .variable = 0 }, .{ .variable = 1 } } },
+                .{ .table = edge_tbl, .terms = &.{ .{ .variable = 1 }, .{ .variable = 2 } } },
+                .{ .table = edge_tbl, .terms = &.{ .{ .variable = 2 }, .{ .variable = 0 } } },
+            },
+            .filters = &.{
+                .{ .op = .lt, .lhs_var = 0, .rhs_var = 1 },
+                .{ .op = .lt, .lhs_var = 1, .rhs_var = 2 },
+            },
+        };
+        const Counter = struct {
+            cnt: usize = 0,
+            fn cb(self: *@This(), _: []const rel.Value) Allocator.Error!void {
+                self.cnt += 1;
+            }
+        };
+
+        for ([_]usize{ 1, 4, 8 }) |nt| {
+            const runs: usize = 5;
+            var total_ns: u64 = 0;
+            var tri_count: usize = 0;
+            for (0..runs) |_| {
+                var c = Counter{};
+                const t0 = Io.Clock.awake.now(io);
+                try db.queryFreeJoinParallel(tri_q, nt, &c, Counter.cb);
+                total_ns += elapsedNs(t0, Io.Clock.awake.now(io));
+                tri_count = c.cnt;
+            }
+            const avg_ms = @as(f64, @floatFromInt(total_ns)) / @as(f64, @floatFromInt(runs)) / 1e6;
+            try out.print("P2. W4a-XL 800v Triangle FreeJoin ({}T):  {d:8.3} ms  (triangles={})\n", .{ nt, avg_ms, tri_count });
+        }
+    }
+
+    // P3: W4b Semi-Naive Transitive Closure Parallel (150-node cyclic graph, 1T vs 4T vs 8T)
+    {
+        for ([_]usize{ 1, 4, 8 }) |nt| {
+            const runs: usize = 3;
+            var total_ns: u64 = 0;
+            var path_rows: usize = 0;
+            for (0..runs) |_| {
+                const t0 = Io.Clock.awake.now(io);
+                var db = rel.Database.init(gpa);
+                defer db.deinit();
+                const edge_tbl = try db.addTable(.{ .name = "Edge", .arity = 2, .n_keys = 2 });
+                const path_tbl = try db.addTable(.{ .name = "Path", .arity = 2, .n_keys = 2 });
+                const n_verts: rel.Value = 150;
+                for (0..n_verts) |u_us| {
+                    const u: rel.Value = @intCast(u_us);
+                    for ([_]rel.Value{ (u + 1) % n_verts, (u + 7) % n_verts, (u + 19) % n_verts }) |v| {
+                        _ = try db.insert(edge_tbl, &.{ u, v });
+                        _ = try db.insert(path_tbl, &.{ u, v });
+                    }
+                }
+                const rules = [_]rel.RelationalRule{
+                    .{
+                        .name = "tc-step",
+                        .query = .{
+                            .atoms = &.{
+                                .{ .table = path_tbl, .terms = &.{ .{ .variable = 0 }, .{ .variable = 1 } } },
+                                .{ .table = edge_tbl, .terms = &.{ .{ .variable = 1 }, .{ .variable = 2 } } },
+                            },
+                        },
+                        .actions = &.{
+                            .{ .insert = .{ .table = path_tbl, .args = &.{ .{ .variable = 0 }, .{ .variable = 2 } } } },
+                        },
+                    },
+                };
+                _ = try db.runRulesParallel(&rules, 50, nt);
+                total_ns += elapsedNs(t0, Io.Clock.awake.now(io));
+                path_rows = db.getTable(path_tbl).rowCount();
+            }
+            const avg_ms = @as(f64, @floatFromInt(total_ns)) / @as(f64, @floatFromInt(runs)) / 1e6;
+            try out.print("P3. W4b-XL 150v TransClosure ({}T):       {d:8.3} ms  (paths={})\n", .{ nt, avg_ms, path_rows });
+        }
+    }
+
+    try out.print("Peak RSS (After XL Parallel): {} KB\n", .{peakRssKb()});
     try out.flush();
 }

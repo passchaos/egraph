@@ -13,6 +13,8 @@ pub const pattern = @import("pattern.zig");
 pub const runner = @import("runner.zig");
 pub const extract = @import("extract.zig");
 pub const relational = @import("relational.zig");
+pub const parallel = @import("parallel.zig");
+pub const serialize = @import("serialize.zig");
 
 pub const Justification = explain.Justification;
 pub const ProofStep = explain.ProofStep;
@@ -42,6 +44,8 @@ pub const Pattern = pattern.Pattern;
 pub const OwnedPattern = pattern.OwnedPattern;
 pub const PatternBuilder = pattern.PatternBuilder;
 pub const Rewrite = pattern.Rewrite;
+pub const MultiPattern = pattern.MultiPattern;
+pub const MultiRewrite = pattern.MultiRewrite;
 
 pub const StopReason = runner.StopReason;
 pub const BackoffConfig = runner.BackoffConfig;

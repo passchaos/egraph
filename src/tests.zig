@@ -1782,3 +1782,412 @@ fn oomScenarioRelationalAndExplain(allocator: Allocator) !void {
 test "OOM safety: zero leaks in Relational Engine, Free-Join, Congruence Rebuild & Explanations" {
     try testing.checkAllAllocationFailures(testing.allocator, oomScenarioRelationalAndExplain, .{});
 }
+
+// ============================================================================
+// Test 11: G3 Parallel Free-Join & Parallel Semi-Naive Determinism (1T/4T/8T)
+// ============================================================================
+
+test "Parallel Free-Join & Semi-Naive Transitive Closure: 1T vs 4T vs 8T bit-for-bit determinism" {
+    const rel = eg.relational;
+    const thread_counts = [_]usize{ 1, 4, 8 };
+
+    // 1. Cyclic triangle query on 60-vertex graph: exact tuple sequence equality!
+    var baseline_tuples: std.ArrayList(rel.Value) = .empty;
+    defer baseline_tuples.deinit(testing.allocator);
+
+    for (thread_counts) |nt| {
+        var db = rel.Database.init(testing.allocator);
+        defer db.deinit();
+
+        const edge_tbl = try db.addTable(.{ .name = "Edge", .arity = 2, .n_keys = 2 });
+        const n_verts: rel.Value = 60;
+        for (0..n_verts) |u_us| {
+            const u: rel.Value = @intCast(u_us);
+            for (1..11) |k_us| {
+                const k: rel.Value = @intCast(k_us);
+                const v: rel.Value = (u + k * 5 + (u * 3) % 7) % n_verts;
+                if (v != u) _ = try db.insert(edge_tbl, &.{ u, v });
+            }
+        }
+
+        const Rec = struct {
+            alloc: Allocator,
+            out: *std.ArrayList(rel.Value),
+            fn cb(self: *@This(), vals: []const rel.Value) Allocator.Error!void {
+                try self.out.appendSlice(self.alloc, vals);
+            }
+        };
+
+        var cur_tuples: std.ArrayList(rel.Value) = .empty;
+        defer cur_tuples.deinit(testing.allocator);
+        var rec = Rec{ .alloc = testing.allocator, .out = &cur_tuples };
+
+        try db.queryFreeJoinParallel(.{
+            .atoms = &.{
+                .{ .table = edge_tbl, .terms = &.{ .{ .variable = 0 }, .{ .variable = 1 } } },
+                .{ .table = edge_tbl, .terms = &.{ .{ .variable = 1 }, .{ .variable = 2 } } },
+                .{ .table = edge_tbl, .terms = &.{ .{ .variable = 2 }, .{ .variable = 0 } } },
+            },
+            .filters = &.{
+                .{ .op = .lt, .lhs_var = 0, .rhs_var = 1 },
+                .{ .op = .lt, .lhs_var = 1, .rhs_var = 2 },
+            },
+        }, nt, &rec, Rec.cb);
+
+        try testing.expect(cur_tuples.items.len > 0);
+        if (nt == 1) {
+            try baseline_tuples.appendSlice(testing.allocator, cur_tuples.items);
+        } else {
+            try testing.expectEqualSlices(rel.Value, baseline_tuples.items, cur_tuples.items);
+        }
+    }
+
+    // 2. Parallel semi-naive transitive closure: 1T vs 4T vs 8T exact parity!
+    var base_paths: usize = 0;
+    var base_iters: usize = 0;
+    for (thread_counts) |nt| {
+        var db = rel.Database.init(testing.allocator);
+        defer db.deinit();
+
+        const edge_tbl = try db.addTable(.{ .name = "Edge", .arity = 2, .n_keys = 2 });
+        const path_tbl = try db.addTable(.{ .name = "Path", .arity = 2, .n_keys = 2 });
+
+        const n_verts: rel.Value = 30;
+        for (0..n_verts) |u_us| {
+            const u: rel.Value = @intCast(u_us);
+            for ([_]rel.Value{ (u + 1) % n_verts, (u + 7) % n_verts }) |v| {
+                _ = try db.insert(edge_tbl, &.{ u, v });
+                _ = try db.insert(path_tbl, &.{ u, v });
+            }
+        }
+
+        const rules = [_]rel.RelationalRule{
+            .{
+                .name = "tc-step",
+                .query = .{
+                    .atoms = &.{
+                        .{ .table = path_tbl, .terms = &.{ .{ .variable = 0 }, .{ .variable = 1 } } },
+                        .{ .table = edge_tbl, .terms = &.{ .{ .variable = 1 }, .{ .variable = 2 } } },
+                    },
+                },
+                .actions = &.{
+                    .{ .insert = .{ .table = path_tbl, .args = &.{ .{ .variable = 0 }, .{ .variable = 2 } } } },
+                },
+            },
+        };
+
+        const st = try db.runRulesParallel(&rules, 30, nt);
+        try testing.expect(st.saturated);
+        try testing.expectEqual(@as(usize, 900), db.getTable(path_tbl).rowCount());
+        if (nt == 1) {
+            base_paths = db.getTable(path_tbl).rowCount();
+            base_iters = st.iterations;
+        } else {
+            try testing.expectEqual(base_paths, db.getTable(path_tbl).rowCount());
+            try testing.expectEqual(base_iters, st.iterations);
+        }
+    }
+}
+
+// ============================================================================
+// Test 12: G3 Parallel Runner Search Determinism (1T vs 4T vs 8T)
+// ============================================================================
+
+test "Parallel Runner search: 1T vs 4T vs 8T bit-for-bit identical saturation" {
+    const v0: Id = .fromIndex(0);
+    const v1: Id = .fromIndex(1);
+
+    const rules = [_]Rewrite(Math, ConstantFold){
+        Rewrite(Math, ConstantFold).init(
+            "add-zero",
+            Pattern(Math).fromSlice(&.{
+                .{ .variable = .fromIndex(0) },
+                .{ .enode = .{ .num = 0 } },
+                .{ .enode = .{ .add = .{ v0, .fromIndex(1) } } },
+            }),
+            Pattern(Math).fromSlice(&.{.{ .variable = .fromIndex(0) }}),
+        ),
+        Rewrite(Math, ConstantFold).init(
+            "mul-one",
+            Pattern(Math).fromSlice(&.{
+                .{ .variable = .fromIndex(0) },
+                .{ .enode = .{ .num = 1 } },
+                .{ .enode = .{ .mul = .{ v0, .fromIndex(1) } } },
+            }),
+            Pattern(Math).fromSlice(&.{.{ .variable = .fromIndex(0) }}),
+        ),
+        Rewrite(Math, ConstantFold).init(
+            "sub-add-cancel",
+            Pattern(Math).fromSlice(&.{
+                .{ .variable = .fromIndex(0) },
+                .{ .variable = .fromIndex(1) },
+                .{ .enode = .{ .add = .{ v0, v1 } } },
+                .{ .enode = .{ .sub = .{ .fromIndex(2), v1 } } },
+            }),
+            Pattern(Math).fromSlice(&.{.{ .variable = .fromIndex(0) }}),
+        ),
+    };
+
+    const runWithThreads = struct {
+        fn go(nt: usize, rw: []const Rewrite(Math, ConstantFold)) !struct {
+            nodes: usize,
+            classes: usize,
+            matches: usize,
+            apps: usize,
+            cost: usize,
+        } {
+            var g = EGraph(Math, ConstantFold).init(testing.allocator);
+            defer g.deinit();
+
+            const x = try g.add(.{ .sym = 'x' });
+            const zero = try g.add(.{ .num = 0 });
+            const one = try g.add(.{ .num = 1 });
+            var cur = x;
+            for (0..300) |i| {
+                const k = try g.add(.{ .num = @intCast((i & 7) + 1) });
+                const t1 = try g.add(.{ .add = .{ cur, zero } });
+                const t2 = try g.add(.{ .mul = .{ t1, one } });
+                const t3 = try g.add(.{ .add = .{ t2, k } });
+                cur = try g.add(.{ .sub = .{ t3, k } });
+            }
+
+            const runner = Runner(Math, ConstantFold).init(.{
+                .iter_limit = 8,
+                .node_limit = 20_000,
+                .scheduler = .simple,
+                .num_threads = nt,
+            });
+            var rep = try runner.run(&g, rw);
+            defer rep.deinit(testing.allocator);
+            try g.checkInvariants();
+            try testing.expect(g.areEquivalent(cur, x));
+
+            const ast = AstSize(Math){};
+            var te = try TreeExtractor(Math, ConstantFold, AstSize(Math)).init(testing.allocator, &g, &ast);
+            defer te.deinit();
+            var best = try te.extractBest(cur);
+            defer best.deinit(testing.allocator);
+
+            return .{
+                .nodes = rep.egraph_nodes,
+                .classes = rep.egraph_classes,
+                .matches = rep.total_matches,
+                .apps = rep.total_applications,
+                .cost = best.cost,
+            };
+        }
+    }.go;
+
+    const r1 = try runWithThreads(1, &rules);
+    const r4 = try runWithThreads(4, &rules);
+    const r8 = try runWithThreads(8, &rules);
+
+    try testing.expectEqual(@as(usize, 1), r1.cost);
+    try testing.expectEqual(r1.nodes, r4.nodes);
+    try testing.expectEqual(r1.classes, r4.classes);
+    try testing.expectEqual(r1.matches, r4.matches);
+    try testing.expectEqual(r1.apps, r4.apps);
+    try testing.expectEqual(r1.cost, r4.cost);
+
+    try testing.expectEqual(r1.nodes, r8.nodes);
+    try testing.expectEqual(r1.classes, r8.classes);
+    try testing.expectEqual(r1.matches, r8.matches);
+    try testing.expectEqual(r1.apps, r8.apps);
+    try testing.expectEqual(r1.cost, r8.cost);
+}
+
+// ============================================================================
+// Test 13: G3 MultiPattern & MultiRewrite (Multi-Output Shared-Input Fusion)
+// ============================================================================
+
+test "MultiPattern & MultiRewrite: shared-variable multi-output match + Runner integration" {
+    var g = EGraph(Math, NoAnalysis).init(testing.allocator);
+    defer g.deinit();
+
+    const x = try g.add(.{ .sym = 'x' });
+    const a = try g.add(.{ .sym = 'a' });
+    const b = try g.add(.{ .sym = 'b' });
+    const y1 = try g.add(.{ .mul = .{ x, a } });
+    const y2 = try g.add(.{ .mul = .{ x, b } });
+    const sum_ab = try g.add(.{ .add = .{ y1, y2 } });
+    try g.ensureOpIndex();
+
+    // MultiPattern: (?y1 = mul(?x, ?a), ?y2 = mul(?x, ?b), ?s = add(?y1, ?y2))
+    // Note: ?y1 and ?y2 are bound as roots AND referenced inside ?s -> tests both
+    // shared-variable unification and O(1) root_var direct probing!
+    const v_x: eg.Var = .fromIndex(0);
+    const v_a: eg.Var = .fromIndex(1);
+    const v_b: eg.Var = .fromIndex(2);
+    const v_y1: eg.Var = .fromIndex(3);
+    const v_y2: eg.Var = .fromIndex(4);
+    const v_s: eg.Var = .fromIndex(5);
+
+    const p0: Id = .fromIndex(0);
+    const p1: Id = .fromIndex(1);
+
+    const pat_mul_xa = Pattern(Math).fromSlice(&.{
+        .{ .variable = v_x },
+        .{ .variable = v_a },
+        .{ .enode = .{ .mul = .{ p0, p1 } } },
+    });
+    const pat_mul_xb = Pattern(Math).fromSlice(&.{
+        .{ .variable = v_x },
+        .{ .variable = v_b },
+        .{ .enode = .{ .mul = .{ p0, p1 } } },
+    });
+    const pat_add_y1y2 = Pattern(Math).fromSlice(&.{
+        .{ .variable = v_y1 },
+        .{ .variable = v_y2 },
+        .{ .enode = .{ .add = .{ p0, p1 } } },
+    });
+
+    const lhs_mp = eg.MultiPattern(Math).init(&.{
+        .{ .root_var = v_y1, .pattern = pat_mul_xa },
+        .{ .root_var = v_y2, .pattern = pat_mul_xb },
+        .{ .root_var = v_s, .pattern = pat_add_y1y2 },
+    });
+
+    // RHS: (?ab = add(?a, ?b), ?s = mul(?x, ?ab)) -> creates intermediate ?ab then unions ?s!
+    const v_ab: eg.Var = .fromIndex(6);
+    const pat_add_ab = Pattern(Math).fromSlice(&.{
+        .{ .variable = v_a },
+        .{ .variable = v_b },
+        .{ .enode = .{ .add = .{ p0, p1 } } },
+    });
+    const pat_mul_x_ab = Pattern(Math).fromSlice(&.{
+        .{ .variable = v_x },
+        .{ .variable = v_ab },
+        .{ .enode = .{ .mul = .{ p0, p1 } } },
+    });
+
+    const rhs_mp = eg.MultiPattern(Math).init(&.{
+        .{ .root_var = v_ab, .pattern = pat_add_ab },
+        .{ .root_var = v_s, .pattern = pat_mul_x_ab },
+    });
+
+    // 1. Standalone search check
+    var substs: std.ArrayList(eg.Subst) = .empty;
+    defer {
+        for (substs.items) |*s| s.deinit(testing.allocator);
+        substs.deinit(testing.allocator);
+    }
+    try lhs_mp.search(testing.allocator, &g, &substs, null);
+    try testing.expectEqual(@as(usize, 1), substs.items.len);
+    try testing.expectEqual(x, substs.items[0].get(v_x).?);
+    try testing.expectEqual(a, substs.items[0].get(v_a).?);
+    try testing.expectEqual(b, substs.items[0].get(v_b).?);
+    try testing.expectEqual(sum_ab, substs.items[0].get(v_s).?);
+
+    // 2. Runner integration via MultiRewrite.asRewrite()
+    const mrw = eg.MultiRewrite(Math, NoAnalysis).init("multi-factor", lhs_mp, rhs_mp);
+    const rules = [_]Rewrite(Math, NoAnalysis){mrw.asRewrite()};
+
+    const runner = Runner(Math, NoAnalysis).init(.{
+        .iter_limit = 5,
+        .node_limit = 500,
+        .scheduler = .simple,
+    });
+    var rep = try runner.run(&g, &rules);
+    defer rep.deinit(testing.allocator);
+    try g.checkInvariants();
+
+    const ab = try g.add(.{ .add = .{ a, b } });
+    const factored = try g.add(.{ .mul = .{ x, ab } });
+    try testing.expect(g.areEquivalent(sum_ab, factored));
+}
+
+// ============================================================================
+// Test 14: G3 Graphviz .dot & egraph-serialize JSON Export + Exhaustive OOM
+// ============================================================================
+
+test "Serialization: Graphviz .dot and egraph-serialize JSON export + std.json validation" {
+    var g = EGraph(Math, NoAnalysis).init(testing.allocator);
+    defer g.deinit();
+
+    const a = try g.add(.{ .sym = 'a' });
+    const two = try g.add(.{ .num = 2 });
+    const mul_node = try g.add(.{ .mul = .{ a, two } });
+    const add_node = try g.add(.{ .add = .{ a, a } });
+    _ = try g.union_(mul_node, add_node);
+    _ = try g.rebuild();
+    try g.checkInvariants();
+
+    const root = g.find(mul_node);
+
+    // 1. Validate Graphviz DOT export
+    const dot = try eg.serialize.toDot(Math, NoAnalysis, testing.allocator, &g, .{
+        .graph_name = "test_egraph",
+    });
+    defer testing.allocator.free(dot);
+    try testing.expect(std.mem.indexOf(u8, dot, "digraph test_egraph") != null);
+    try testing.expect(std.mem.indexOf(u8, dot, "subgraph cluster_eclass_") != null);
+    try testing.expect(std.mem.indexOf(u8, dot, "lhead=cluster_eclass_") != null);
+    try testing.expect(std.mem.indexOf(u8, dot, "num(2)") != null);
+
+    // 2. Validate egraph-serialize JSON export with actual std.json parser!
+    const json_bytes = try eg.serialize.toJson(Math, NoAnalysis, testing.allocator, &g, .{
+        .root_eclasses = &.{root},
+    });
+    defer testing.allocator.free(json_bytes);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json_bytes, .{});
+    defer parsed.deinit();
+
+    const obj = parsed.value.object;
+    const nodes_obj = obj.get("nodes").?.object;
+    const roots_arr = obj.get("root_eclasses").?.array;
+    const class_data_obj = obj.get("class_data").?.object;
+
+    try testing.expectEqual(g.nodeCount(), nodes_obj.count());
+    try testing.expectEqual(@as(usize, 1), roots_arr.items.len);
+    try testing.expectEqual(g.classCount(), class_data_obj.count());
+}
+
+fn oomScenarioG3MultiPatternAndSerialize(allocator: Allocator) !void {
+    var g = EGraph(Math, NoAnalysis).init(allocator);
+    defer g.deinit();
+
+    const x = try g.add(.{ .sym = 'x' });
+    const a = try g.add(.{ .sym = 'a' });
+    const b = try g.add(.{ .sym = 'b' });
+    const y1 = try g.add(.{ .mul = .{ x, a } });
+    const y2 = try g.add(.{ .mul = .{ x, b } });
+    _ = try g.add(.{ .add = .{ y1, y2 } });
+    try g.ensureOpIndex();
+
+    const p0: Id = .fromIndex(0);
+    const p1: Id = .fromIndex(1);
+    const pat1 = Pattern(Math).fromSlice(&.{
+        .{ .variable = .fromIndex(0) },
+        .{ .variable = .fromIndex(1) },
+        .{ .enode = .{ .mul = .{ p0, p1 } } },
+    });
+    const pat2 = Pattern(Math).fromSlice(&.{
+        .{ .variable = .fromIndex(0) },
+        .{ .variable = .fromIndex(2) },
+        .{ .enode = .{ .mul = .{ p0, p1 } } },
+    });
+    const mp = eg.MultiPattern(Math).init(&.{
+        .{ .root_var = .fromIndex(3), .pattern = pat1 },
+        .{ .root_var = .fromIndex(4), .pattern = pat2 },
+    });
+
+    var substs: std.ArrayList(eg.Subst) = .empty;
+    defer {
+        for (substs.items) |*s| s.deinit(allocator);
+        substs.deinit(allocator);
+    }
+    try mp.search(allocator, &g, &substs, 4);
+
+    const dot = try eg.serialize.toDot(Math, NoAnalysis, allocator, &g, .{});
+    defer allocator.free(dot);
+
+    const json_bytes = try eg.serialize.toJson(Math, NoAnalysis, allocator, &g, .{
+        .root_eclasses = &.{y1},
+    });
+    defer allocator.free(json_bytes);
+}
+
+test "OOM safety: zero leaks in MultiPattern and .dot/JSON Serialization" {
+    try testing.checkAllAllocationFailures(testing.allocator, oomScenarioG3MultiPatternAndSerialize, .{});
+}

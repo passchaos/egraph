@@ -17,8 +17,9 @@ pub const ExplanationForest = explain_mod.ExplanationForest;
 const invalid_slot: u32 = std.math.maxInt(u32);
 const invalid_edge: u32 = std.math.maxInt(u32);
 
-/// Generic E-Graph supporting fast hashconsing, dense O(1) class indexing,
-/// zero-malloc singleton node slab + flat pooled parent lists, deferred
+/// Generic E-Graph supporting single-probe flat Swiss-tag hashconsing, dense O(1)
+/// class indexing, zero-malloc singleton node slab, ultra-compact 8-byte pooled
+/// parent handles (HEAD-inserted for zero random writes on `add()`), deferred
 /// congruence closure (`union_` + `rebuild`) with persistent scratch buffers,
 /// comptime-specialized op-tag inverted indexing, semi-naive delta epoch
 /// tracking, semilattice `Analysis`, and optional zero-overhead explanations.
@@ -79,7 +80,9 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
         }
     };
 
-    const slab_chunk_len: usize = 512;
+    const slab_shift: u6 = 9;
+    const slab_chunk_len: usize = @as(usize, 1) << slab_shift; // 512
+    const slab_mask: usize = slab_chunk_len - 1;
 
     return struct {
         const Self = @This();
@@ -93,38 +96,41 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
             class_id: Id,
         };
 
+        /// Ultra-compact 8-byte parent pool entry storing only the originating
+        /// node/class `Id` (indexed directly into `node_slabs` in O(1)!) instead
+        /// of duplicating the entire `Language` struct inline.
         const ParentPoolNode = struct {
-            edge: ParentEdge,
+            parent_id: Id,
             next: u32,
         };
 
         /// Hybrid slab/heap node list exposing `.items: []Language` identically to
-        /// `std.ArrayList(Language)`. Singleton e-classes point into `EGraph`'s
-        /// bump-allocated slab (`capacity == 0`, zero heap allocations per class)
-        /// and seamlessly promote to heap backing upon `union_`.
+        /// `std.ArrayList(Language)`. Singleton e-classes point directly into
+        /// `EGraph`'s bump-allocated slab (`capacity == 0`, zero heap allocations
+        /// per class) and seamlessly promote to heap backing upon `union_`.
         pub const NodeList = struct {
             items: []Language = &.{},
-            capacity: usize = 0,
+            capacity: u32 = 0,
 
             pub inline fn isHeap(self: NodeList) bool {
                 return self.capacity > 0;
             }
 
             pub fn ensureTotalCapacity(self: *NodeList, allocator: Allocator, new_cap: usize) Allocator.Error!void {
-                if (self.capacity >= new_cap) return;
-                const grown = @max(new_cap, @max(self.capacity * 2, 4));
+                if (@as(usize, self.capacity) >= new_cap) return;
+                const grown = @max(new_cap, @max(@as(usize, self.capacity) * 2, 4));
                 if (self.capacity > 0) {
                     const old_slice = self.items.ptr[0..self.capacity];
                     const new_mem = try allocator.realloc(old_slice, grown);
                     self.items = new_mem[0..self.items.len];
-                    self.capacity = grown;
+                    self.capacity = @intCast(grown);
                 } else {
                     const new_mem = try allocator.alloc(Language, grown);
                     if (self.items.len > 0) {
                         @memcpy(new_mem[0..self.items.len], self.items);
                     }
                     self.items = new_mem[0..self.items.len];
-                    self.capacity = grown;
+                    self.capacity = @intCast(grown);
                 }
             }
 
@@ -150,8 +156,8 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
         };
 
         pub const EClass = struct {
-            id: Id,
             nodes: NodeList = .{},
+            id: Id,
             parent_head: u32 = invalid_edge,
             parent_tail: u32 = invalid_edge,
             data: Analysis.Data,
@@ -169,6 +175,7 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
 
         allocator: Allocator,
         unionfind: UnionFind = .{},
+        has_unions: bool = false,
 
         // Dense O(1) e-class table: `class_slots[id.index()]` -> slot in `class_ids`/`class_values`.
         class_ids: std.ArrayList(Id) = .empty,
@@ -176,11 +183,13 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
         class_slots: std.ArrayList(u32) = .empty,
         total_nodes: usize = 0,
 
-        // Bump-allocated slab chunks for zero-malloc singleton e-class nodes.
+        // Dense chunked slab indexed 1-to-1 by `id.index()` (`node_slabs[idx >> 9][idx & 511]`):
+        // holds the canonicalized origin e-node for every created `Id` with zero pointer invalidation!
+        // For POD languages, singleton `EClass.nodes` points directly into this slab (0 extra copies!).
         node_slabs: std.ArrayList([]Language) = .empty,
-        slab_cursor: usize = slab_chunk_len,
+        slab_len: usize = 0,
 
-        // Flat pooled linked list of parent edges (O(1) append, O(1) union splice, zero per-class malloc).
+        // Ultra-compact 8-byte pooled linked list of parent `Id`s (HEAD-inserted on `add()`, O(1) spliced on `union_`).
         parent_pool: std.ArrayList(ParentPoolNode) = .empty,
         parent_free_head: u32 = invalid_edge,
 
@@ -197,7 +206,7 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
         scratch_repaired: std.ArrayList(Id) = .empty,
         scratch_node_dedup: NodeDedupMap = .empty,
         scratch_parent_dedup: ParentDedupMap = .empty,
-        scratch_analysis_parents: std.ArrayList(ParentEdge) = .empty,
+        scratch_analysis_parents: std.ArrayList(Id) = .empty,
         scratch_stamp: std.ArrayList(u32) = .empty,
         stamp_gen: u32 = 0,
 
@@ -231,16 +240,11 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
             if (comptime lang_mod.hasCustomDeinit(Language)) {
                 for (self.hashcons.meta, 0..) |m, idx| {
                     if (m >= 0x80) {
-                        lang_mod.deinitNode(Language, &self.hashcons.entries[idx].key, self.allocator);
+                        lang_mod.deinitNode(Language, &self.hashcons.keys[idx], self.allocator);
                     }
                 }
-                for (self.class_values.items) |*eclass| {
-                    var cur = eclass.parent_head;
-                    while (cur != invalid_edge) {
-                        const next = self.parent_pool.items[cur].next;
-                        lang_mod.deinitNode(Language, &self.parent_pool.items[cur].edge.node, self.allocator);
-                        cur = next;
-                    }
+                for (0..self.slab_len) |idx| {
+                    lang_mod.deinitNode(Language, &self.node_slabs.items[idx >> slab_shift][idx & slab_mask], self.allocator);
                 }
             }
             self.hashcons.deinit(self.allocator);
@@ -282,28 +286,40 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
             self.* = undefined;
         }
 
-        fn allocSlabSlot(self: *Self) Allocator.Error!*Language {
-            if (self.slab_cursor >= slab_chunk_len) {
-                try self.node_slabs.ensureUnusedCapacity(self.allocator, 1);
-                const chunk = try self.allocator.alloc(Language, slab_chunk_len);
-                self.node_slabs.appendAssumeCapacity(chunk);
-                self.slab_cursor = 0;
-            }
-            const chunk = self.node_slabs.items[self.node_slabs.items.len - 1];
-            const ptr = &chunk[self.slab_cursor];
-            self.slab_cursor += 1;
-            return ptr;
+        inline fn originNodePtr(self: *Self, id: Id) *Language {
+            const idx = id.index();
+            return &self.node_slabs.items[idx >> slab_shift][idx & slab_mask];
         }
 
-        fn allocParentPoolSlot(self: *Self, edge: ParentEdge) Allocator.Error!u32 {
+        inline fn originNodeConstPtr(self: *const Self, id: Id) *const Language {
+            const idx = id.index();
+            return &self.node_slabs.items[idx >> slab_shift][idx & slab_mask];
+        }
+
+        inline fn ensureSlabSlot(self: *Self) Allocator.Error!*Language {
+            const idx = self.slab_len;
+            const chunk_idx = idx >> slab_shift;
+            if (chunk_idx >= self.node_slabs.items.len) {
+                try self.allocNewSlabChunk();
+            }
+            return &self.node_slabs.items[chunk_idx][idx & slab_mask];
+        }
+
+        noinline fn allocNewSlabChunk(self: *Self) Allocator.Error!void {
+            try self.node_slabs.ensureUnusedCapacity(self.allocator, 1);
+            const chunk = try self.allocator.alloc(Language, slab_chunk_len);
+            self.node_slabs.appendAssumeCapacity(chunk);
+        }
+
+        inline fn allocParentPoolSlot(self: *Self, parent_id: Id, next: u32) Allocator.Error!u32 {
             if (self.parent_free_head != invalid_edge) {
                 const idx = self.parent_free_head;
                 self.parent_free_head = self.parent_pool.items[idx].next;
-                self.parent_pool.items[idx] = .{ .edge = edge, .next = invalid_edge };
+                self.parent_pool.items[idx] = .{ .parent_id = parent_id, .next = next };
                 return idx;
             }
             const idx: u32 = @intCast(self.parent_pool.items.len);
-            try self.parent_pool.append(self.allocator, .{ .edge = edge, .next = invalid_edge });
+            try self.parent_pool.append(self.allocator, .{ .parent_id = parent_id, .next = next });
             return idx;
         }
 
@@ -312,26 +328,32 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
             self.parent_free_head = idx;
         }
 
-        fn pushParentEdge(self: *Self, child_class: *EClass, edge: ParentEdge) Allocator.Error!u32 {
-            const idx = try self.allocParentPoolSlot(edge);
-            if (child_class.parent_head == invalid_edge) {
-                child_class.parent_head = idx;
-                child_class.parent_tail = idx;
-            } else {
-                self.parent_pool.items[child_class.parent_tail].next = idx;
+        fn pushParentId(self: *Self, child_class: *EClass, parent_id: Id) Allocator.Error!void {
+            const old_head = child_class.parent_head;
+            const idx = try self.allocParentPoolSlot(parent_id, old_head);
+            child_class.parent_head = idx;
+            if (old_head == invalid_edge) {
                 child_class.parent_tail = idx;
             }
-            return idx;
         }
 
-        /// Iterates all parent class IDs referencing `eclass` (for extractors & semi-naive delta).
+        /// Iterates parent edge handles referencing `eclass` (for extractors & semi-naive delta).
         pub inline fn parentHead(self: *const Self, eclass: *const EClass) u32 {
             _ = self;
             return eclass.parent_head;
         }
 
+        /// Fast 4-byte read of parent class `Id` at pool index `idx` (avoids loading `Language`).
+        pub inline fn parentClassIdAt(self: *const Self, idx: u32) Id {
+            return self.parent_pool.items[idx].parent_id;
+        }
+
         pub inline fn parentEdgeAt(self: *const Self, idx: u32) ParentEdge {
-            return self.parent_pool.items[idx].edge;
+            const pid = self.parent_pool.items[idx].parent_id;
+            return .{
+                .node = self.originNodeConstPtr(pid).*,
+                .class_id = pid,
+            };
         }
 
         pub inline fn parentNext(self: *const Self, idx: u32) u32 {
@@ -364,11 +386,13 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
 
         /// Returns the canonical representative `Id` for `id` (non-mutating).
         pub inline fn find(self: *const Self, id: Id) Id {
+            if (!self.has_unions) return id;
             return self.unionfind.find(id);
         }
 
         /// Returns the canonical representative `Id` for `id` with single-pass path halving.
         pub inline fn findMut(self: *Self, id: Id) Id {
+            if (!self.has_unions) return id;
             return self.unionfind.findMut(id);
         }
 
@@ -389,6 +413,10 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
 
         inline fn getClassPtrCanonical(self: *Self, canon: Id) ?*EClass {
             const idx = canon.index();
+            if (!self.has_unions) {
+                if (idx >= self.class_values.items.len) return null;
+                return &self.class_values.items[idx];
+            }
             if (idx >= self.class_slots.items.len) return null;
             const slot = self.class_slots.items[idx];
             if (slot == invalid_slot) return null;
@@ -397,6 +425,10 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
 
         inline fn getClassConstPtrCanonical(self: *const Self, canon: Id) ?*const EClass {
             const idx = canon.index();
+            if (!self.has_unions) {
+                if (idx >= self.class_values.items.len) return null;
+                return &self.class_values.items[idx];
+            }
             if (idx >= self.class_slots.items.len) return null;
             const slot = self.class_slots.items[idx];
             if (slot == invalid_slot) return null;
@@ -405,6 +437,10 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
 
         /// Returns the dense slot index `0..classCount()` for a canonical class `Id`, or `null`.
         pub inline fn classSlot(self: *const Self, id: Id) ?usize {
+            if (!self.has_unions) {
+                const idx = id.index();
+                return if (idx < self.class_values.items.len) idx else null;
+            }
             const canon = self.find(id);
             const idx = canon.index();
             if (idx >= self.class_slots.items.len) return null;
@@ -414,6 +450,9 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
 
         /// Returns a const pointer to the canonical `EClass` containing `id` in O(1) (no hashing).
         pub inline fn getClass(self: *const Self, id: Id) *const EClass {
+            if (!self.has_unions) {
+                return &self.class_values.items[id.index()];
+            }
             const canon = self.find(id);
             const slot = self.class_slots.items[canon.index()];
             std.debug.assert(slot != invalid_slot);
@@ -422,10 +461,27 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
 
         /// Returns a mutable pointer to the canonical `EClass` containing `id` in O(1) (no hashing).
         pub inline fn getClassMut(self: *Self, id: Id) *EClass {
+            if (!self.has_unions) {
+                return &self.class_values.items[id.index()];
+            }
             const canon = self.findMut(id);
             const slot = self.class_slots.items[canon.index()];
             std.debug.assert(slot != invalid_slot);
             return &self.class_values.items[slot];
+        }
+
+        /// Materializes `unionfind.parents` and `class_slots` lazily on the first `union_()`.
+        noinline fn materializeUnionArrays(self: *Self) Allocator.Error!void {
+            const n = self.slab_len;
+            try self.unionfind.parents.ensureTotalCapacity(self.allocator, n);
+            try self.class_slots.ensureTotalCapacity(self.allocator, n);
+            self.unionfind.parents.items.len = n;
+            self.class_slots.items.len = n;
+            for (0..n) |i| {
+                self.unionfind.parents.items[i] = Id.fromIndex(i);
+                self.class_slots.items[i] = @intCast(i);
+            }
+            self.has_unions = true;
         }
 
         /// Returns a const pointer to the `Analysis.Data` for `id`'s e-class.
@@ -520,16 +576,18 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
         }
 
         inline fn hasNonCanonicalChild(self: *Self, node: *const Language) bool {
+            if (!self.has_unions) return false;
             for (node.children()) |c| {
-                if (self.findMut(c) != c) return true;
+                if (self.unionfind.findMut(c) != c) return true;
             }
             return false;
         }
 
         /// Canonicalizes all child `Id`s of `node` in-place.
         pub inline fn canonicalizeNode(self: *Self, node: *Language) void {
+            if (!self.has_unions) return;
             for (node.childrenMut()) |*c| {
-                c.* = self.findMut(c.*);
+                c.* = self.unionfind.findMut(c.*);
             }
         }
 
@@ -538,8 +596,10 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
         pub fn lookup(self: *const Self, enode: Language) Allocator.Error!?Id {
             if (comptime !lang_mod.hasCustomDeinit(Language)) {
                 var copy = enode;
-                for (copy.childrenMut()) |*c| {
-                    c.* = self.find(c.*);
+                if (self.has_unions) {
+                    for (copy.childrenMut()) |*c| {
+                        c.* = self.unionfind.find(c.*);
+                    }
                 }
                 if (self.hashcons.get(copy)) |existing| {
                     return self.find(existing);
@@ -548,8 +608,10 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
             } else {
                 var copy = try lang_mod.cloneNode(Language, enode, self.allocator);
                 defer lang_mod.deinitNode(Language, &copy, self.allocator);
-                for (copy.childrenMut()) |*c| {
-                    c.* = self.find(c.*);
+                if (self.has_unions) {
+                    for (copy.childrenMut()) |*c| {
+                        c.* = self.unionfind.find(c.*);
+                    }
                 }
                 if (self.hashcons.get(copy)) |existing| {
                     return self.find(existing);
@@ -569,132 +631,219 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
         /// Adds `enode` to the e-graph with automatic canonicalization and hashconsing.
         /// If an equivalent canonical node already exists, returns its existing e-class `Id`.
         /// OOM-safe: rolls back partial allocations before committing the new e-class.
-        pub fn add(self: *Self, enode: Language) Allocator.Error!Id {
-            // Fast single-probe path for plain-old-data languages (zero clone/deinit overhead!).
-            if (comptime !lang_mod.hasCustomDeinit(Language)) {
-                var node = enode;
-                const ch_mut = node.childrenMut();
-                for (ch_mut) |*c| {
-                    std.debug.assert(c.index() < self.unionfind.len());
-                    c.* = self.findMut(c.*);
-                }
-
-                // Single-probe flat Swiss-tag hashcons lookup (1 hash, 1 probe, 0 rollback on OOM!).
-                const pr = self.hashcons.probe(node);
-                if (pr.found) {
-                    return self.findMut(self.hashcons.entries[pr.slot].val);
-                }
-
-                var committed = false;
-
-                var data = try analysis_mod.callMake(Analysis, &self.analysis, self, &node);
-                errdefer if (!committed) analysis_mod.callDeinitData(Analysis, &self.analysis, &data, self.allocator);
-
-                const raw_children = node.children();
-                const unique_children_count: usize = switch (raw_children.len) {
-                    0 => 0,
-                    1 => 1,
-                    2 => if (raw_children[0] == raw_children[1]) @as(usize, 1) else @as(usize, 2),
-                    else => blk: {
-                        var cnt: usize = 0;
-                        for (raw_children, 0..) |child_id, idx| {
-                            if (!isDuplicateChild(raw_children[0..idx], child_id)) cnt += 1;
-                        }
-                        break :blk cnt;
-                    },
-                };
-
-                try self.class_ids.ensureUnusedCapacity(self.allocator, 1);
-                try self.class_values.ensureUnusedCapacity(self.allocator, 1);
+        /// Cold capacity-reservation helper called only when one of the flat buffers needs growth.
+        noinline fn reserveAddBuffers(self: *Self, unique_children_count: usize) Allocator.Error!bool {
+            try self.class_ids.ensureUnusedCapacity(self.allocator, 1);
+            try self.class_values.ensureUnusedCapacity(self.allocator, 1);
+            if (self.has_unions) {
                 try self.class_slots.ensureUnusedCapacity(self.allocator, 1);
-                const grew_hc = try self.hashcons.ensureSpace(self.allocator);
-                if (unique_children_count > 0) {
-                    try self.parent_pool.ensureUnusedCapacity(self.allocator, unique_children_count);
-                }
-                if (self.epoch_tracking) {
-                    try self.modified_log.ensureUnusedCapacity(self.allocator, 1);
-                }
+                try self.unionfind.parents.ensureUnusedCapacity(self.allocator, 1);
+            }
+            if (unique_children_count > 0) {
+                try self.parent_pool.ensureUnusedCapacity(self.allocator, unique_children_count);
+            }
+            if ((self.slab_len >> slab_shift) >= self.node_slabs.items.len) {
+                try self.allocNewSlabChunk();
+            }
+            return self.hashcons.ensureSpace(self.allocator);
+        }
 
-                const slab_slot = try self.allocSlabSlot();
-                const id = try self.unionfind.makeSet(self.allocator);
-                errdefer if (!committed) self.unionfind.popLast();
+        noinline fn addMissPod(
+            self: *Self,
+            enode: Language,
+            node: Language,
+            pr: HashconsMap.ProbeResult,
+        ) Allocator.Error!Id {
+            var committed = false;
 
-                if (self.explanations) |ex| {
-                    try ex.recordNode(self.allocator, id, enode);
-                }
-                errdefer if (!committed) {
-                    if (self.explanations) |ex| ex.popLast(self.allocator);
-                };
+            var data = try analysis_mod.callMake(Analysis, &self.analysis, self, &node);
+            errdefer if (!committed) analysis_mod.callDeinitData(Analysis, &self.analysis, &data, self.allocator);
 
-                if (self.op_index_enabled and self.op_index_built and !self.op_index_dirty) {
-                    const tag = lang_mod.opTag(Language, &node);
-                    try self.op_index.append(self.allocator, tag, id);
-                }
+            const raw_children = node.children();
+            const unique_children_count: usize = switch (raw_children.len) {
+                0 => 0,
+                1 => 1,
+                2 => if (raw_children[0] == raw_children[1]) @as(usize, 1) else @as(usize, 2),
+                else => blk: {
+                    var cnt: usize = 0;
+                    for (raw_children, 0..) |child_id, idx| {
+                        if (!isDuplicateChild(raw_children[0..idx], child_id)) cnt += 1;
+                    }
+                    break :blk cnt;
+                },
+            };
 
-                // === INFALLIBLE COMMIT PHASE ===
-                if (grew_hc) {
-                    self.hashcons.putAssumeCapacity(node, id);
-                } else {
-                    self.hashcons.insertAtSlot(pr.slot, pr.fp, node, id);
-                }
-                slab_slot.* = node;
+            const hc_cap = self.hashcons.meta.len;
+            const need_grow = self.class_ids.items.len == self.class_ids.capacity or
+                self.class_values.items.len == self.class_values.capacity or
+                (self.has_unions and (self.class_slots.items.len == self.class_slots.capacity or
+                    self.unionfind.parents.items.len == self.unionfind.parents.capacity)) or
+                self.parent_pool.items.len + unique_children_count > self.parent_pool.capacity or
+                (self.slab_len >> slab_shift) >= self.node_slabs.items.len or
+                hc_cap == 0 or (self.hashcons.len + self.hashcons.tombstones + 1) * 10 >= hc_cap * 7;
 
-                const slot: u32 = @intCast(self.class_ids.items.len);
-                self.class_ids.appendAssumeCapacity(id);
-                self.class_values.appendAssumeCapacity(.{
-                    .id = id,
-                    .nodes = .{
-                        .items = @as([*]Language, @ptrCast(slab_slot))[0..1],
-                        .capacity = 0,
-                    },
-                    .data = data,
-                });
+            const grew_hc: bool = if (need_grow)
+                try self.reserveAddBuffers(unique_children_count)
+            else
+                false;
+
+            if (self.epoch_tracking) {
+                try self.modified_log.ensureUnusedCapacity(self.allocator, 1);
+            }
+
+            const slab_idx = self.slab_len;
+            const id = Id.fromIndex(slab_idx);
+            if (self.explanations) |ex| {
+                try ex.recordNode(self.allocator, id, enode);
+            }
+            errdefer if (!committed) {
+                if (self.explanations) |ex| ex.popLast(self.allocator);
+            };
+
+            if (self.op_index_enabled and self.op_index_built and !self.op_index_dirty) {
+                const tag = lang_mod.opTag(Language, &node);
+                try self.op_index.append(self.allocator, tag, id);
+            }
+
+            // === INFALLIBLE COMMIT PHASE ===
+            const slab_slot = &self.node_slabs.items[slab_idx >> slab_shift][slab_idx & slab_mask];
+            slab_slot.* = node;
+            self.slab_len = slab_idx + 1;
+
+            if (grew_hc) {
+                self.hashcons.putAssumeCapacity(node, id);
+            } else {
+                self.hashcons.insertAtSlot(pr.slot, pr.fp, node, id);
+            }
+
+            const slot: u32 = @intCast(self.class_ids.items.len);
+            self.class_ids.appendAssumeCapacity(id);
+            self.class_values.appendAssumeCapacity(.{
+                .id = id,
+                .nodes = .{
+                    .items = @as([*]Language, @ptrCast(slab_slot))[0..1],
+                    .capacity = 0,
+                },
+                .data = data,
+            });
+            if (self.has_unions) {
+                self.unionfind.parents.appendAssumeCapacity(id);
                 self.class_slots.appendAssumeCapacity(slot);
+            }
 
-                const children = slab_slot.children();
+            // HEAD-insert ultra-compact 8-byte parent handles (sequential L1 write, 0 random tail misses!).
+            const children = slab_slot.children();
+            if (self.parent_free_head == invalid_edge) {
+                if (children.len == 2) {
+                    const c0 = children[0];
+                    const c1 = children[1];
+                    const s0: usize = if (!self.has_unions) c0.index() else self.class_slots.items[c0.index()];
+                    const cc0 = &self.class_values.items[s0];
+                    const h0 = cc0.parent_head;
+                    const p0: u32 = @intCast(self.parent_pool.items.len);
+                    self.parent_pool.appendAssumeCapacity(.{ .parent_id = id, .next = h0 });
+                    cc0.parent_head = p0;
+                    if (h0 == invalid_edge) cc0.parent_tail = p0;
+
+                    if (c1 != c0) {
+                        const s1: usize = if (!self.has_unions) c1.index() else self.class_slots.items[c1.index()];
+                        const cc1 = &self.class_values.items[s1];
+                        const h1 = cc1.parent_head;
+                        const p1: u32 = @intCast(self.parent_pool.items.len);
+                        self.parent_pool.appendAssumeCapacity(.{ .parent_id = id, .next = h1 });
+                        cc1.parent_head = p1;
+                        if (h1 == invalid_edge) cc1.parent_tail = p1;
+                    }
+                } else if (children.len == 1) {
+                    const c0 = children[0];
+                    const s0: usize = if (!self.has_unions) c0.index() else self.class_slots.items[c0.index()];
+                    const cc0 = &self.class_values.items[s0];
+                    const h0 = cc0.parent_head;
+                    const p0: u32 = @intCast(self.parent_pool.items.len);
+                    self.parent_pool.appendAssumeCapacity(.{ .parent_id = id, .next = h0 });
+                    cc0.parent_head = p0;
+                    if (h0 == invalid_edge) cc0.parent_tail = p0;
+                } else if (children.len > 2) {
+                    for (children, 0..) |child_id, idx| {
+                        if (idx > 0 and isDuplicateChild(children[0..idx], child_id)) continue;
+                        const child_slot: usize = if (!self.has_unions) child_id.index() else self.class_slots.items[child_id.index()];
+                        const child_class = &self.class_values.items[child_slot];
+                        const old_head = child_class.parent_head;
+                        const p_idx: u32 = @intCast(self.parent_pool.items.len);
+                        self.parent_pool.appendAssumeCapacity(.{ .parent_id = id, .next = old_head });
+                        child_class.parent_head = p_idx;
+                        if (old_head == invalid_edge) child_class.parent_tail = p_idx;
+                    }
+                }
+            } else {
                 for (children, 0..) |child_id, idx| {
                     if (idx > 0 and isDuplicateChild(children[0..idx], child_id)) continue;
-                    const edge = ParentEdge{ .node = node, .class_id = id };
+                    const child_slot = self.class_slots.items[child_id.index()];
+                    const child_class = &self.class_values.items[child_slot];
+                    const old_head = child_class.parent_head;
                     const pool_idx: u32 = if (self.parent_free_head != invalid_edge) blk: {
                         const p_idx = self.parent_free_head;
                         self.parent_free_head = self.parent_pool.items[p_idx].next;
-                        self.parent_pool.items[p_idx] = .{ .edge = edge, .next = invalid_edge };
+                        self.parent_pool.items[p_idx] = .{ .parent_id = id, .next = old_head };
                         break :blk p_idx;
                     } else blk: {
                         const p_idx: u32 = @intCast(self.parent_pool.items.len);
-                        self.parent_pool.appendAssumeCapacity(.{ .edge = edge, .next = invalid_edge });
+                        self.parent_pool.appendAssumeCapacity(.{ .parent_id = id, .next = old_head });
                         break :blk p_idx;
                     };
-
-                    const child_slot = self.class_slots.items[child_id.index()];
-                    const child_class = &self.class_values.items[child_slot];
-                    if (child_class.parent_head == invalid_edge) {
-                        child_class.parent_head = pool_idx;
-                        child_class.parent_tail = pool_idx;
-                    } else {
-                        self.parent_pool.items[child_class.parent_tail].next = pool_idx;
-                        child_class.parent_tail = pool_idx;
-                    }
+                    child_class.parent_head = pool_idx;
+                    if (old_head == invalid_edge) child_class.parent_tail = pool_idx;
                 }
+            }
 
-                committed = true;
-                self.total_nodes += 1;
-                self.memo_version += 1;
-                if (self.epoch_tracking) {
-                    self.modified_log.appendAssumeCapacity(id);
-                }
+            committed = true;
+            self.total_nodes += 1;
+            self.memo_version += 1;
+            if (self.epoch_tracking) {
+                self.modified_log.appendAssumeCapacity(id);
+            }
 
+            if (comptime @hasDecl(Analysis, "modify")) {
                 try analysis_mod.callModify(Analysis, &self.analysis, self, id);
                 return self.findMut(id);
             }
+            return id;
+        }
 
+        pub inline fn add(self: *Self, enode: Language) Allocator.Error!Id {
+            // Tiny inline fast path for plain-old-data languages: zero callee-saved spills on cache hits!
+            if (comptime !lang_mod.hasCustomDeinit(Language)) {
+                var node = enode;
+                if (self.has_unions) {
+                    for (node.childrenMut()) |*c| {
+                        std.debug.assert(c.index() < self.slab_len);
+                        c.* = self.unionfind.findMut(c.*);
+                    }
+                } else {
+                    for (node.children()) |c| {
+                        std.debug.assert(c.index() < self.slab_len);
+                    }
+                }
+
+                const pr = self.hashcons.probe(node);
+                if (pr.found) {
+                    return self.findMut(self.hashcons.vals[pr.slot]);
+                }
+                return self.addMissPod(enode, node, pr);
+            }
+            return self.addCustomDeinit(enode);
+        }
+
+        noinline fn addCustomDeinit(self: *Self, enode: Language) Allocator.Error!Id {
             // General OOM-safe path for heap-backed custom-deinit languages:
+            // `node_slabs[id]` owns its own cloned origin copy for parent lookups,
+            // while `eclass.nodes` owns its heap `NodeList` copy (zero aliasing/double-free!).
             var node = try lang_mod.cloneNode(Language, enode, self.allocator);
             var node_owned = true;
             errdefer if (node_owned) lang_mod.deinitNode(Language, &node, self.allocator);
 
             for (node.childrenMut()) |*c| {
-                std.debug.assert(c.index() < self.unionfind.len());
+                std.debug.assert(c.index() < self.slab_len);
                 c.* = self.findMut(c.*);
             }
 
@@ -719,7 +868,10 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
 
             try self.class_ids.ensureUnusedCapacity(self.allocator, 1);
             try self.class_values.ensureUnusedCapacity(self.allocator, 1);
-            try self.class_slots.ensureUnusedCapacity(self.allocator, 1);
+            if (self.has_unions) {
+                try self.class_slots.ensureUnusedCapacity(self.allocator, 1);
+                try self.unionfind.parents.ensureUnusedCapacity(self.allocator, 1);
+            }
             _ = try self.hashcons.ensureSpace(self.allocator);
             if (unique_children_count > 0) {
                 try self.parent_pool.ensureUnusedCapacity(self.allocator, unique_children_count);
@@ -728,9 +880,8 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
                 try self.modified_log.ensureUnusedCapacity(self.allocator, 1);
             }
 
-            const slab_slot = try self.allocSlabSlot();
-            const id = try self.unionfind.makeSet(self.allocator);
-            errdefer if (!committed) self.unionfind.popLast();
+            const slab_slot = try self.ensureSlabSlot();
+            const id = Id.fromIndex(self.slab_len);
 
             if (self.explanations) |ex| {
                 try ex.recordNode(self.allocator, id, enode);
@@ -742,71 +893,56 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
             var hc_key = try lang_mod.cloneNode(Language, node, self.allocator);
             errdefer if (!committed) lang_mod.deinitNode(Language, &hc_key, self.allocator);
 
-            var parent_clones_stack: [16]Language = undefined;
-            var parent_clones_heap: ?[]Language = null;
-            var parent_clones_len: usize = 0;
-            defer if (parent_clones_heap) |buf| self.allocator.free(buf);
-            errdefer if (!committed) {
-                const slice = if (parent_clones_heap) |buf| buf[0..parent_clones_len] else parent_clones_stack[0..parent_clones_len];
-                for (slice) |*p| lang_mod.deinitNode(Language, p, self.allocator);
-            };
+            var origin_copy = try lang_mod.cloneNode(Language, node, self.allocator);
+            errdefer if (!committed) lang_mod.deinitNode(Language, &origin_copy, self.allocator);
 
-            if (unique_children_count > parent_clones_stack.len) {
-                parent_clones_heap = try self.allocator.alloc(Language, unique_children_count);
-            }
-            const target = if (parent_clones_heap) |buf| buf else parent_clones_stack[0..];
-            for (0..unique_children_count) |k| {
-                target[k] = try lang_mod.cloneNode(Language, node, self.allocator);
-                parent_clones_len = k + 1;
-            }
+            var nl: NodeList = .{};
+            try nl.ensureTotalCapacity(self.allocator, 1);
+            errdefer if (!committed) nl.deinitHeapOnly(self.allocator);
 
             if (self.op_index_enabled and self.op_index_built and !self.op_index_dirty) {
                 const tag = lang_mod.opTag(Language, &node);
                 try self.op_index.append(self.allocator, tag, id);
             }
 
-            slab_slot.* = node;
+            // === INFALLIBLE COMMIT PHASE ===
+            slab_slot.* = origin_copy;
+            self.slab_len += 1;
+
+            nl.items = nl.items.ptr[0..1];
+            nl.items[0] = node;
             node_owned = false;
 
             const slot: u32 = @intCast(self.class_ids.items.len);
             self.class_ids.appendAssumeCapacity(id);
             self.class_values.appendAssumeCapacity(.{
                 .id = id,
-                .nodes = .{
-                    .items = @as([*]Language, @ptrCast(slab_slot))[0..1],
-                    .capacity = 0,
-                },
+                .nodes = nl,
                 .data = data,
             });
-            self.class_slots.appendAssumeCapacity(slot);
+            if (self.has_unions) {
+                self.unionfind.parents.appendAssumeCapacity(id);
+                self.class_slots.appendAssumeCapacity(slot);
+            }
             self.hashcons.putAssumeCapacity(hc_key, id);
 
             const children = slab_slot.children();
-            var clone_idx: usize = 0;
             for (children, 0..) |child_id, idx| {
                 if (isDuplicateChild(children[0..idx], child_id)) continue;
-                const src = if (parent_clones_heap) |buf| buf else parent_clones_stack[0..];
-                const p_node = src[clone_idx];
-                clone_idx += 1;
-
-                const edge = ParentEdge{ .node = p_node, .class_id = id };
+                const child_class = self.getClassPtrCanonical(child_id).?;
+                const old_head = child_class.parent_head;
                 const pool_idx: u32 = if (self.parent_free_head != invalid_edge) blk: {
                     const p_idx = self.parent_free_head;
                     self.parent_free_head = self.parent_pool.items[p_idx].next;
-                    self.parent_pool.items[p_idx] = .{ .edge = edge, .next = invalid_edge };
+                    self.parent_pool.items[p_idx] = .{ .parent_id = id, .next = old_head };
                     break :blk p_idx;
                 } else blk: {
                     const p_idx: u32 = @intCast(self.parent_pool.items.len);
-                    self.parent_pool.appendAssumeCapacity(.{ .edge = edge, .next = invalid_edge });
+                    self.parent_pool.appendAssumeCapacity(.{ .parent_id = id, .next = old_head });
                     break :blk p_idx;
                 };
-
-                const child_class = self.getClassPtrCanonical(child_id).?;
-                if (child_class.parent_head == invalid_edge) {
-                    child_class.parent_head = pool_idx;
-                    child_class.parent_tail = pool_idx;
-                } else {
-                    self.parent_pool.items[child_class.parent_tail].next = pool_idx;
+                child_class.parent_head = pool_idx;
+                if (old_head == invalid_edge) {
                     child_class.parent_tail = pool_idx;
                 }
             }
@@ -895,6 +1031,10 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
             const r2 = self.findMut(id2);
             if (r1 == r2) return false;
 
+            if (!self.has_unions) {
+                try self.materializeUnionArrays();
+            }
+
             const winner: Id = if (r1.raw() < r2.raw()) r1 else r2;
             const loser: Id = if (r1.raw() < r2.raw()) r2 else r1;
 
@@ -925,6 +1065,7 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
             const did_merge = try analysis_mod.callMerge(Analysis, &self.analysis, &winner_class.data, loser_class.data);
 
             // Infallible commit phase:
+            self.has_unions = true;
             self.unionfind.unionTo(loser, winner);
             if (self.explanations) |ex| {
                 ex.recordUnion(id1, id2, justification);
@@ -936,7 +1077,7 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
             winner_class.nodes.appendSliceAssumeCapacity(loser_class.nodes.items);
             loser_class.nodes.deinitHeapOnly(self.allocator);
 
-            // O(1) linked-list splice of parent edges (zero copies, zero allocations!).
+            // O(1) linked-list splice of 8-byte parent handles (zero copies, zero allocations!).
             if (loser_class.parent_head != invalid_edge) {
                 if (winner_class.parent_head == invalid_edge) {
                     winner_class.parent_head = loser_class.parent_head;
@@ -981,7 +1122,7 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
         }
 
         fn nextStamp(self: *Self) Allocator.Error!u32 {
-            const needed = self.unionfind.len();
+            const needed = self.slab_len;
             if (self.scratch_stamp.items.len < needed) {
                 const old_len = self.scratch_stamp.items.len;
                 try self.scratch_stamp.resize(self.allocator, needed);
@@ -1066,15 +1207,15 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
                     const eclass = self.getClassPtrCanonical(cid) orelse continue;
                     var cur = eclass.parent_head;
                     while (cur != invalid_edge) {
-                        const edge = &self.parent_pool.items[cur].edge;
-                        if (self.hasNonCanonicalChild(&edge.node)) {
-                            if (self.hashcons.fetchRemove(edge.node)) |removed| {
+                        const pid = self.parent_pool.items[cur].parent_id;
+                        const p_node = self.originNodePtr(pid);
+                        if (self.hasNonCanonicalChild(p_node)) {
+                            if (self.hashcons.fetchRemove(p_node.*)) |removed| {
                                 var old_key = removed.key;
                                 lang_mod.deinitNode(Language, &old_key, self.allocator);
                             }
-                            self.canonicalizeNode(&edge.node);
+                            self.canonicalizeNode(p_node);
                         }
-                        edge.class_id = self.findMut(edge.class_id);
                         cur = self.parent_pool.items[cur].next;
                     }
                 }
@@ -1097,10 +1238,34 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
 
                 for (self.scratch_worklist.items) |cid| {
                     const eclass = self.getClassPtrCanonical(cid) orelse continue;
-                    self.scratch_node_dedup.clearRetainingCapacity();
-                    try self.scratch_node_dedup.ensureTotalCapacity(self.allocator, eclass.nodes.items.len);
-
                     const old_len = eclass.nodes.items.len;
+
+                    // Fast path for singleton e-classes: zero NodeDedupMap hashing/probing!
+                    if (old_len == 1) {
+                        const node = &eclass.nodes.items[0];
+                        if (self.hasNonCanonicalChild(node)) {
+                            if (self.hashcons.fetchRemove(node.*)) |removed| {
+                                var old_key = removed.key;
+                                lang_mod.deinitNode(Language, &old_key, self.allocator);
+                            }
+                            self.canonicalizeNode(node);
+                        }
+                        if (self.hashcons.getPtr(node.*)) |hc_val| {
+                            hc_val.* = cid;
+                        } else {
+                            var hc_key = try lang_mod.cloneNode(Language, node.*, self.allocator);
+                            errdefer lang_mod.deinitNode(Language, &hc_key, self.allocator);
+                            try self.hashcons.put(self.allocator, hc_key, cid);
+                        }
+                        if (self.epoch_tracking) {
+                            try self.modified_log.append(self.allocator, cid);
+                        }
+                        continue;
+                    }
+
+                    self.scratch_node_dedup.clearRetainingCapacity();
+                    try self.scratch_node_dedup.ensureTotalCapacity(self.allocator, old_len);
+
                     var write_idx: usize = 0;
                     for (eclass.nodes.items) |*node| {
                         if (self.hasNonCanonicalChild(node)) {
@@ -1153,71 +1318,57 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
                 var rem = cur;
                 while (rem != invalid_edge) {
                     const nxt = self.parent_pool.items[rem].next;
-                    if (comptime lang_mod.hasCustomDeinit(Language)) {
-                        lang_mod.deinitNode(Language, &self.parent_pool.items[rem].edge.node, self.allocator);
-                    }
                     self.freeParentPoolSlot(rem);
                     rem = nxt;
                 }
             }
 
             self.scratch_parent_dedup.clearRetainingCapacity();
-            errdefer {
-                if (comptime lang_mod.hasCustomDeinit(Language)) {
-                    for (self.scratch_parent_dedup.keys()) |*k| {
-                        lang_mod.deinitNode(Language, k, self.allocator);
-                    }
-                }
-                self.scratch_parent_dedup.clearRetainingCapacity();
-            }
+            defer self.scratch_parent_dedup.clearRetainingCapacity();
 
             while (cur != invalid_edge) {
                 const slot_idx = cur;
                 const next = self.parent_pool.items[slot_idx].next;
-                const edge = self.parent_pool.items[slot_idx].edge;
+                const pid = self.parent_pool.items[slot_idx].parent_id;
                 cur = next;
                 self.freeParentPoolSlot(slot_idx);
 
-                var p_node = edge.node;
-                var p_node_owned = true;
-                errdefer if (p_node_owned) lang_mod.deinitNode(Language, &p_node, self.allocator);
-
-                const children_changed = self.hasNonCanonicalChild(&p_node);
+                const p_node_ptr = self.originNodePtr(pid);
+                const children_changed = self.hasNonCanonicalChild(p_node_ptr);
                 if (children_changed) {
-                    if (self.hashcons.fetchRemove(p_node)) |removed| {
+                    if (self.hashcons.fetchRemove(p_node_ptr.*)) |removed| {
                         var old_key = removed.key;
                         lang_mod.deinitNode(Language, &old_key, self.allocator);
                     }
-                    self.canonicalizeNode(&p_node);
+                    self.canonicalizeNode(p_node_ptr);
                 }
 
-                var p_class = self.findMut(edge.class_id);
+                const p_node = p_node_ptr.*;
+                var p_class = self.findMut(pid);
                 if (children_changed) {
                     try self.dirty_classes.append(self.allocator, p_class);
                 }
 
+                // Store originating `pid` (NOT canonical class) in `scratch_parent_dedup` value
+                // so surviving unique parents keep their exact `originNodePtr(pid)` handle!
                 const gop = try self.scratch_parent_dedup.getOrPut(self.allocator, p_node);
                 if (gop.found_existing) {
-                    const prev_class = self.findMut(gop.value_ptr.*);
+                    const prev_pid = gop.value_ptr.*;
+                    const prev_class = self.findMut(prev_pid);
                     if (try self.unionWithJustification(p_class, prev_class, .congruence)) {
                         merges += 1;
                     }
                     p_class = self.findMut(p_class);
-                    gop.value_ptr.* = p_class;
 
-                    if (self.hashcons.getPtr(gop.key_ptr.*)) |hc_val| {
+                    if (self.hashcons.getPtr(p_node)) |hc_val| {
                         hc_val.* = p_class;
                     } else {
-                        var hc_key = try lang_mod.cloneNode(Language, gop.key_ptr.*, self.allocator);
+                        var hc_key = try lang_mod.cloneNode(Language, p_node, self.allocator);
                         errdefer lang_mod.deinitNode(Language, &hc_key, self.allocator);
                         try self.hashcons.put(self.allocator, hc_key, p_class);
                     }
-
-                    lang_mod.deinitNode(Language, &p_node, self.allocator);
-                    p_node_owned = false;
                 } else {
-                    p_node_owned = false; // owned by `scratch_parent_dedup` key
-                    gop.value_ptr.* = p_class;
+                    gop.value_ptr.* = pid;
 
                     if (self.hashcons.getPtr(p_node)) |hc_val| {
                         const hc_canon = self.findMut(hc_val.*);
@@ -1226,7 +1377,6 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
                                 merges += 1;
                             }
                             p_class = self.findMut(p_class);
-                            gop.value_ptr.* = p_class;
                             if (self.hashcons.getPtr(p_node)) |hc_val2| {
                                 hc_val2.* = p_class;
                             }
@@ -1241,19 +1391,12 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
                 }
             }
 
-            // Re-attach surviving unique parent edges (recycling freed pool slots -> zero allocs!).
+            // Re-attach surviving unique parent handles (recycling freed pool slots -> zero allocs!).
             const final_canon = self.findMut(eclass_id);
             const target_class = self.getClassPtrCanonical(final_canon).?;
-            const np_keys = self.scratch_parent_dedup.keys();
-            const np_vals = self.scratch_parent_dedup.values();
-            // Ensure pool has enough slots before moving ownership (guaranteed since we freed >= count slots).
-            for (np_keys, np_vals) |k, v| {
-                _ = try self.pushParentEdge(target_class, .{
-                    .node = k,
-                    .class_id = self.findMut(v),
-                });
+            for (self.scratch_parent_dedup.values()) |surviving_pid| {
+                try self.pushParentId(target_class, surviving_pid);
             }
-            self.scratch_parent_dedup.clearRetainingCapacity();
 
             return merges;
         }
@@ -1264,22 +1407,21 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
             const canon = self.findMut(eclass_id);
             const eclass = self.getClassPtrCanonical(canon) orelse return;
 
-            // Snapshot parent edges into reusable scratch buffer (zero allocs after warmup).
             const base_idx = self.scratch_analysis_parents.items.len;
             defer self.scratch_analysis_parents.shrinkRetainingCapacity(base_idx);
             var cur = eclass.parent_head;
             while (cur != invalid_edge) {
-                try self.scratch_analysis_parents.append(self.allocator, self.parent_pool.items[cur].edge);
+                try self.scratch_analysis_parents.append(self.allocator, self.parent_pool.items[cur].parent_id);
                 cur = self.parent_pool.items[cur].next;
             }
 
             var si: usize = base_idx;
             const end_idx = self.scratch_analysis_parents.items.len;
             while (si < end_idx) : (si += 1) {
-                const edge = self.scratch_analysis_parents.items[si];
-                const p_id = self.findMut(edge.class_id);
+                const pid = self.scratch_analysis_parents.items[si];
+                const p_id = self.findMut(pid);
 
-                var tmp_node = try lang_mod.cloneNode(Language, edge.node, self.allocator);
+                var tmp_node = try lang_mod.cloneNode(Language, self.originNodeConstPtr(pid).*, self.allocator);
                 defer lang_mod.deinitNode(Language, &tmp_node, self.allocator);
                 self.canonicalizeNode(&tmp_node);
 
@@ -1308,7 +1450,8 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
             for (self.class_ids.items, self.class_values.items, 0..) |cid, eclass, slot| {
                 if (self.find(cid) != cid) return error.NonCanonicalClassKey;
                 if (eclass.id != cid) return error.MismatchedClassId;
-                if (self.class_slots.items[cid.index()] != slot) return error.MismatchedClassSlot;
+                const expected_slot: usize = if (self.has_unions) self.class_slots.items[cid.index()] else cid.index();
+                if (expected_slot != slot) return error.MismatchedClassSlot;
 
                 seen.clearRetainingCapacity();
                 for (eclass.nodes.items) |node| {
@@ -1326,14 +1469,14 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
 
                 var cur = eclass.parent_head;
                 while (cur != invalid_edge) {
-                    const edge = self.parent_pool.items[cur].edge;
-                    var copy = try lang_mod.cloneNode(Language, edge.node, self.allocator);
+                    const pid = self.parent_pool.items[cur].parent_id;
+                    var copy = try lang_mod.cloneNode(Language, self.originNodeConstPtr(pid).*, self.allocator);
                     defer lang_mod.deinitNode(Language, &copy, self.allocator);
                     for (copy.childrenMut()) |*c| {
                         c.* = self.find(c.*);
                     }
                     const hc_id = self.hashcons.get(copy) orelse return error.DanglingParentEdge;
-                    if (self.find(hc_id) != self.find(edge.class_id)) return error.MismatchedParentEdge;
+                    if (self.find(hc_id) != self.find(pid)) return error.MismatchedParentEdge;
                     cur = self.parent_pool.items[cur].next;
                 }
             }

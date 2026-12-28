@@ -11,6 +11,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const id_mod = @import("id.zig");
 const lang_mod = @import("language.zig");
+const ParallelPool = @import("parallel.zig").ParallelPool;
 
 pub const Value = u32;
 pub const RowId = u32;
@@ -993,7 +994,28 @@ pub const Database = struct {
         comptime callback: fn (@TypeOf(ctx), []const Value) Allocator.Error!void,
     ) Allocator.Error!void {
         _ = self.query_arena.reset(.retain_capacity);
-        try self.queryFreeJoinWithArena(self.query_arena.allocator(), q, ctx, callback);
+        try self.queryFreeJoinWithArena(self.query_arena.allocator(), q, ctx, callback, null);
+    }
+
+    /// Executes a conjunctive `Query` via multi-threaded partitioned Worst-Case
+    /// Optimal Free-Join across `num_threads` workers (spawning zero threads when
+    /// `num_threads <= 1`). Emits results in **exact deterministic ascending order**
+    /// identical to single-threaded `queryFreeJoin`.
+    pub fn queryFreeJoinParallel(
+        self: *Database,
+        q: Query,
+        num_threads: usize,
+        ctx: anytype,
+        comptime callback: fn (@TypeOf(ctx), []const Value) Allocator.Error!void,
+    ) !void {
+        _ = self.query_arena.reset(.retain_capacity);
+        if (num_threads <= 1) {
+            try self.queryFreeJoinWithArena(self.query_arena.allocator(), q, ctx, callback, null);
+            return;
+        }
+        const pool = try ParallelPool.init(self.allocator, num_threads);
+        defer pool.deinit();
+        try self.queryFreeJoinWithArena(self.query_arena.allocator(), q, ctx, callback, pool);
     }
 
     fn queryFreeJoinWithArena(
@@ -1002,6 +1024,7 @@ pub const Database = struct {
         q: Query,
         ctx: anytype,
         comptime callback: fn (@TypeOf(ctx), []const Value) Allocator.Error!void,
+        pool: ?*ParallelPool,
     ) Allocator.Error!void {
         const n_atoms = q.atoms.len;
         if (n_atoms == 0) return;
@@ -1376,6 +1399,350 @@ pub const Database = struct {
             }
         };
 
+        // Parallel partitioned depth-0 FreeJoin when pool is active and root keys warrant parallelism.
+        if (pool) |p| {
+            if (p.num_workers > 1 and num_vars > 0) {
+                const part0 = atoms_at_depth[0].items;
+                var drv_idx: usize = 0;
+                var min_span: u32 = std.math.maxInt(u32);
+                var lo0_arr: [max_arity]u32 = undefined;
+                var hi0_arr: [max_arity]u32 = undefined;
+
+                for (part0, 0..) |ai, idx| {
+                    const pl = &plans[ai];
+                    const lv = pl.depth_to_level[0];
+                    const lo = pl.trie.offsets[lv][0];
+                    const hi = pl.trie.offsets[lv][1];
+                    lo0_arr[idx] = lo;
+                    hi0_arr[idx] = hi;
+                    const sp = hi - lo;
+                    if (sp == 0) return;
+                    if (sp < min_span) {
+                        min_span = sp;
+                        drv_idx = idx;
+                    }
+                }
+
+                var total_leaf_est: usize = 0;
+                for (plans) |pl| {
+                    if (!pl.use_key_probe and pl.trie.depth > 0) {
+                        total_leaf_est += pl.trie.keys[pl.trie.depth - 1].len;
+                    }
+                }
+                if (min_span >= 32 and total_leaf_est >= 4096) {
+                    const drv_ai = part0[drv_idx];
+                    const drv_plan = &plans[drv_ai];
+                    const drv_lv = drv_plan.depth_to_level[0];
+                    const drv_lo = lo0_arr[drv_idx];
+                    const drv_keys = drv_plan.trie.keys[drv_lv][drv_lo..hi0_arr[drv_idx]];
+
+                    const num_chunks: usize = @min(drv_keys.len, p.num_workers * 2);
+                    const ChunkOut = struct {
+                        rows: std.ArrayList(Value) = .empty,
+                        err: ?Allocator.Error = null,
+                    };
+                    const chunk_outs = try self.allocator.alloc(ChunkOut, num_chunks);
+                    for (chunk_outs) |*co| co.* = .{};
+                    defer {
+                        for (chunk_outs) |*co| co.rows.deinit(self.allocator);
+                        self.allocator.free(chunk_outs);
+                    }
+
+                    const CollectCtx = struct {
+                        alloc: Allocator,
+                        out: *std.ArrayList(Value),
+                    };
+                    const collectCb = struct {
+                        fn cb(cc: *CollectCtx, b: []const Value) Allocator.Error!void {
+                            try cc.out.appendSlice(cc.alloc, b);
+                        }
+                    }.cb;
+
+                    const ParExec = struct {
+                        db: *const Database,
+                        q: Query,
+                        plans: []const AtomPlan,
+                        var_order: *const [max_vars]u8,
+                        num_vars: usize,
+                        max_var_idx: usize,
+                        atoms_at_depth: *const [max_vars]std.ArrayList(u16),
+                        probes_at_depth: *const [max_vars]std.ArrayList(u16),
+                        filters_at_depth: *const [max_vars]std.ArrayList(Filter),
+                        part0: []const u16,
+                        drv_idx: usize,
+                        drv_ai: u16,
+                        drv_lo: u32,
+                        drv_keys: []const Value,
+                        lo0_arr: [max_arity]u32,
+                        hi0_arr: [max_arity]u32,
+                        n_atoms: usize,
+                        num_chunks: usize,
+                        chunk_outs: []ChunkOut,
+                        next_chunk: std.atomic.Value(usize),
+
+                        fn worker(raw_ctx: *anyopaque, _: usize, _: usize) void {
+                            const pe: *@This() = @ptrCast(@alignCast(raw_ctx));
+                            var local_bindings: [max_vars]Value = [_]Value{0} ** max_vars;
+                            var local_cursors_buf: [max_arity]u32 = [_]u32{0} ** max_arity;
+                            const local_cursors = local_cursors_buf[0..pe.n_atoms];
+                            const v0 = pe.var_order[0];
+
+                            const LocalSubExec = struct {
+                                db: *const Database,
+                                q: Query,
+                                plans: []const AtomPlan,
+                                var_order: *const [max_vars]u8,
+                                num_vars: usize,
+                                max_var_idx: usize,
+                                atoms_at_depth: *const [max_vars]std.ArrayList(u16),
+                                probes_at_depth: *const [max_vars]std.ArrayList(u16),
+                                filters_at_depth: *const [max_vars]std.ArrayList(Filter),
+                                bindings: *[max_vars]Value,
+                                cursors: []u32,
+                                ctx: *CollectCtx,
+
+                                inline fn checkFiltersAndProbes(ex: *const @This(), depth: usize) bool {
+                                    for (ex.filters_at_depth[depth].items) |f| {
+                                        const a = ex.bindings[f.lhs_var];
+                                        const b = ex.bindings[f.rhs_var];
+                                        const pass = switch (f.op) {
+                                            .eq => a == b,
+                                            .neq => a != b,
+                                            .lt => a < b,
+                                            .le => a <= b,
+                                        };
+                                        if (!pass) return false;
+                                    }
+                                    for (ex.probes_at_depth[depth].items) |ai| {
+                                        const atom = ex.q.atoms[ai];
+                                        const rel = ex.db.getTable(atom.table);
+                                        var key_buf: [max_arity]Value = undefined;
+                                        for (atom.terms, 0..) |t, ci| {
+                                            key_buf[ci] = switch (t) {
+                                                .variable => |v| ex.bindings[v],
+                                                .constant => |cv| cv,
+                                            };
+                                        }
+                                        if (rel.lookupKey(key_buf[0..rel.spec.n_keys]) == null) return false;
+                                    }
+                                    return true;
+                                }
+
+                                fn run(ex: *@This(), depth: usize) Allocator.Error!void {
+                                    if (depth == ex.num_vars) {
+                                        try collectCb(ex.ctx, ex.bindings[0..ex.max_var_idx]);
+                                        return;
+                                    }
+                                    const v = ex.var_order[depth];
+                                    const part = ex.atoms_at_depth[depth].items;
+                                    if (part.len == 1) {
+                                        const ai = part[0];
+                                        const plan = &ex.plans[ai];
+                                        const lv = plan.depth_to_level[depth];
+                                        const pb = ex.cursors[ai];
+                                        const lo = plan.trie.offsets[lv][pb];
+                                        const hi = plan.trie.offsets[lv][pb + 1];
+                                        const ks = plan.trie.keys[lv][lo..hi];
+                                        for (ks, lo..) |k, cb_idx| {
+                                            ex.bindings[v] = k;
+                                            if (!ex.checkFiltersAndProbes(depth)) continue;
+                                            ex.cursors[ai] = @intCast(cb_idx);
+                                            try ex.run(depth + 1);
+                                        }
+                                        ex.cursors[ai] = pb;
+                                        return;
+                                    }
+                                    if (part.len == 2) {
+                                        const a0 = part[0];
+                                        const a1 = part[1];
+                                        const p0 = &ex.plans[a0];
+                                        const p1 = &ex.plans[a1];
+                                        const lv0 = p0.depth_to_level[depth];
+                                        const lv1 = p1.depth_to_level[depth];
+                                        const pb0 = ex.cursors[a0];
+                                        const pb1 = ex.cursors[a1];
+                                        const lo0 = p0.trie.offsets[lv0][pb0];
+                                        const hi0 = p0.trie.offsets[lv0][pb0 + 1];
+                                        const lo1 = p1.trie.offsets[lv1][pb1];
+                                        const hi1 = p1.trie.offsets[lv1][pb1 + 1];
+                                        const k0 = p0.trie.keys[lv0][lo0..hi0];
+                                        const k1 = p1.trie.keys[lv1][lo1..hi1];
+                                        if (k0.len == 0 or k1.len == 0) return;
+                                        if (k0.len * 4 >= k1.len and k1.len * 4 >= k0.len) {
+                                            var idx0: usize = 0;
+                                            var idx1: usize = 0;
+                                            while (idx0 < k0.len and idx1 < k1.len) {
+                                                const v0_val = k0[idx0];
+                                                const v1_val = k1[idx1];
+                                                if (v0_val == v1_val) {
+                                                    ex.bindings[v] = v0_val;
+                                                    if (ex.checkFiltersAndProbes(depth)) {
+                                                        ex.cursors[a0] = @intCast(lo0 + idx0);
+                                                        ex.cursors[a1] = @intCast(lo1 + idx1);
+                                                        try ex.run(depth + 1);
+                                                    }
+                                                    idx0 += 1;
+                                                    idx1 += 1;
+                                                } else if (v0_val < v1_val) {
+                                                    idx0 += 1;
+                                                } else {
+                                                    idx1 += 1;
+                                                }
+                                            }
+                                            ex.cursors[a0] = pb0;
+                                            ex.cursors[a1] = pb1;
+                                            return;
+                                        }
+                                    }
+
+                                    var saved_c: [max_arity]u32 = undefined;
+                                    var lo_a: [max_arity]u32 = undefined;
+                                    var hi_a: [max_arity]u32 = undefined;
+                                    var d_idx: usize = 0;
+                                    var m_len: u32 = std.math.maxInt(u32);
+                                    for (part, 0..) |ai, idx| {
+                                        const plan = &ex.plans[ai];
+                                        const lv = plan.depth_to_level[depth];
+                                        const pb = ex.cursors[ai];
+                                        saved_c[idx] = pb;
+                                        const lo = plan.trie.offsets[lv][pb];
+                                        const hi = plan.trie.offsets[lv][pb + 1];
+                                        lo_a[idx] = lo;
+                                        hi_a[idx] = hi;
+                                        const sp = hi - lo;
+                                        if (sp == 0) return;
+                                        if (sp < m_len) {
+                                            m_len = sp;
+                                            d_idx = idx;
+                                        }
+                                    }
+                                    const da = part[d_idx];
+                                    const dp = &ex.plans[da];
+                                    const dlv = dp.depth_to_level[depth];
+                                    const dlo = lo_a[d_idx];
+                                    const dks = dp.trie.keys[dlv][dlo..hi_a[d_idx]];
+                                    for (dks, dlo..) |k, d_child| {
+                                        var ok = true;
+                                        ex.cursors[da] = @intCast(d_child);
+                                        for (part, 0..) |ai, idx| {
+                                            if (idx == d_idx) continue;
+                                            const plan = &ex.plans[ai];
+                                            const lv = plan.depth_to_level[depth];
+                                            const sl = plan.trie.keys[lv][lo_a[idx]..hi_a[idx]];
+                                            if (sortedFind(sl, k)) |pos| {
+                                                ex.cursors[ai] = @intCast(lo_a[idx] + pos);
+                                            } else {
+                                                ok = false;
+                                                break;
+                                            }
+                                        }
+                                        if (ok) {
+                                            ex.bindings[v] = k;
+                                            if (ex.checkFiltersAndProbes(depth)) {
+                                                try ex.run(depth + 1);
+                                            }
+                                        }
+                                    }
+                                    for (part, 0..) |ai, idx| ex.cursors[ai] = saved_c[idx];
+                                }
+                            };
+
+                            while (true) {
+                                const cid = pe.next_chunk.fetchAdd(1, .monotonic);
+                                if (cid >= pe.num_chunks) break;
+
+                                const start = (cid * pe.drv_keys.len) / pe.num_chunks;
+                                const end = ((cid + 1) * pe.drv_keys.len) / pe.num_chunks;
+                                if (start >= end) continue;
+
+                                var cctx = CollectCtx{
+                                    .alloc = pe.db.allocator,
+                                    .out = &pe.chunk_outs[cid].rows,
+                                };
+                                var sub = LocalSubExec{
+                                    .db = pe.db,
+                                    .q = pe.q,
+                                    .plans = pe.plans,
+                                    .var_order = pe.var_order,
+                                    .num_vars = pe.num_vars,
+                                    .max_var_idx = pe.max_var_idx,
+                                    .atoms_at_depth = pe.atoms_at_depth,
+                                    .probes_at_depth = pe.probes_at_depth,
+                                    .filters_at_depth = pe.filters_at_depth,
+                                    .bindings = &local_bindings,
+                                    .cursors = local_cursors,
+                                    .ctx = &cctx,
+                                };
+
+                                for (start..end) |ki| {
+                                    const k = pe.drv_keys[ki];
+                                    @memset(local_cursors, 0);
+                                    local_cursors[pe.drv_ai] = @intCast(pe.drv_lo + ki);
+                                    var matched_all = true;
+                                    for (pe.part0, 0..) |ai, idx| {
+                                        if (idx == pe.drv_idx) continue;
+                                        const pl = &pe.plans[ai];
+                                        const lv = pl.depth_to_level[0];
+                                        const sl = pl.trie.keys[lv][pe.lo0_arr[idx]..pe.hi0_arr[idx]];
+                                        if (sortedFind(sl, k)) |pos| {
+                                            local_cursors[ai] = @intCast(pe.lo0_arr[idx] + pos);
+                                        } else {
+                                            matched_all = false;
+                                            break;
+                                        }
+                                    }
+                                    if (!matched_all) continue;
+                                    local_bindings[v0] = k;
+                                    if (!sub.checkFiltersAndProbes(0)) continue;
+                                    sub.run(1) catch |e| {
+                                        pe.chunk_outs[cid].err = e;
+                                        return;
+                                    };
+                                }
+                            }
+                        }
+                    };
+
+                    var par = ParExec{
+                        .db = self,
+                        .q = q,
+                        .plans = plans,
+                        .var_order = &var_order,
+                        .num_vars = num_vars,
+                        .max_var_idx = max_var_idx,
+                        .atoms_at_depth = &atoms_at_depth,
+                        .probes_at_depth = &probes_at_depth,
+                        .filters_at_depth = &filters_at_depth,
+                        .part0 = part0,
+                        .drv_idx = drv_idx,
+                        .drv_ai = drv_ai,
+                        .drv_lo = drv_lo,
+                        .drv_keys = drv_keys,
+                        .lo0_arr = lo0_arr,
+                        .hi0_arr = hi0_arr,
+                        .n_atoms = n_atoms,
+                        .num_chunks = num_chunks,
+                        .chunk_outs = chunk_outs,
+                        .next_chunk = std.atomic.Value(usize).init(0),
+                    };
+
+                    p.dispatch(&par, ParExec.worker);
+
+                    for (chunk_outs) |*co| {
+                        if (co.err) |e| return e;
+                    }
+                    // Deterministic ascending merge across chunks 0..num_chunks!
+                    for (chunk_outs) |*co| {
+                        var off: usize = 0;
+                        while (off < co.rows.items.len) : (off += max_var_idx) {
+                            try callback(ctx, co.rows.items[off .. off + max_var_idx]);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+
         var executor = Executor{
             .db = self,
             .q = q,
@@ -1399,6 +1766,32 @@ pub const Database = struct {
         self: *Database,
         rules: []const RelationalRule,
         max_iters: usize,
+    ) Allocator.Error!RunStats {
+        return self.runRulesWithPool(rules, max_iters, null);
+    }
+
+    /// Multi-threaded semi-naive fixpoint evaluation across `num_threads` workers.
+    /// Spawns ONE reusable `ParallelPool` for all iterations and merges staged
+    /// results deterministically (bit-for-bit identical to single-threaded `runRules`).
+    pub fn runRulesParallel(
+        self: *Database,
+        rules: []const RelationalRule,
+        max_iters: usize,
+        num_threads: usize,
+    ) !RunStats {
+        if (num_threads <= 1) {
+            return self.runRulesWithPool(rules, max_iters, null);
+        }
+        const pool = try ParallelPool.init(self.allocator, num_threads);
+        defer pool.deinit();
+        return self.runRulesWithPool(rules, max_iters, pool);
+    }
+
+    fn runRulesWithPool(
+        self: *Database,
+        rules: []const RelationalRule,
+        max_iters: usize,
+        pool: ?*ParallelPool,
     ) Allocator.Error!RunStats {
         var stats = RunStats{};
         _ = try self.rebuild();
@@ -1498,7 +1891,8 @@ pub const Database = struct {
                         .atoms = atom_buf[0..m],
                         .filters = rule.query.filters,
                     };
-                    try self.queryFreeJoin(subq, &stage_ctx, stageCallback);
+                    _ = self.query_arena.reset(.retain_capacity);
+                    try self.queryFreeJoinWithArena(self.query_arena.allocator(), subq, &stage_ctx, stageCallback, pool);
                 }
             }
 

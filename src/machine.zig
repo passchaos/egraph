@@ -85,9 +85,15 @@ pub fn CompiledProgram(comptime Language: type) type {
             const n = pat.nodes.len;
             std.debug.assert(n > 0);
 
-            // Compute depths (top-down from root) for sound semi-naive delta expansion.
-            var depths = try allocator.alloc(u16, n);
-            defer allocator.free(depths);
+            // Stack-allocated compiler scratch buffers for patterns <= 32 nodes (zero temp heap allocs!).
+            var stack_depths: [32]u16 = undefined;
+            var heap_depths: ?[]u16 = null;
+            defer if (heap_depths) |h| allocator.free(h);
+            const depths: []u16 = if (n <= 32) stack_depths[0..n] else blk: {
+                const h = try allocator.alloc(u16, n);
+                heap_depths = h;
+                break :blk h;
+            };
             @memset(depths, 0);
 
             var non_var_depth: u16 = 0;
@@ -109,13 +115,32 @@ pub fn CompiledProgram(comptime Language: type) type {
                 }
             }
 
-            // Compute per-node variable bitmasks (up to 64 vars tracked inline) and subtree sizes.
-            var var_masks = try allocator.alloc(u64, n);
-            defer allocator.free(var_masks);
-            var has_high_var = try allocator.alloc(bool, n);
-            defer allocator.free(has_high_var);
-            var subtree_size = try allocator.alloc(u32, n);
-            defer allocator.free(subtree_size);
+            var stack_masks: [32]u64 = undefined;
+            var heap_masks: ?[]u64 = null;
+            defer if (heap_masks) |h| allocator.free(h);
+            const var_masks: []u64 = if (n <= 32) stack_masks[0..n] else blk: {
+                const h = try allocator.alloc(u64, n);
+                heap_masks = h;
+                break :blk h;
+            };
+
+            var stack_high: [32]bool = undefined;
+            var heap_high: ?[]bool = null;
+            defer if (heap_high) |h| allocator.free(h);
+            const has_high_var: []bool = if (n <= 32) stack_high[0..n] else blk: {
+                const h = try allocator.alloc(bool, n);
+                heap_high = h;
+                break :blk h;
+            };
+
+            var stack_sizes: [32]u32 = undefined;
+            var heap_sizes: ?[]u32 = null;
+            defer if (heap_sizes) |h| allocator.free(h);
+            const subtree_size: []u32 = if (n <= 32) stack_sizes[0..n] else blk: {
+                const h = try allocator.alloc(u32, n);
+                heap_sizes = h;
+                break :blk h;
+            };
 
             for (pat.nodes, 0..) |pnode, idx| {
                 switch (pnode) {
@@ -584,6 +609,7 @@ pub fn CompiledProgram(comptime Language: type) type {
                 return;
             }
 
+            // Fast path 1: Single `bind` (e.g., `(+ ?a ?b)`, `(* ?a ?b)`).
             if (self.instructions.len == 1 and self.instructions[0] == .bind) {
                 const b = &self.instructions[0].bind;
                 const eclass = egraph.getClass(canon);
@@ -600,6 +626,73 @@ pub fn CompiledProgram(comptime Language: type) type {
                     var subst = try self.materializeSubst(allocator, regs);
                     errdefer subst.deinit(allocator);
                     try out_matches.append(allocator, .{ .root_id = canon, .subst = subst });
+                }
+                return;
+            }
+
+            // Fast path 2: `bind` + hoisted ground-constant `lookup` (e.g., `(* ?a 1)`, `(+ ?a 0)`, `(* ?a 2)`).
+            if (self.instructions.len == 2 and
+                self.instructions[0] == .bind and
+                self.instructions[1] == .lookup and
+                const_cache.len > 1 and
+                const_cache[1].isValid())
+            {
+                const b = &self.instructions[0].bind;
+                const lk = self.instructions[1].lookup;
+                const expected_id = const_cache[1];
+                const eclass = egraph.getClass(canon);
+                for (eclass.nodes.items) |*enode| {
+                    if (limit) |lim| {
+                        if (out_matches.items.len >= lim) return;
+                    }
+                    if (lang_mod.opTag(Language, enode) != b.op_tag) continue;
+                    if (!lang_mod.matchesNode(Language, b.node, enode.*)) continue;
+                    const ch = enode.children();
+                    const check_idx = lk.target_reg - b.out_reg;
+                    if (egraph.find(ch[check_idx]) != expected_id) continue;
+                    for (ch, 0..) |c, ci| {
+                        regs[b.out_reg + ci] = egraph.find(c);
+                    }
+                    var subst = try self.materializeSubst(allocator, regs);
+                    errdefer subst.deinit(allocator);
+                    try out_matches.append(allocator, .{ .root_id = canon, .subst = subst });
+                }
+                return;
+            }
+
+            // Fast path 3: 2-level nested `bind` + `bind` (e.g., associativity, distributivity, mul-div-assoc).
+            if (self.instructions.len == 2 and
+                self.instructions[0] == .bind and
+                self.instructions[1] == .bind)
+            {
+                const b0 = &self.instructions[0].bind;
+                const b1 = &self.instructions[1].bind;
+                const eclass0 = egraph.getClass(canon);
+                for (eclass0.nodes.items) |*en0| {
+                    if (limit) |lim| {
+                        if (out_matches.items.len >= lim) return;
+                    }
+                    if (lang_mod.opTag(Language, en0) != b0.op_tag) continue;
+                    if (!lang_mod.matchesNode(Language, b0.node, en0.*)) continue;
+                    const ch0 = en0.children();
+                    for (ch0, 0..) |c, ci| {
+                        regs[b0.out_reg + ci] = egraph.find(c);
+                    }
+                    const eclass1 = egraph.getClass(regs[b1.src_reg]);
+                    for (eclass1.nodes.items) |*en1| {
+                        if (limit) |lim| {
+                            if (out_matches.items.len >= lim) return;
+                        }
+                        if (lang_mod.opTag(Language, en1) != b1.op_tag) continue;
+                        if (!lang_mod.matchesNode(Language, b1.node, en1.*)) continue;
+                        const ch1 = en1.children();
+                        for (ch1, 0..) |c, ci| {
+                            regs[b1.out_reg + ci] = egraph.find(c);
+                        }
+                        var subst = try self.materializeSubst(allocator, regs);
+                        errdefer subst.deinit(allocator);
+                        try out_matches.append(allocator, .{ .root_id = canon, .subst = subst });
+                    }
                 }
                 return;
             }

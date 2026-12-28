@@ -385,3 +385,325 @@ pub fn Rewrite(comptime Language: type, comptime Analysis: type) type {
         }
     };
 }
+
+/// Simultaneous multi-pattern matcher & applier (analogous to `egg`'s
+/// `MultiPattern` in `multipattern.rs`), matching `k` patterns `(?v_i = pat_i)`
+/// with automatic shared-variable unification, cardinality-guided join ordering,
+/// and O(1) direct class probes whenever `root_var` is already bound!
+///
+/// Ideal for multi-output ML graph fusion (`axiom`/`forge`) and cross-stage
+/// `physics -> obs -> reward` CSE (`elen`).
+pub fn MultiPattern(comptime Language: type) type {
+    const Pat = Pattern(Language);
+    const machine_mod = @import("machine.zig");
+    const Program = machine_mod.CompiledProgram(Language);
+
+    return struct {
+        const Self = @This();
+
+        pub const Entry = struct {
+            root_var: Var,
+            pattern: Pat,
+        };
+
+        entries: []const Entry,
+
+        pub fn init(entries: []const Entry) Self {
+            return .{ .entries = entries };
+        }
+
+        fn mergeCompatible(
+            allocator: Allocator,
+            egraph: anytype,
+            base: *const Subst,
+            root_var: Var,
+            root_id: Id,
+            cand: *const Subst,
+        ) Allocator.Error!?Subst {
+            const canon_root = egraph.find(root_id);
+            if (base.get(root_var)) |existing_root| {
+                if (egraph.find(existing_root) != canon_root) return null;
+            }
+            // Verify every inline variable binding in `cand` agrees with `base`.
+            for (cand.inline_bindings, 0..) |cid, vi| {
+                if (!cid.isValid()) continue;
+                const v = Var.fromIndex(vi);
+                const c_canon = egraph.find(cid);
+                if (v == root_var and c_canon != canon_root) return null;
+                if (base.get(v)) |b_id| {
+                    if (egraph.find(b_id) != c_canon) return null;
+                }
+            }
+            for (cand.overflow.items) |entry| {
+                const c_canon = egraph.find(entry.id);
+                if (entry.variable == root_var and c_canon != canon_root) return null;
+                if (base.get(entry.variable)) |b_id| {
+                    if (egraph.find(b_id) != c_canon) return null;
+                }
+            }
+
+            // Compatible! Clone `base` and insert newly bound variables.
+            var merged = try base.clone(allocator);
+            errdefer merged.deinit(allocator);
+            try merged.put(allocator, root_var, canon_root);
+            for (cand.inline_bindings, 0..) |cid, vi| {
+                if (!cid.isValid()) continue;
+                try merged.put(allocator, Var.fromIndex(vi), egraph.find(cid));
+            }
+            for (cand.overflow.items) |entry| {
+                try merged.put(allocator, entry.variable, egraph.find(entry.id));
+            }
+            return merged;
+        }
+
+        /// Searches `egraph` for all simultaneous assignments satisfying every
+        /// entry `(?root_var_i = pattern_i)`, appending each unified `Subst` to
+        /// `out_substs`.
+        pub fn search(
+            self: Self,
+            allocator: Allocator,
+            egraph: anytype,
+            out_substs: *std.ArrayList(Subst),
+            limit: ?usize,
+        ) Allocator.Error!void {
+            const k = self.entries.len;
+            if (k == 0) return;
+
+            // Pre-compile all entry patterns once.
+            var progs = try allocator.alloc(Program, k);
+            var compiled_count: usize = 0;
+            defer {
+                for (progs[0..compiled_count]) |*p| p.deinit(allocator);
+                allocator.free(progs);
+            }
+            for (self.entries, 0..) |ent, idx| {
+                progs[idx] = try Program.compile(allocator, ent.pattern);
+                compiled_count += 1;
+            }
+
+            // Cardinality-guided join order: pick smallest candidate root-op first,
+            // then prefer entries whose root_var is already bound or smallest cardinality.
+            var order = try allocator.alloc(usize, k);
+            defer allocator.free(order);
+            var picked = try allocator.alloc(bool, k);
+            defer allocator.free(picked);
+            @memset(picked, false);
+
+            var bound_mask: u64 = 0;
+            for (0..k) |step| {
+                var best_idx: usize = 0;
+                var best_score: usize = std.math.maxInt(usize);
+                var found = false;
+
+                for (0..k) |idx| {
+                    if (picked[idx]) continue;
+                    const ent = self.entries[idx];
+                    const rv = ent.root_var.index();
+                    const root_already_bound = rv < 64 and ((bound_mask & (@as(u64, 1) << @as(u6, @intCast(rv)))) != 0);
+                    const est_card: usize = if (root_already_bound)
+                        0
+                    else if (progs[idx].root_op_tag) |tag|
+                        (if (egraph.classesForOp(tag)) |sl| sl.len else egraph.classCount()) + 1
+                    else
+                        egraph.classCount() + 1;
+
+                    if (!found or est_card < best_score) {
+                        found = true;
+                        best_idx = idx;
+                        best_score = est_card;
+                    }
+                }
+                picked[best_idx] = true;
+                order[step] = best_idx;
+
+                const rv = self.entries[best_idx].root_var.index();
+                if (rv < 64) bound_mask |= @as(u64, 1) << @as(u6, @intCast(rv));
+                for (progs[best_idx].var_regs) |vr| {
+                    const vi = vr.variable.index();
+                    if (vi < 64) bound_mask |= @as(u64, 1) << @as(u6, @intCast(vi));
+                }
+            }
+
+            const Rec = struct {
+                entries: []const Entry,
+                progs: []const Program,
+                order: []const usize,
+
+                fn exec(
+                    r: *const @This(),
+                    alloc: Allocator,
+                    eg: @TypeOf(egraph),
+                    step: usize,
+                    cur_subst: *const Subst,
+                    out: *std.ArrayList(Subst),
+                    lim: ?usize,
+                ) Allocator.Error!void {
+                    if (lim) |l| {
+                        if (out.items.len >= l) return;
+                    }
+                    if (step == r.order.len) {
+                        var cloned = try cur_subst.clone(alloc);
+                        errdefer cloned.deinit(alloc);
+                        try out.append(alloc, cloned);
+                        return;
+                    }
+
+                    const idx = r.order[step];
+                    const ent = r.entries[idx];
+                    const prog = &r.progs[idx];
+
+                    var local: std.ArrayList(Match) = .empty;
+                    defer {
+                        for (local.items) |*m| m.deinit(alloc);
+                        local.deinit(alloc);
+                    }
+
+                    if (cur_subst.get(ent.root_var)) |bound_root| {
+                        try prog.runClass(alloc, eg, bound_root, &local, null);
+                    } else {
+                        try prog.runAll(alloc, eg, &local, null);
+                    }
+
+                    for (local.items) |*m| {
+                        if (lim) |l| {
+                            if (out.items.len >= l) return;
+                        }
+                        if (try mergeCompatible(alloc, eg, cur_subst, ent.root_var, m.root_id, &m.subst)) |next_s| {
+                            var owned = next_s;
+                            defer owned.deinit(alloc);
+                            try r.exec(alloc, eg, step + 1, &owned, out, lim);
+                        }
+                    }
+                }
+            };
+
+            const rec = Rec{ .entries = self.entries, .progs = progs, .order = order };
+            var empty_subst: Subst = .{};
+            defer empty_subst.deinit(allocator);
+            try rec.exec(allocator, egraph, 0, &empty_subst, out_substs, limit);
+        }
+
+        /// Instantiates every entry `(?root_var_i = pattern_i)` in order into `egraph`,
+        /// unioning with `subst.get(root_var_i)` when already bound (or binding fresh
+        /// intermediate variables in a working substitution for subsequent entries).
+        /// Returns `true` if any union merged distinct e-classes or added new nodes.
+        pub fn apply(
+            self: Self,
+            egraph: anytype,
+            subst: *const Subst,
+            rule_name: ?[]const u8,
+        ) Allocator.Error!bool {
+            var work = try subst.clone(egraph.allocator);
+            defer work.deinit(egraph.allocator);
+
+            var mutated = false;
+            const nodes_before = egraph.nodeCount();
+            for (self.entries) |ent| {
+                const rhs_id = try ent.pattern.apply(egraph, &work);
+                if (work.get(ent.root_var)) |existing| {
+                    const merged = if (egraph.explanations != null and rule_name != null)
+                        try egraph.unionWithReason(existing, rhs_id, rule_name.?)
+                    else
+                        try egraph.union_(existing, rhs_id);
+                    if (merged) mutated = true;
+                    try work.put(egraph.allocator, ent.root_var, egraph.findMut(existing));
+                } else {
+                    try work.put(egraph.allocator, ent.root_var, rhs_id);
+                }
+            }
+            if (egraph.nodeCount() != nodes_before) mutated = true;
+            return mutated;
+        }
+    };
+}
+
+/// Multi-pattern rewrite rule `lhs_multi => rhs_multi` that can run standalone
+/// or convert directly into a standard `Rewrite(Language, Analysis)` via `.asRewrite()`
+/// for use inside `Runner` (including BackoffScheduler and Parallel Search!).
+pub fn MultiRewrite(comptime Language: type, comptime Analysis: type) type {
+    const EG = egraph_mod.EGraph(Language, Analysis);
+    const MP = MultiPattern(Language);
+    const RW = Rewrite(Language, Analysis);
+
+    return struct {
+        const Self = @This();
+
+        pub const ConditionFn = *const fn (egraph: *const EG, subst: *const Subst) bool;
+
+        name: []const u8,
+        lhs: MP,
+        rhs: MP,
+        condition: ?ConditionFn = null,
+
+        pub fn init(name: []const u8, lhs: MP, rhs: MP) Self {
+            return .{ .name = name, .lhs = lhs, .rhs = rhs };
+        }
+
+        pub fn initConditional(name: []const u8, lhs: MP, rhs: MP, condition: ConditionFn) Self {
+            return .{ .name = name, .lhs = lhs, .rhs = rhs, .condition = condition };
+        }
+
+        /// Adapts this `MultiRewrite` into a standard `Rewrite` compatible with `Runner`.
+        /// Note: `self` must outlive the returned `Rewrite`.
+        pub fn asRewrite(self: *const Self) RW {
+            const first_var: ?Var = if (self.lhs.entries.len > 0) self.lhs.entries[0].root_var else null;
+            _ = first_var;
+            return .{
+                .name = self.name,
+                .searcher = .{
+                    .custom = .{
+                        .ctx = @ptrCast(@constCast(self)),
+                        .search_fn = searchAdapter,
+                    },
+                },
+                .applier = .{
+                    .custom = .{
+                        .ctx = @ptrCast(@constCast(self)),
+                        .apply_fn = applyAdapter,
+                    },
+                },
+                .condition = null,
+            };
+        }
+
+        fn searchAdapter(
+            ctx: ?*anyopaque,
+            allocator: Allocator,
+            egraph: *const EG,
+            out_matches: *std.ArrayList(Match),
+            limit: ?usize,
+        ) Allocator.Error!void {
+            const self: *const Self = @ptrCast(@alignCast(ctx.?));
+            var substs: std.ArrayList(Subst) = .empty;
+            defer {
+                for (substs.items) |*s| s.deinit(allocator);
+                substs.deinit(allocator);
+            }
+            try self.lhs.search(allocator, egraph, &substs, limit);
+            const anchor_var: ?Var = if (self.lhs.entries.len > 0) self.lhs.entries[0].root_var else null;
+            for (substs.items) |*s| {
+                const root_id: Id = if (anchor_var) |av| (s.get(av) orelse .invalid) else .invalid;
+                const moved = s.*;
+                s.* = .{};
+                errdefer {
+                    var tmp = moved;
+                    tmp.deinit(allocator);
+                }
+                try out_matches.append(allocator, .{ .root_id = root_id, .subst = moved });
+            }
+        }
+
+        fn applyAdapter(
+            ctx: ?*anyopaque,
+            egraph: *EG,
+            _: Id,
+            subst: *const Subst,
+        ) Allocator.Error!bool {
+            const self: *const Self = @ptrCast(@alignCast(ctx.?));
+            if (self.condition) |cond| {
+                if (!cond(egraph, subst)) return false;
+            }
+            return self.rhs.apply(egraph, subst, self.name);
+        }
+    };
+}
