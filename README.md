@@ -33,9 +33,11 @@ A standalone, zero-dependency **Zig 0.16.0** E-Graph, Equality Saturation, and R
   - Dirty-worklist bottom-up `TreeExtractor` (guaranteed cycle-free even on zero-cost cycles).
   - Fast single-root & multi-root **`DagExtractor`** with incremental local search + CSR coordinated shared-subexpression swaps scaling to 20,000+ nodes in milliseconds.
   - Zero-dependency **Exact & Anytime `OptimalDagExtractor` / `extractMultiRootOptimal`**: provably finds the global minimum shared-subexpression DAG cost across single or multiple output roots with private-subtree collapsing, cascading dominance pruning, **`O(V · (V/64))` Bitset Hypergraph Dominators + Iterative Tarjan SCC + Reverse-CSR Mandatory-Cut Decomposition**, and **Lagrangian / Fractional LP-Dual Lower Bound Pruning** — solving 24L 4-root Transformer DAGs in **`0.548 ms`** and adversarial 32L/48L coupled dense diamond 3-root DAGs in **`0.435 ms` / `0.902 ms`** (`exact=true, states=0`) with zero external ILP deps! When `state_budget` is hit on non-cut graphs, returns a verified acyclic anytime DAG with proven `lower_bound` and exact `optimality_gap_pct`.
-- **Slotted E-Graphs (`src/slotted.zig`: `SlottedEGraph`, `Slot`, `SlotMap`, `AppliedId`, `SymmetryGroup`)**:
+- **Slotted E-Graphs & Parallel `SlottedRunner` (`src/slotted.zig`: `SlottedEGraph`, `SlottedRunner`, `SlottedRewrite`, `Slot`, `SlotMap`, `AppliedId`, `SymmetryGroup`)**:
   - First-class slot-mapped alpha-equivalence & group-theoretic symmetry orbit redundancy elimination (inspired by Rudi Schneider's *Slotted E-Graphs*, PLDI 2024): normalizes free slots to canonical `$0, $1, ...` and bound slots to `#0, #1, ...`, giving **O(1) hashcons alpha-equivalence** for lambdas (`λx. λy. app(x, y) == λp. λq. app(p, q)`) and **Einstein tensor contractions** (`sum_i sum_j A[i,j]*B[j,k] == sum_p sum_q A[p,q]*B[q,k]`) without de Bruijn index shifting.
-  - Includes finite `SymmetryGroup` orbit closure & lex-minimal representative collapsing, capture-avoiding `substitute`, `betaReduceStep`, `etaReduceStep`, and `commuteBinaryOp`.
+  - Includes finite `SymmetryGroup` orbit closure & lex-minimal representative collapsing, capture-avoiding `substitute`, and **`SlottedRunner`** supporting declarative `einsum_loop_interchange`, `einsum_factor_hoist` (`let`-floating/LICM), `dead_binder_elim`, `contraction_assoc`, `commute_op`, `beta_reduce`, and `eta_reduce` with parallel read-only sharding over `ParallelPool` and **bit-exact `1T == 4T == 8T` determinism**.
+- **Resource-Constrained Optimal DAG Extraction (`extractConstrainedOptimal` / `ConstrainedDagExtractor` in `src/extract.zig`)**:
+  - Minimizes total DAG latency subject to **hard cumulative & per-node hardware ceilings** (`sum nodeResource <= max_total` & `nodeResource <= max_node`, e.g. Thor SM110 `227 KiB` SMEM or `<= 128` registers/kernel) using Pareto-frontier dominance pruning, Lagrangian multiplier grid seeding (`min lat + λ·res`), weak Lagrangian dual lower bounds, and hard feasibility pruning — solving an 8-layer GPU kernel pipeline under a `227 KiB` SMEM ceiling in **`0.062 ms`** (`exact=true, smem=224 KiB`) and returning `error.InfeasibleBudget` when unsatisfiable.
 - **Standalone Zero-Dependency `egraph` CLI & S-Expression DSL (`zig-out/bin/egraph`, `src/cli.zig`, `src/cli_dsl.zig`)**:
   - Runs `egglog`-style S-expression scripts from `.eg` files, `-e "..."`, or stdin: `(datatype ...)`, `(relation ...)`, `(function ... :merge ...)`, `(let ...)`, `(union ...)`, `(set ...)`, `(delete ...)`, `(subsume ...)`, `(rewrite ...)`, `(rule ... (not ...) ...)`, `(run N)`, `(extract ...)`, `(query ...)`, `(check ...)`, and `(save-snapshot ...)` / `(load-snapshot ...)` backed by G8's SHA-256 `EGRPH01` binary format.
 - **Reactive Incremental Re-Saturation & Self-Checking Proof Certificates (`addAndReSaturate`, `ProofCertificate`, `ExplanationForest`, `serialize`)**:
@@ -75,7 +77,20 @@ Measured back-to-back on **ARM64 Linux (`aarch64`, 14 cores, 2.6 GHz)** comparin
 | **G9a. Slotted Einsum (`100` renamed → `1` canonical class)** | **0.119 ms** (`5` classes) | *(no slotted alpha-equiv)* | *(no slotted alpha-equiv)* | **O(1) hashcons alpha-equivalence & symmetry orbits** |
 | **G9b. Slotted Lambda Capture-Avoiding Beta + Eta (`50` redexes)** | **0.070 ms** | *(requires de Bruijn)* | *(requires de Bruijn)* | **Zero de Bruijn shifting explosion** |
 | **G9c. Reactive `addAndReSaturate` (`10k` saturated nodes)** | **65.0 µs** (vs `288.7 µs` full) | — | — | **4.4× faster incremental O(delta) re-saturation** |
-| **G9d. Standalone CLI S-Expr DSL End-to-End (+`EGRPH01`)** | **25.7 µs** | — | — | **Zero-dep native `zig-out/bin/egraph` binary** |
+| **G9d. Standalone CLI S-Expr DSL End-to-End (+`EGRPH01`)** | **25.8 µs** | — | — | **Zero-dep native `zig-out/bin/egraph` binary** |
+| **G10a. Parallel `SlottedRunner` (128 Einsums, `1T==4T==8T`)** | **9.05 ms** (`896 cls, 1792 nodes`) | *(no slotted saturation)* | *(no slotted saturation)* | **Bit-exact parallel loop-interchange + LICM** |
+| **G10b. `extractConstrainedOptimal` (8L, `227 KiB` SMEM cap)** | **0.062 ms** (`lat=112 µs, 224 KiB`) | *(requires external ILP)* | *(requires external ILP)* | **Exact hardware-budgeted GPU DAG extraction** |
+
+### Head-to-Head Standalone CLI Benchmark (`zig-out/bin/egraph` ReleaseFast vs Rust `egglog 3.0.0` `--release`)
+
+Cold-start process wall-clock (20 runs via `posix_spawn + wait4`) and true child Peak RSS (`ru_maxrss`) on reproducible scripts under [`bench/dsl/`](bench/dsl/):
+
+| CLI Script (`bench/dsl/*.eg`) | **Zig `egraph` CLI (`ReleaseFast`)** | Rust `egglog 3.0.0` (`--release`) | **Wall-Clock Speedup** | **Zig Peak RSS** | Rust `egglog` Peak RSS | **Memory Savings** |
+|---|---:|---:|---:|---:|---:|---:|
+| **`algebra.eg`** (12 rules, 6 iters + check + extract) | **1.480 ms** (`min 1.369 ms`) | 3.966 ms (`min 3.467 ms`) | **2.68× faster** | **1,536 KB (1.50 MB)** | 7,168 KB (7.00 MB) | **4.67× less RAM** |
+| **`transitive_closure.eg`** (60v → 3,600 paths) | **1.326 ms** (`min 1.244 ms`) | 4.673 ms (`min 4.340 ms`) | **3.52× faster** | **1,280 KB (1.25 MB)** | 6,784 KB (6.63 MB) | **5.30× less RAM** |
+| **`sssp.eg`** (80v weighted `:merge min`) | **0.817 ms** (`min 0.757 ms`) | 4.110 ms (`min 3.670 ms`) | **5.03× faster** | **1,152 KB (1.13 MB)** | 6,784 KB (6.63 MB) | **5.89× less RAM** |
+| **`stratified_liveness.eg`** (100v + `not` anti-join) | **1.287 ms** (`min 1.197 ms`) | *(no native `not_in`)* | — | **1,408 KB (1.38 MB)** | — | — |
 | **Parallel Deep 8-Rule E-Machine Sat (`1T → 4T → 8T`)** | **1.520 → 0.799 → 0.719 ms** | — | — | **2.11×–2.31× bit-exact deterministic scaling** |
 | **Parallel W4a-XL 800v Triangle WCOJ (`1T → 4T → 8T`)** | **13.08 → 4.54 → 3.62 ms** | — | — | **3.62×–3.90× deterministic scaling** |
 

@@ -18,6 +18,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Id = @import("id.zig").Id;
+const ParallelPool = @import("parallel.zig").ParallelPool;
 
 /// Named binder / tensor-axis slot identifier.
 /// Values `< binder_base` are free/public slots; values `>= binder_base` are
@@ -1214,5 +1215,521 @@ pub const SlottedEGraph = struct {
         }
         merges += try self.rebuild();
         return merges;
+    }
+};
+
+// ============================================================================
+// Parallel Slotted E-Graph Saturation (`SlottedRunner` + `SlottedRewrite`)
+// ============================================================================
+
+/// Declarative slotted rewrite rule supporting alpha-equivalent binder / einsum /
+/// loop-nest / lambda transformations with deterministic parallel search.
+pub const SlottedRewrite = struct {
+    name: []const u8,
+    kind: Kind,
+
+    pub const Kind = union(enum) {
+        /// Loop-nest / Einstein contraction interchange: `sum_i (sum_j body) -> sum_j (sum_i body)`.
+        einsum_loop_interchange: struct { op_sum: u32 },
+        /// Dead binder elimination: `sum_i body -> body` when binder `i` is not free in `body`.
+        dead_binder_elim: struct { op_binder: u32 },
+        /// Loop-invariant code motion / `let`-floating / einsum factoring:
+        /// `sum_i (mul(A, B)) -> mul(A, sum_i B)` when `i ∉ free(A)` (and symmetrically for `B`).
+        einsum_factor_hoist: struct { op_sum: u32, op_mul: u32 },
+        /// Associativity across arbitrary slot maps: `mul(mul(A, B), C) -> mul(A, mul(B, C))`.
+        contraction_assoc: struct { op_mul: u32 },
+        /// Binary commutativity populating `SymmetryGroup`: `op(A, B) -> op(B, A)`.
+        commute_op: struct { op: u32 },
+        /// Capture-avoiding beta reduction: `app(lam(x, body), arg) -> body[x := arg]`.
+        beta_reduce: struct { op_var: u32, op_lam: u32, op_app: u32 },
+        /// Eta reduction: `lam(x, app(f, var(x))) -> f` when `x ∉ free(f)`.
+        eta_reduce: struct { op_var: u32, op_lam: u32, op_app: u32 },
+    };
+};
+
+pub const SlottedRunnerConfig = struct {
+    iter_limit: usize = 30,
+    node_limit: usize = 50_000,
+    /// Number of worker threads for read-only parallel match search (`1` = serial, `0` = auto).
+    num_threads: usize = 1,
+};
+
+pub const SlottedRunReport = struct {
+    iterations: usize = 0,
+    total_matches: usize = 0,
+    total_merges: usize = 0,
+    live_classes: usize = 0,
+    total_nodes: usize = 0,
+    saturated: bool = false,
+};
+
+const SlottedMatch = struct {
+    rule_idx: u16,
+    class_id: Id,
+    outer_node_idx: u32,
+    inner_node_idx: u32 = 0,
+    /// Used by `einsum_factor_hoist`: `0` = hoist LHS, `1` = hoist RHS.
+    side: u8 = 0,
+};
+
+/// Deterministic parallel equality saturation engine for `SlottedEGraph`.
+///
+/// Phase 1 (Read-Only Parallel Search): partitions live e-classes into disjoint contiguous
+/// shards across `ParallelPool` workers, collecting POD `SlottedMatch` records with zero lock
+/// contention.
+/// Phase 2 (Deterministic Canonical Apply): commits all matches in strict ascending
+/// `(class_id, rule_idx, outer_node_idx, inner_node_idx, side)` order and drives slotted
+/// congruence closure (`rebuild()`), guaranteeing **100% bit-exact 1T == 4T == 8T output**!
+pub const SlottedRunner = struct {
+    config: SlottedRunnerConfig = .{},
+
+    pub fn init(config: SlottedRunnerConfig) SlottedRunner {
+        return .{ .config = config };
+    }
+
+    pub fn run(
+        self: SlottedRunner,
+        sg: *SlottedEGraph,
+        rules: []const SlottedRewrite,
+    ) Allocator.Error!SlottedRunReport {
+        return self.runWithPool(sg, rules, null);
+    }
+
+    pub fn runWithPool(
+        self: SlottedRunner,
+        sg: *SlottedEGraph,
+        rules: []const SlottedRewrite,
+        external_pool: ?*ParallelPool,
+    ) Allocator.Error!SlottedRunReport {
+        const allocator = sg.allocator;
+        _ = try sg.rebuild();
+
+        var owned_pool: ?*ParallelPool = null;
+        if (external_pool == null and self.config.num_threads != 1) {
+            owned_pool = ParallelPool.init(allocator, self.config.num_threads) catch null;
+        }
+        defer if (owned_pool) |p| p.deinit();
+        const pool: ?*ParallelPool = external_pool orelse owned_pool;
+
+        var report = SlottedRunReport{};
+
+        var shard_lists: []std.ArrayList(SlottedMatch) = &.{};
+        const max_shards: usize = if (pool) |p| @max(p.num_workers, 1) else 1;
+        shard_lists = try allocator.alloc(std.ArrayList(SlottedMatch), max_shards);
+        for (shard_lists) |*sl| sl.* = .empty;
+        defer {
+            for (shard_lists) |*sl| sl.deinit(allocator);
+            allocator.free(shard_lists);
+        }
+
+        const shard_errs = try allocator.alloc(?Allocator.Error, max_shards);
+        defer allocator.free(shard_errs);
+
+        var iter: usize = 0;
+        while (iter < self.config.iter_limit) : (iter += 1) {
+            if (sg.nodeCount() >= self.config.node_limit) break;
+
+            const n_classes = sg.classes.items.len;
+            for (shard_lists) |*sl| sl.clearRetainingCapacity();
+            @memset(shard_errs, null);
+
+            // Phase 1: Read-only match search (parallel across disjoint class shards when `n_classes >= 16`).
+            if (pool != null and pool.?.num_workers > 1 and n_classes >= 16 and rules.len > 0) {
+                const p = pool.?;
+                const active_shards = @min(p.num_workers, (n_classes + 3) / 4);
+                const chunk = (n_classes + active_shards - 1) / active_shards;
+
+                const ParCtx = struct {
+                    allocator: Allocator,
+                    sg: *const SlottedEGraph,
+                    rules: []const SlottedRewrite,
+                    n_classes: usize,
+                    chunk: usize,
+                    shard_lists: []std.ArrayList(SlottedMatch),
+                    shard_errs: []?Allocator.Error,
+
+                    fn work(ctx_ptr: *anyopaque, shard_idx: usize, _: usize) void {
+                        const ctx: *@This() = @ptrCast(@alignCast(ctx_ptr));
+                        const start = shard_idx * ctx.chunk;
+                        if (start >= ctx.n_classes) return;
+                        const end = @min(start + ctx.chunk, ctx.n_classes);
+                        searchClassRange(
+                            ctx.allocator,
+                            ctx.sg,
+                            ctx.rules,
+                            start,
+                            end,
+                            &ctx.shard_lists[shard_idx],
+                        ) catch |e| {
+                            ctx.shard_errs[shard_idx] = e;
+                        };
+                    }
+                };
+                var pctx = ParCtx{
+                    .allocator = allocator,
+                    .sg = sg,
+                    .rules = rules,
+                    .n_classes = n_classes,
+                    .chunk = chunk,
+                    .shard_lists = shard_lists,
+                    .shard_errs = shard_errs,
+                };
+                p.dispatch(&pctx, ParCtx.work);
+                for (shard_errs[0..active_shards]) |opt_e| {
+                    if (opt_e) |e| return e;
+                }
+            } else {
+                try searchClassRange(allocator, sg, rules, 0, n_classes, &shard_lists[0]);
+            }
+
+            // Phase 2: Deterministic canonical apply across shards in ascending class order!
+            var iter_matches: usize = 0;
+            var iter_merges: usize = 0;
+            const classes_before = sg.liveClassCount();
+            const nodes_before = sg.nodeCount();
+            const sym_before = sg.stats().total_symmetry_elements;
+
+            for (shard_lists) |*sl| {
+                for (sl.items) |m| {
+                    if (sg.nodeCount() >= self.config.node_limit) break;
+                    iter_matches += 1;
+                    if (try applySlottedMatch(sg, rules[m.rule_idx], m)) {
+                        iter_merges += 1;
+                    }
+                }
+            }
+            iter_merges += try sg.rebuild();
+
+            report.iterations += 1;
+            report.total_matches += iter_matches;
+            report.total_merges += iter_merges;
+
+            const classes_after = sg.liveClassCount();
+            const nodes_after = sg.nodeCount();
+            const sym_after = sg.stats().total_symmetry_elements;
+            if (iter_merges == 0 and classes_after == classes_before and nodes_after == nodes_before and sym_after == sym_before) {
+                report.saturated = true;
+                break;
+            }
+        }
+
+        report.live_classes = sg.liveClassCount();
+        report.total_nodes = sg.nodeCount();
+        return report;
+    }
+
+    fn searchClassRange(
+        allocator: Allocator,
+        sg: *const SlottedEGraph,
+        rules: []const SlottedRewrite,
+        start_c: usize,
+        end_c: usize,
+        out: *std.ArrayList(SlottedMatch),
+    ) Allocator.Error!void {
+        for (start_c..end_c) |cid_idx| {
+            const cls = &sg.classes.items[cid_idx];
+            if (!cls.alive) continue;
+            const cid = Id.fromIndex(cid_idx);
+
+            for (rules, 0..) |rule, ri| {
+                const r_u16: u16 = @intCast(ri);
+                switch (rule.kind) {
+                    .einsum_loop_interchange => |cfg| {
+                        for (cls.nodes.items, 0..) |cn, ni| {
+                            if (cn.op != cfg.op_sum or cn.num_binders != 1 or cn.children.len != 1) continue;
+                            const inner_cls = &sg.classes.items[cn.children[0].id.index()];
+                            if (!inner_cls.alive) continue;
+                            for (inner_cls.nodes.items, 0..) |icn, ini| {
+                                if (icn.op != cfg.op_sum or icn.num_binders != 1 or icn.children.len != 1) continue;
+                                try out.append(allocator, .{
+                                    .rule_idx = r_u16,
+                                    .class_id = cid,
+                                    .outer_node_idx = @intCast(ni),
+                                    .inner_node_idx = @intCast(ini),
+                                });
+                            }
+                        }
+                    },
+                    .dead_binder_elim => |cfg| {
+                        for (cls.nodes.items, 0..) |cn, ni| {
+                            if (cn.op != cfg.op_binder or cn.num_binders != 1 or cn.children.len != 1) continue;
+                            var uses_binder = false;
+                            for (cn.children[0].slots.pairs) |p| {
+                                if (p.val == Slot.binder(0)) {
+                                    uses_binder = true;
+                                    break;
+                                }
+                            }
+                            if (!uses_binder) {
+                                try out.append(allocator, .{
+                                    .rule_idx = r_u16,
+                                    .class_id = cid,
+                                    .outer_node_idx = @intCast(ni),
+                                });
+                            }
+                        }
+                    },
+                    .einsum_factor_hoist => |cfg| {
+                        for (cls.nodes.items, 0..) |cn, ni| {
+                            if (cn.op != cfg.op_sum or cn.num_binders != 1 or cn.children.len != 1) continue;
+                            const body_app = cn.children[0];
+                            const body_cls = &sg.classes.items[body_app.id.index()];
+                            if (!body_cls.alive) continue;
+                            for (body_cls.nodes.items, 0..) |mcn, ini| {
+                                if (mcn.op != cfg.op_mul or mcn.num_binders != 0 or mcn.children.len != 2) continue;
+                                // Check if LHS or RHS is free of `#0` (loop-invariant)!
+                                for ([_]u8{ 0, 1 }) |side| {
+                                    const inv_ch = mcn.children[side];
+                                    var captures = false;
+                                    for (inv_ch.slots.pairs) |p| {
+                                        if (body_app.slots.applyOrSelf(p.val) == Slot.binder(0)) {
+                                            captures = true;
+                                            break;
+                                        }
+                                    }
+                                    if (!captures) {
+                                        try out.append(allocator, .{
+                                            .rule_idx = r_u16,
+                                            .class_id = cid,
+                                            .outer_node_idx = @intCast(ni),
+                                            .inner_node_idx = @intCast(ini),
+                                            .side = side,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    .contraction_assoc => |cfg| {
+                        for (cls.nodes.items, 0..) |cn, ni| {
+                            if (cn.op != cfg.op_mul or cn.num_binders != 0 or cn.children.len != 2) continue;
+                            const left_cls = &sg.classes.items[cn.children[0].id.index()];
+                            if (!left_cls.alive) continue;
+                            for (left_cls.nodes.items, 0..) |lcn, ini| {
+                                if (lcn.op != cfg.op_mul or lcn.num_binders != 0 or lcn.children.len != 2) continue;
+                                try out.append(allocator, .{
+                                    .rule_idx = r_u16,
+                                    .class_id = cid,
+                                    .outer_node_idx = @intCast(ni),
+                                    .inner_node_idx = @intCast(ini),
+                                });
+                            }
+                        }
+                    },
+                    .commute_op => |cfg| {
+                        for (cls.nodes.items, 0..) |cn, ni| {
+                            if (cn.op != cfg.op or cn.num_binders != 0 or cn.children.len != 2) continue;
+                            try out.append(allocator, .{
+                                .rule_idx = r_u16,
+                                .class_id = cid,
+                                .outer_node_idx = @intCast(ni),
+                            });
+                        }
+                    },
+                    .beta_reduce => |cfg| {
+                        for (cls.nodes.items, 0..) |cn, ni| {
+                            if (cn.op != cfg.op_app or cn.children.len != 2) continue;
+                            const fn_cls = &sg.classes.items[cn.children[0].id.index()];
+                            if (!fn_cls.alive) continue;
+                            for (fn_cls.nodes.items, 0..) |lcn, ini| {
+                                if (lcn.op != cfg.op_lam or lcn.num_binders != 1 or lcn.children.len != 1) continue;
+                                try out.append(allocator, .{
+                                    .rule_idx = r_u16,
+                                    .class_id = cid,
+                                    .outer_node_idx = @intCast(ni),
+                                    .inner_node_idx = @intCast(ini),
+                                });
+                            }
+                        }
+                    },
+                    .eta_reduce => |cfg| {
+                        for (cls.nodes.items, 0..) |cn, ni| {
+                            if (cn.op != cfg.op_lam or cn.num_binders != 1 or cn.children.len != 1) continue;
+                            const body_app = cn.children[0];
+                            const body_cls = &sg.classes.items[body_app.id.index()];
+                            if (!body_cls.alive) continue;
+                            for (body_cls.nodes.items, 0..) |bcn, ini| {
+                                if (bcn.op != cfg.op_app or bcn.children.len != 2) continue;
+                                const x_child = bcn.children[1];
+                                const x_cls = &sg.classes.items[x_child.id.index()];
+                                if (!x_cls.alive) continue;
+                                var is_bv = false;
+                                for (x_cls.nodes.items) |xcn| {
+                                    if (xcn.op == cfg.op_var and xcn.direct_slots.len == 1 and xcn.children.len == 0) {
+                                        if (body_app.slots.applyOrSelf(x_child.slots.applyOrSelf(xcn.direct_slots[0])) == Slot.binder(0)) {
+                                            is_bv = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (!is_bv) continue;
+                                var captures = false;
+                                for (bcn.children[0].slots.pairs) |p| {
+                                    if (body_app.slots.applyOrSelf(p.val) == Slot.binder(0)) {
+                                        captures = true;
+                                        break;
+                                    }
+                                }
+                                if (!captures) {
+                                    try out.append(allocator, .{
+                                        .rule_idx = r_u16,
+                                        .class_id = cid,
+                                        .outer_node_idx = @intCast(ni),
+                                        .inner_node_idx = @intCast(ini),
+                                    });
+                                }
+                            }
+                        }
+                    },
+                }
+            }
+        }
+    }
+
+    fn applySlottedMatch(
+        sg: *SlottedEGraph,
+        rule: SlottedRewrite,
+        m: SlottedMatch,
+    ) Allocator.Error!bool {
+        const allocator = sg.allocator;
+        const cls = &sg.classes.items[m.class_id.index()];
+        if (!cls.alive or m.outer_node_idx >= cls.nodes.items.len) return false;
+
+        var lhs_slots = try SlotMap.identity(allocator, cls.public_slots);
+        defer lhs_slots.deinit(allocator);
+        const lhs_app = AppliedId{ .id = m.class_id, .slots = lhs_slots };
+
+        switch (rule.kind) {
+            .einsum_loop_interchange => |cfg| {
+                const outer_cn = cls.nodes.items[m.outer_node_idx];
+                const outer_ch = outer_cn.children[0];
+                const inner_cls = &sg.classes.items[outer_ch.id.index()];
+                if (!inner_cls.alive or m.inner_node_idx >= inner_cls.nodes.items.len) return false;
+                const inner_cn = inner_cls.nodes.items[m.inner_node_idx];
+
+                const si = sg.freshSlot();
+                const sj = sg.freshSlot();
+                var body = try inner_cn.children[0].clone(allocator);
+                defer body.deinit(allocator);
+                for (body.slots.pairs) |*p| {
+                    if (p.val == Slot.binder(0)) {
+                        p.val = sj;
+                    } else {
+                        const s_outer = outer_ch.slots.applyOrSelf(p.val);
+                        p.val = if (s_outer == Slot.binder(0)) si else s_outer;
+                    }
+                }
+                var new_inner = try sg.add(.{ .op = cfg.op_sum, .binders = &.{si}, .children = &.{body} });
+                defer new_inner.deinit(allocator);
+                var new_outer = try sg.add(.{ .op = cfg.op_sum, .binders = &.{sj}, .children = &.{new_inner} });
+                defer new_outer.deinit(allocator);
+                return sg.unionApplied(lhs_app, new_outer);
+            },
+            .dead_binder_elim => {
+                const outer_cn = cls.nodes.items[m.outer_node_idx];
+                var body = try outer_cn.children[0].clone(allocator);
+                defer body.deinit(allocator);
+                return sg.unionApplied(lhs_app, body);
+            },
+            .einsum_factor_hoist => |cfg| {
+                const outer_cn = cls.nodes.items[m.outer_node_idx];
+                const body_app = outer_cn.children[0];
+                const body_cls = &sg.classes.items[body_app.id.index()];
+                if (!body_cls.alive or m.inner_node_idx >= body_cls.nodes.items.len) return false;
+                const mcn = body_cls.nodes.items[m.inner_node_idx];
+
+                const si = sg.freshSlot();
+                var inv = try mcn.children[m.side].clone(allocator);
+                defer inv.deinit(allocator);
+                for (inv.slots.pairs) |*p| {
+                    p.val = body_app.slots.applyOrSelf(p.val);
+                }
+
+                var dep = try mcn.children[1 - m.side].clone(allocator);
+                defer dep.deinit(allocator);
+                for (dep.slots.pairs) |*p| {
+                    const s_out = body_app.slots.applyOrSelf(p.val);
+                    p.val = if (s_out == Slot.binder(0)) si else s_out;
+                }
+
+                var summed = try sg.add(.{ .op = cfg.op_sum, .binders = &.{si}, .children = &.{dep} });
+                defer summed.deinit(allocator);
+                const mul_chs = if (m.side == 0) [2]AppliedId{ inv, summed } else [2]AppliedId{ summed, inv };
+                var hoisted = try sg.add(.{ .op = cfg.op_mul, .children = &mul_chs });
+                defer hoisted.deinit(allocator);
+                return sg.unionApplied(lhs_app, hoisted);
+            },
+            .contraction_assoc => |cfg| {
+                const outer_cn = cls.nodes.items[m.outer_node_idx];
+                const left_app = outer_cn.children[0];
+                const left_cls = &sg.classes.items[left_app.id.index()];
+                if (!left_cls.alive or m.inner_node_idx >= left_cls.nodes.items.len) return false;
+                const lcn = left_cls.nodes.items[m.inner_node_idx];
+
+                var a_inst = try lcn.children[0].clone(allocator);
+                defer a_inst.deinit(allocator);
+                for (a_inst.slots.pairs) |*p| p.val = left_app.slots.applyOrSelf(p.val);
+
+                var b_inst = try lcn.children[1].clone(allocator);
+                defer b_inst.deinit(allocator);
+                for (b_inst.slots.pairs) |*p| p.val = left_app.slots.applyOrSelf(p.val);
+
+                var c_inst = try outer_cn.children[1].clone(allocator);
+                defer c_inst.deinit(allocator);
+
+                var bc = try sg.add(.{ .op = cfg.op_mul, .children = &.{ b_inst, c_inst } });
+                defer bc.deinit(allocator);
+                var abc = try sg.add(.{ .op = cfg.op_mul, .children = &.{ a_inst, bc } });
+                defer abc.deinit(allocator);
+                return sg.unionApplied(lhs_app, abc);
+            },
+            .commute_op => |cfg| {
+                const cn = cls.nodes.items[m.outer_node_idx];
+                var c0 = try cn.children[0].clone(allocator);
+                defer c0.deinit(allocator);
+                var c1 = try cn.children[1].clone(allocator);
+                defer c1.deinit(allocator);
+                var swapped = try sg.add(.{
+                    .op = cfg.op,
+                    .payload = cn.payload,
+                    .direct_slots = cn.direct_slots,
+                    .children = &.{ c1, c0 },
+                });
+                defer swapped.deinit(allocator);
+                return sg.unionApplied(lhs_app, swapped);
+            },
+            .beta_reduce => |cfg| {
+                const cn = cls.nodes.items[m.outer_node_idx];
+                const fn_app = cn.children[0];
+                const fn_cls = &sg.classes.items[fn_app.id.index()];
+                if (!fn_cls.alive or m.inner_node_idx >= fn_cls.nodes.items.len) return false;
+                const lcn = fn_cls.nodes.items[m.inner_node_idx];
+
+                const bx = sg.freshSlot();
+                var body = try lcn.children[0].clone(allocator);
+                defer body.deinit(allocator);
+                for (body.slots.pairs) |*p| {
+                    p.val = if (p.val == Slot.binder(0)) bx else fn_app.slots.applyOrSelf(p.val);
+                }
+                var arg = try cn.children[1].clone(allocator);
+                defer arg.deinit(allocator);
+
+                var reduced = try sg.substitute(body, bx, arg, cfg.op_var);
+                defer reduced.deinit(allocator);
+                return sg.unionApplied(lhs_app, reduced);
+            },
+            .eta_reduce => {
+                const cn = cls.nodes.items[m.outer_node_idx];
+                const body_app = cn.children[0];
+                const body_cls = &sg.classes.items[body_app.id.index()];
+                if (!body_cls.alive or m.inner_node_idx >= body_cls.nodes.items.len) return false;
+                const bcn = body_cls.nodes.items[m.inner_node_idx];
+
+                var f_app = try bcn.children[0].clone(allocator);
+                defer f_app.deinit(allocator);
+                for (f_app.slots.pairs) |*p| p.val = body_app.slots.applyOrSelf(p.val);
+                return sg.unionApplied(lhs_app, f_app);
+            },
+        }
     }
 };

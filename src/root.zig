@@ -84,6 +84,10 @@ pub const DagExtractor = extract.DagExtractor;
 pub const OptimalDagExtractorConfig = extract.OptimalDagExtractorConfig;
 pub const OptimalDagExtractor = extract.OptimalDagExtractor;
 pub const extractMultiRootOptimal = extract.extractMultiRootOptimal;
+pub const ResourceBudget = extract.ResourceBudget;
+pub const ConstrainedExtractError = extract.ConstrainedExtractError;
+pub const ConstrainedDagExtractor = extract.ConstrainedDagExtractor;
+pub const extractConstrainedOptimal = extract.extractConstrainedOptimal;
 
 pub const DeltaNodeTracker = semi_naive.DeltaNodeTracker;
 pub const DeltaPartition = semi_naive.DeltaPartition;
@@ -106,6 +110,10 @@ pub const SlotMap = slotted.SlotMap;
 pub const AppliedId = slotted.AppliedId;
 pub const SlottedNode = slotted.SlottedNode;
 pub const SlottedEGraph = slotted.SlottedEGraph;
+pub const SlottedRewrite = slotted.SlottedRewrite;
+pub const SlottedRunnerConfig = slotted.SlottedRunnerConfig;
+pub const SlottedRunReport = slotted.SlottedRunReport;
+pub const SlottedRunner = slotted.SlottedRunner;
 
 test {
     _ = @import("tests.zig");

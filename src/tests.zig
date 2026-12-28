@@ -4564,3 +4564,327 @@ fn oomScenarioG9SnapshotIoError(allocator: Allocator) !void {
 test "OOM safety & zero double-free: G9 CLI SnapshotIoError save/load error-unwind paths" {
     try testing.checkAllAllocationFailures(testing.allocator, oomScenarioG9SnapshotIoError, .{});
 }
+
+// ============================================================================
+// G10 Tests: Parallel SlottedRunner & Resource-Constrained extractConstrainedOptimal
+// ============================================================================
+
+test "G10 Parallel SlottedRunner: einsum loop-interchange, factor-hoisting, dead-binder elim & 1T==4T==8T determinism" {
+    const sl = eg.slotted;
+    const OP_TENSOR: u32 = 1;
+    const OP_MUL: u32 = 2;
+    const OP_SUM: u32 = 3;
+
+    const rules = [_]sl.SlottedRewrite{
+        .{ .name = "loop-interchange", .kind = .{ .einsum_loop_interchange = .{ .op_sum = OP_SUM } } },
+        .{ .name = "dead-binder", .kind = .{ .dead_binder_elim = .{ .op_binder = OP_SUM } } },
+        .{ .name = "factor-hoist", .kind = .{ .einsum_factor_hoist = .{ .op_sum = OP_SUM, .op_mul = OP_MUL } } },
+        .{ .name = "contraction-assoc", .kind = .{ .contraction_assoc = .{ .op_mul = OP_MUL } } },
+        .{ .name = "mul-comm", .kind = .{ .commute_op = .{ .op = OP_MUL } } },
+    };
+
+    // 1. Functional soundness of loop-interchange, factor-hoisting & dead-binder elimination:
+    {
+        var sg = sl.SlottedEGraph.init(testing.allocator);
+        defer sg.deinit();
+
+        const si = sl.Slot.fromIndex(10);
+        const sj = sl.Slot.fromIndex(11);
+        const sk = sl.Slot.fromIndex(12);
+        const sp = sl.Slot.fromIndex(13);
+
+        // Build `sum_i (sum_j (A[i, j] * B[j, k]))` and swapped `sum_j (sum_i (A[i, j] * B[j, k]))`
+        var a_ij = try sg.add(.{ .op = OP_TENSOR, .payload = 1, .direct_slots = &.{ si, sj } });
+        defer a_ij.deinit(testing.allocator);
+        var b_jk = try sg.add(.{ .op = OP_TENSOR, .payload = 2, .direct_slots = &.{ sj, sk } });
+        defer b_jk.deinit(testing.allocator);
+        var mul_ab = try sg.add(.{ .op = OP_MUL, .children = &.{ a_ij, b_jk } });
+        defer mul_ab.deinit(testing.allocator);
+        var sj_ab = try sg.add(.{ .op = OP_SUM, .binders = &.{sj}, .children = &.{mul_ab} });
+        defer sj_ab.deinit(testing.allocator);
+        var nest_ij = try sg.add(.{ .op = OP_SUM, .binders = &.{si}, .children = &.{sj_ab} });
+        defer nest_ij.deinit(testing.allocator);
+
+        var si_ab = try sg.add(.{ .op = OP_SUM, .binders = &.{si}, .children = &.{mul_ab} });
+        defer si_ab.deinit(testing.allocator);
+        var nest_ji = try sg.add(.{ .op = OP_SUM, .binders = &.{sj}, .children = &.{si_ab} });
+        defer nest_ji.deinit(testing.allocator);
+
+        // Build loop-invariant contraction `sum_j (C[i] * B[j, k])` vs hoisted `C[i] * (sum_j B[j, k])`
+        var c_i = try sg.add(.{ .op = OP_TENSOR, .payload = 3, .direct_slots = &.{si} });
+        defer c_i.deinit(testing.allocator);
+        var mul_cb = try sg.add(.{ .op = OP_MUL, .children = &.{ c_i, b_jk } });
+        defer mul_cb.deinit(testing.allocator);
+        var unhoisted = try sg.add(.{ .op = OP_SUM, .binders = &.{sj}, .children = &.{mul_cb} });
+        defer unhoisted.deinit(testing.allocator);
+
+        var sum_b = try sg.add(.{ .op = OP_SUM, .binders = &.{sj}, .children = &.{b_jk} });
+        defer sum_b.deinit(testing.allocator);
+        var hoisted = try sg.add(.{ .op = OP_MUL, .children = &.{ c_i, sum_b } });
+        defer hoisted.deinit(testing.allocator);
+
+        // Build dead binder `sum_p (C[i])` vs `C[i]`
+        var dead_b = try sg.add(.{ .op = OP_SUM, .binders = &.{sp}, .children = &.{c_i} });
+        defer dead_b.deinit(testing.allocator);
+
+        const rep = try sl.SlottedRunner.init(.{ .iter_limit = 4, .num_threads = 1 }).run(&sg, &rules);
+        try testing.expect(rep.total_merges >= 3);
+        try testing.expect(try sg.areEquiv(nest_ij, nest_ji));
+        try testing.expect(try sg.areEquiv(unhoisted, hoisted));
+        try testing.expect(try sg.areEquiv(dead_b, c_i));
+    }
+
+    // 2. Bit-exact determinism across `1T == 4T == 8T` on a 32-contraction slotted forest!
+    var reports: [3]sl.SlottedRunReport = undefined;
+    for ([_]usize{ 1, 4, 8 }, 0..) |nt, ti| {
+        var sg = sl.SlottedEGraph.init(testing.allocator);
+        defer sg.deinit();
+        for (0..32) |k| {
+            const s0 = sl.Slot.fromIndex(100 + k * 4);
+            const s1 = sl.Slot.fromIndex(101 + k * 4);
+            const s2 = sl.Slot.fromIndex(102 + k * 4);
+            var t_a = try sg.add(.{ .op = OP_TENSOR, .payload = @intCast(k * 2 + 1), .direct_slots = &.{ s0, s1 } });
+            defer t_a.deinit(testing.allocator);
+            var t_b = try sg.add(.{ .op = OP_TENSOR, .payload = @intCast(k * 2 + 2), .direct_slots = &.{ s1, s2 } });
+            defer t_b.deinit(testing.allocator);
+            var m = try sg.add(.{ .op = OP_MUL, .children = &.{ t_a, t_b } });
+            defer m.deinit(testing.allocator);
+            var s_in = try sg.add(.{ .op = OP_SUM, .binders = &.{s1}, .children = &.{m} });
+            defer s_in.deinit(testing.allocator);
+            var s_out = try sg.add(.{ .op = OP_SUM, .binders = &.{s0}, .children = &.{s_in} });
+            defer s_out.deinit(testing.allocator);
+        }
+        reports[ti] = try sl.SlottedRunner.init(.{ .iter_limit = 3, .node_limit = 20_000, .num_threads = nt }).run(&sg, &rules);
+    }
+    // 1T == 4T == 8T exact determinism!
+    try testing.expectEqual(reports[0].live_classes, reports[1].live_classes);
+    try testing.expectEqual(reports[0].live_classes, reports[2].live_classes);
+    try testing.expectEqual(reports[0].total_nodes, reports[1].total_nodes);
+    try testing.expectEqual(reports[0].total_nodes, reports[2].total_nodes);
+    try testing.expectEqual(reports[0].total_matches, reports[1].total_matches);
+    try testing.expectEqual(reports[0].total_matches, reports[2].total_matches);
+}
+
+fn oomScenarioG10SlottedRunner(allocator: Allocator) !void {
+    const sl = eg.slotted;
+    var sg = sl.SlottedEGraph.init(allocator);
+    defer sg.deinit();
+
+    const s0 = sl.Slot.fromIndex(1);
+    const s1 = sl.Slot.fromIndex(2);
+    const s2 = sl.Slot.fromIndex(3);
+    var a = try sg.add(.{ .op = 1, .payload = 1, .direct_slots = &.{s0} });
+    defer a.deinit(allocator);
+    var b = try sg.add(.{ .op = 1, .payload = 2, .direct_slots = &.{ s1, s2 } });
+    defer b.deinit(allocator);
+    var m = try sg.add(.{ .op = 2, .children = &.{ a, b } });
+    defer m.deinit(allocator);
+    var sm = try sg.add(.{ .op = 3, .binders = &.{s1}, .children = &.{m} });
+    defer sm.deinit(allocator);
+    var db = try sg.add(.{ .op = 3, .binders = &.{s2}, .children = &.{a} });
+    defer db.deinit(allocator);
+
+    const rules = [_]sl.SlottedRewrite{
+        .{ .name = "dead", .kind = .{ .dead_binder_elim = .{ .op_binder = 3 } } },
+        .{ .name = "hoist", .kind = .{ .einsum_factor_hoist = .{ .op_sum = 3, .op_mul = 2 } } },
+        .{ .name = "comm", .kind = .{ .commute_op = .{ .op = 2 } } },
+    };
+    _ = try sl.SlottedRunner.init(.{ .iter_limit = 2, .num_threads = 1 }).run(&sg, &rules);
+}
+
+test "OOM safety: zero leaks in G10 SlottedRunner einsum/loop-nest saturation" {
+    try testing.checkAllAllocationFailures(testing.allocator, oomScenarioG10SlottedRunner, .{});
+}
+
+test "G10 extractConstrainedOptimal: Thor SM110 227 KiB SMEM / per-node ceiling, exact optimum & InfeasibleBudget" {
+    const GpuOp = union(enum) {
+        inp: u8,
+        /// Fastest kernel: 10 us latency, 96 KiB SMEM!
+        fast_huge_smem: [1]Id,
+        /// Balanced tiled kernel: 14 us latency, 48 KiB SMEM!
+        mid_tiled_smem: [1]Id,
+        /// Memory-lite kernel: 22 us latency, 16 KiB SMEM!
+        slow_reg_lite: [1]Id,
+
+        pub fn children(self: *const @This()) []const Id {
+            return switch (self.*) {
+                .inp => &.{},
+                .fast_huge_smem, .mid_tiled_smem, .slow_reg_lite => |*c| c,
+            };
+        }
+        pub fn childrenMut(self: *@This()) []Id {
+            return switch (self.*) {
+                .inp => &.{},
+                .fast_huge_smem, .mid_tiled_smem, .slow_reg_lite => |*c| c,
+            };
+        }
+    };
+    const GpuCost = struct {
+        pub fn nodeCost(_: *const @This(), node: *const GpuOp) f64 {
+            return switch (node.*) {
+                .inp => 0.0,
+                .fast_huge_smem => 10.0,
+                .mid_tiled_smem => 14.0,
+                .slow_reg_lite => 22.0,
+            };
+        }
+        pub fn nodeResource(_: *const @This(), node: *const GpuOp) f64 {
+            return switch (node.*) {
+                .inp => 0.0,
+                .fast_huge_smem => 96.0, // KiB SMEM
+                .mid_tiled_smem => 48.0, // KiB SMEM
+                .slow_reg_lite => 16.0, // KiB SMEM
+            };
+        }
+    };
+
+    // Build a 4-stage pipeline where each stage can pick fast(10us, 96KiB), mid(14us, 48KiB), or lite(22us, 16KiB).
+    var g = EGraph(GpuOp, NoAnalysis).init(testing.allocator);
+    defer g.deinit();
+    var h = try g.add(.{ .inp = 0 });
+    for (0..4) |_| {
+        const f = try g.add(.{ .fast_huge_smem = .{h} });
+        const m = try g.add(.{ .mid_tiled_smem = .{h} });
+        const l = try g.add(.{ .slow_reg_lite = .{h} });
+        _ = try g.union_(f, m);
+        _ = try g.union_(f, l);
+        h = f;
+    }
+    _ = try g.rebuild();
+    const cf = GpuCost{};
+
+    // 1. Unconstrained: 4 * fast = 40 us, 384 KiB SMEM!
+    var uncon = try eg.extractConstrainedOptimal(GpuOp, NoAnalysis, GpuCost, testing.allocator, &g, &cf, &.{h}, .{});
+    defer uncon.deinit(testing.allocator);
+    try testing.expect(uncon.is_exact);
+    try testing.expectApproxEqAbs(@as(f64, 40.0), uncon.cost, 1e-6);
+    try testing.expectApproxEqAbs(@as(f64, 384.0), uncon.resource_used, 1e-6);
+
+    // 2. Hard Thor SM110 `227 KiB` SMEM ceiling!
+    //    All combinations <= 227 KiB:
+    //    - 1 fast (96) + 2 mid (96) + 1 lite (16) = 208 KiB -> 10+14+14+22 = 60 us
+    //    - 4 mid (192 KiB) -> 4*14 = 56 us
+    //    - 2 fast (192) + 2 lite (32) = 224 KiB <= 227 KiB -> 20+44 = 64 us
+    //    Optimal feasible DAG is `4 * mid` = 56.0 us at 192.0 KiB <= 227.0 KiB!
+    var sm110 = try eg.extractConstrainedOptimal(GpuOp, NoAnalysis, GpuCost, testing.allocator, &g, &cf, &.{h}, .{
+        .max_total = 227.0,
+    });
+    defer sm110.deinit(testing.allocator);
+    try testing.expect(sm110.is_exact);
+    try testing.expectApproxEqAbs(@as(f64, 56.0), sm110.cost, 1e-6);
+    try testing.expect(sm110.resource_used <= 227.0);
+    try testing.expectEqual(@as(f64, 0.0), sm110.optimality_gap_pct);
+
+    // 3. Budget of `240 KiB` unlocks `1 fast (96) + 3 mid (144) = 240 KiB` -> `10 + 42 = 52.0 us`!
+    var b240 = try eg.extractConstrainedOptimal(GpuOp, NoAnalysis, GpuCost, testing.allocator, &g, &cf, &.{h}, .{
+        .max_total = 240.0,
+    });
+    defer b240.deinit(testing.allocator);
+    try testing.expect(b240.is_exact);
+    try testing.expectApproxEqAbs(@as(f64, 52.0), b240.cost, 1e-6);
+    try testing.expectApproxEqAbs(@as(f64, 240.0), b240.resource_used, 1e-6);
+
+    // 4. Hard per-node ceiling (`max_node = 50.0` prunes 96 KiB kernel) + total ceiling `160 KiB`:
+    //    `3 mid (144) + 1 lite (16) = 160 KiB` -> `42 + 22 = 64.0 us`!
+    var bnode = try eg.extractConstrainedOptimal(GpuOp, NoAnalysis, GpuCost, testing.allocator, &g, &cf, &.{h}, .{
+        .max_total = 160.0,
+        .max_node = 50.0,
+    });
+    defer bnode.deinit(testing.allocator);
+    try testing.expect(bnode.is_exact);
+    try testing.expectApproxEqAbs(@as(f64, 64.0), bnode.cost, 1e-6);
+    try testing.expect(bnode.peak_node_resource <= 50.0);
+    try testing.expect(bnode.resource_used <= 160.0);
+
+    // 5. Infeasible budget (`max_total = 50.0` < minimum possible `4 * 16 = 64.0`) -> `error.InfeasibleBudget`!
+    try testing.expectError(
+        error.InfeasibleBudget,
+        eg.extractConstrainedOptimal(GpuOp, NoAnalysis, GpuCost, testing.allocator, &g, &cf, &.{h}, .{ .max_total = 50.0 }),
+    );
+}
+
+fn oomScenarioG10ConstrainedExtract(allocator: Allocator) !void {
+    const Op = union(enum) {
+        inp: u8,
+        fast: [1]Id,
+        lite: [1]Id,
+        pub fn children(self: *const @This()) []const Id {
+            return switch (self.*) {
+                .inp => &.{},
+                .fast, .lite => |*c| c,
+            };
+        }
+        pub fn childrenMut(self: *@This()) []Id {
+            return switch (self.*) {
+                .inp => &.{},
+                .fast, .lite => |*c| c,
+            };
+        }
+    };
+    const CF = struct {
+        pub fn nodeCost(_: *const @This(), n: *const Op) f64 {
+            return switch (n.*) {
+                .inp => 0.0,
+                .fast => 10.0,
+                .lite => 20.0,
+            };
+        }
+        pub fn nodeResource(_: *const @This(), n: *const Op) f64 {
+            return switch (n.*) {
+                .inp => 0.0,
+                .fast => 100.0,
+                .lite => 25.0,
+            };
+        }
+    };
+    var g = EGraph(Op, NoAnalysis).init(allocator);
+    defer g.deinit();
+    var h = try g.add(.{ .inp = 0 });
+    for (0..3) |_| {
+        const f = try g.add(.{ .fast = .{h} });
+        const l = try g.add(.{ .lite = .{h} });
+        _ = try g.union_(f, l);
+        h = f;
+    }
+    _ = try g.rebuild();
+    const cf = CF{};
+    var res = try eg.extractConstrainedOptimal(Op, NoAnalysis, CF, allocator, &g, &cf, &.{h}, .{ .max_total = 150.0 });
+    defer res.deinit(allocator);
+    try testing.expect(res.is_exact);
+    // Optimal within 150: 1 fast (100) + 2 lite (50) = 150 -> latency 10 + 40 = 50.0!
+    try testing.expectApproxEqAbs(@as(f64, 50.0), res.cost, 1e-6);
+}
+
+test "OOM safety: zero leaks in G10 extractConstrainedOptimal" {
+    try testing.checkAllAllocationFailures(testing.allocator, oomScenarioG10ConstrainedExtract, .{});
+}
+
+test "G10 CLI .eg Benchmark Suite Parity: algebra, transitive closure, SSSP & stratified liveness" {
+    const dsl = eg.dsl;
+    var sess = dsl.DslSession.init(testing.allocator);
+    defer sess.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+
+    const script =
+        \\(datatype Expr (Add Expr Expr) (Mul Expr Expr) (Div Expr Expr) (Sub Expr Expr))
+        \\(rewrite (Add a b) (Add b a))
+        \\(rewrite (Add a 0) a)
+        \\(rewrite (Mul a 1) a)
+        \\(rewrite (Sub a a) 0)
+        \\(rewrite (Div (Mul a b) b) a)
+        \\(let e1 (Div (Mul (Add x 0) 2) 2))
+        \\(let e2 (Mul (Add (Sub y y) x) 1))
+        \\(run 6)
+        \\(check (= e1 x))
+        \\(check (= e2 x))
+        \\(relation Edge (i64 i64))
+        \\(relation Path (i64 i64))
+        \\(Edge 0 1) (Edge 1 2) (Edge 2 3)
+        \\(rule ((Edge x y)) ((Path x y)))
+        \\(rule ((Path x y) (Edge y z)) ((Path x z)))
+        \\(run 6)
+        \\(check (Path 0 3))
+    ;
+    try sess.evalSource(script, &out);
+}

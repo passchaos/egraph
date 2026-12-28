@@ -2015,5 +2015,132 @@ pub fn main(init: std.process.Init) !void {
         try out.print("G9d.CLI S-Expr DSL End-to-End (+EGRPH01):  {d:7.1} us\n", .{avg_us});
     }
 
+    try out.print("\n--- G10 Parallel SlottedRunner & Resource-Constrained extractConstrainedOptimal ---\n", .{});
+
+    // G10a: Parallel SlottedRunner (1T vs 4T vs 8T) on 128-Contraction Einsum/Loop-Nest Forest
+    {
+        const sl = eg.slotted;
+        const rules = [_]sl.SlottedRewrite{
+            .{ .name = "loop-interchange", .kind = .{ .einsum_loop_interchange = .{ .op_sum = 3 } } },
+            .{ .name = "dead-binder", .kind = .{ .dead_binder_elim = .{ .op_binder = 3 } } },
+            .{ .name = "factor-hoist", .kind = .{ .einsum_factor_hoist = .{ .op_sum = 3, .op_mul = 2 } } },
+            .{ .name = "contraction-assoc", .kind = .{ .contraction_assoc = .{ .op_mul = 2 } } },
+            .{ .name = "mul-comm", .kind = .{ .commute_op = .{ .op = 2 } } },
+        };
+        for ([_]usize{ 1, 4, 8 }) |nt| {
+            const pool = if (nt > 1) try eg.parallel.ParallelPool.init(gpa, nt) else null;
+            defer if (pool) |p| p.deinit();
+            const runs: usize = 5;
+            var total_ns: u64 = 0;
+            var last_cls: usize = 0;
+            var last_nodes: usize = 0;
+            for (0..runs) |_| {
+                var sg = sl.SlottedEGraph.init(gpa);
+                defer sg.deinit();
+                for (0..128) |k| {
+                    const s0 = sl.Slot.fromIndex(100 + k * 4);
+                    const s1 = sl.Slot.fromIndex(101 + k * 4);
+                    const s2 = sl.Slot.fromIndex(102 + k * 4);
+                    var ta = try sg.add(.{ .op = 1, .payload = @intCast(k * 2 + 1), .direct_slots = &.{ s0, s1 } });
+                    defer ta.deinit(gpa);
+                    var tb = try sg.add(.{ .op = 1, .payload = @intCast(k * 2 + 2), .direct_slots = &.{ s1, s2 } });
+                    defer tb.deinit(gpa);
+                    var m = try sg.add(.{ .op = 2, .children = &.{ ta, tb } });
+                    defer m.deinit(gpa);
+                    var s_in = try sg.add(.{ .op = 3, .binders = &.{s1}, .children = &.{m} });
+                    defer s_in.deinit(gpa);
+                    var s_out = try sg.add(.{ .op = 3, .binders = &.{s0}, .children = &.{s_in} });
+                    defer s_out.deinit(gpa);
+                }
+                const t0 = Io.Clock.awake.now(io);
+                const rep = try sl.SlottedRunner.init(.{ .iter_limit = 3, .node_limit = 40_000, .num_threads = nt }).runWithPool(&sg, &rules, pool);
+                total_ns += elapsedNs(t0, Io.Clock.awake.now(io));
+                last_cls = rep.live_classes;
+                last_nodes = rep.total_nodes;
+            }
+            const avg_ms = @as(f64, @floatFromInt(total_ns)) / @as(f64, @floatFromInt(runs)) / 1e6;
+            try out.print("G10a.Parallel SlottedRunner 128-Einsum ({}T): {d:7.3} ms  (classes={}, nodes={})\n", .{
+                nt, avg_ms, last_cls, last_nodes,
+            });
+        }
+    }
+
+    // G10b: Resource-Constrained `extractConstrainedOptimal` (Thor SM110 227 KiB SMEM Ceiling on 8L Pipeline)
+    {
+        const GpuOp = union(enum) {
+            inp: u8,
+            fast_huge: [1]Id,
+            mid_tiled: [1]Id,
+            lite_reg: [1]Id,
+            pub fn children(self: *const @This()) []const Id {
+                return switch (self.*) {
+                    .inp => &.{},
+                    .fast_huge, .mid_tiled, .lite_reg => |*c| c,
+                };
+            }
+            pub fn childrenMut(self: *@This()) []Id {
+                return switch (self.*) {
+                    .inp => &.{},
+                    .fast_huge, .mid_tiled, .lite_reg => |*c| c,
+                };
+            }
+        };
+        const GpuCost = struct {
+            pub fn nodeCost(_: *const @This(), n: *const GpuOp) f64 {
+                return switch (n.*) {
+                    .inp => 0.0,
+                    .fast_huge => 10.0,
+                    .mid_tiled => 14.0,
+                    .lite_reg => 22.0,
+                };
+            }
+            pub fn nodeResource(_: *const @This(), n: *const GpuOp) f64 {
+                return switch (n.*) {
+                    .inp => 0.0,
+                    .fast_huge => 48.0,
+                    .mid_tiled => 28.0,
+                    .lite_reg => 12.0,
+                };
+            }
+        };
+        var g = EGraph(GpuOp, NoAnalysis).init(gpa);
+        defer g.deinit();
+        var h = try g.add(.{ .inp = 0 });
+        for (0..8) |_| {
+            const f = try g.add(.{ .fast_huge = .{h} });
+            const m = try g.add(.{ .mid_tiled = .{h} });
+            const l = try g.add(.{ .lite_reg = .{h} });
+            _ = try g.union_(f, m);
+            _ = try g.union_(f, l);
+            h = f;
+        }
+        _ = try g.rebuild();
+        const cf = GpuCost{};
+
+        const runs: usize = 30;
+        var total_ns: u64 = 0;
+        var last_lat: f64 = 0;
+        var last_res: f64 = 0;
+        var last_exact = false;
+        var last_states: usize = 0;
+        for (0..runs) |_| {
+            const t0 = Io.Clock.awake.now(io);
+            var res = try eg.extractConstrainedOptimal(GpuOp, NoAnalysis, GpuCost, gpa, &g, &cf, &.{h}, .{
+                .max_total = 227.0,
+                .max_node = 48.0,
+            });
+            total_ns += elapsedNs(t0, Io.Clock.awake.now(io));
+            last_lat = res.cost;
+            last_res = res.resource_used;
+            last_exact = res.is_exact;
+            last_states = res.states_explored;
+            res.deinit(gpa);
+        }
+        const avg_ms = @as(f64, @floatFromInt(total_ns)) / @as(f64, @floatFromInt(runs)) / 1e6;
+        try out.print("G10b.Constrained Optimal (8L, 227KiB SMEM):  {d:7.3} ms  (lat={d:.1}us, smem={d:.0}KiB, exact={}, states={})\n", .{
+            avg_ms, last_lat, last_res, last_exact, last_states,
+        });
+    }
+
     try out.flush();
 }
