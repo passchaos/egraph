@@ -1,0 +1,1384 @@
+const std = @import("std");
+const testing = std.testing;
+const Allocator = std.mem.Allocator;
+
+const eg = @import("root.zig");
+const Id = eg.Id;
+const Var = eg.Var;
+const UnionFind = eg.UnionFind;
+const SmallIds = eg.SmallIds;
+const DidMerge = eg.DidMerge;
+const NoAnalysis = eg.NoAnalysis;
+const EGraph = eg.EGraph;
+const Pattern = eg.Pattern;
+const PatternBuilder = eg.PatternBuilder;
+const Rewrite = eg.Rewrite;
+const Runner = eg.Runner;
+const AstSize = eg.AstSize;
+const AstDepth = eg.AstDepth;
+const MeasuredCost = eg.MeasuredCost;
+const TreeExtractor = eg.TreeExtractor;
+const DagExtractor = eg.DagExtractor;
+
+// ============================================================================
+// 1. Symbolic Math Language + Constant Folding Analysis
+// ============================================================================
+
+const Math = union(enum) {
+    num: i64,
+    sym: u8,
+    add: [2]Id,
+    sub: [2]Id,
+    mul: [2]Id,
+    div: [2]Id,
+    shl: [2]Id,
+
+    pub fn children(self: *const Math) []const Id {
+        return switch (self.*) {
+            .num, .sym => &.{},
+            .add => |*c| c,
+            .sub => |*c| c,
+            .mul => |*c| c,
+            .div => |*c| c,
+            .shl => |*c| c,
+        };
+    }
+
+    pub fn childrenMut(self: *Math) []Id {
+        return switch (self.*) {
+            .num, .sym => &.{},
+            .add => |*c| c,
+            .sub => |*c| c,
+            .mul => |*c| c,
+            .div => |*c| c,
+            .shl => |*c| c,
+        };
+    }
+};
+
+const ConstantFold = struct {
+    pub const Data = ?i64;
+
+    pub fn make(egraph: *const EGraph(Math, ConstantFold), enode: *const Math) Data {
+        return switch (enode.*) {
+            .num => |n| n,
+            .sym => null,
+            .add => |c| blk: {
+                const a = egraph.classData(c[0]).* orelse break :blk null;
+                const b = egraph.classData(c[1]).* orelse break :blk null;
+                break :blk std.math.add(i64, a, b) catch null;
+            },
+            .sub => |c| blk: {
+                const a = egraph.classData(c[0]).* orelse break :blk null;
+                const b = egraph.classData(c[1]).* orelse break :blk null;
+                break :blk std.math.sub(i64, a, b) catch null;
+            },
+            .mul => |c| blk: {
+                const a = egraph.classData(c[0]).* orelse break :blk null;
+                const b = egraph.classData(c[1]).* orelse break :blk null;
+                break :blk std.math.mul(i64, a, b) catch null;
+            },
+            .div => |c| blk: {
+                const a = egraph.classData(c[0]).* orelse break :blk null;
+                const b = egraph.classData(c[1]).* orelse break :blk null;
+                if (b == 0) break :blk null;
+                if (a == std.math.minInt(i64) and b == -1) break :blk null;
+                if (@rem(a, b) != 0) break :blk null;
+                break :blk @divTrunc(a, b);
+            },
+            .shl => |c| blk: {
+                const a = egraph.classData(c[0]).* orelse break :blk null;
+                const b = egraph.classData(c[1]).* orelse break :blk null;
+                if (b < 0 or b >= 63) break :blk null;
+                const shift: u6 = @intCast(b);
+                break :blk std.math.shl(i64, a, shift);
+            },
+        };
+    }
+
+    pub fn merge(a: *Data, b: Data) DidMerge {
+        if (a.* == null and b != null) {
+            a.* = b;
+            return .left;
+        }
+        if (a.* != null and b == null) {
+            return .right;
+        }
+        return .none;
+    }
+
+    pub fn modify(egraph: *EGraph(Math, ConstantFold), id: Id) Allocator.Error!void {
+        if (egraph.classData(id).*) |val| {
+            const num_id = try egraph.add(.{ .num = val });
+            _ = try egraph.union_(id, num_id);
+        }
+    }
+};
+
+fn isVar0NonZero(egraph: *const EGraph(Math, ConstantFold), _: Id, subst: *const eg.Subst) bool {
+    const id = subst.get(.fromIndex(0)) orelse return false;
+    const val = egraph.classData(id).* orelse return false;
+    return val != 0;
+}
+
+// ============================================================================
+// Test 1: UnionFind basic + path compression + determinism
+// ============================================================================
+
+test "UnionFind: path compression and deterministic canonical roots" {
+    var uf: UnionFind = .{};
+    defer uf.deinit(testing.allocator);
+
+    const a = try uf.makeSet(testing.allocator);
+    const b = try uf.makeSet(testing.allocator);
+    const c = try uf.makeSet(testing.allocator);
+    const d = try uf.makeSet(testing.allocator);
+
+    try testing.expectEqual(a, uf.unionRoots(b, a));
+    try testing.expectEqual(c, uf.unionRoots(d, c));
+    try testing.expectEqual(a, uf.unionRoots(c, a));
+
+    try testing.expectEqual(a, uf.find(d));
+    try testing.expectEqual(a, uf.findMut(d));
+    try testing.expect(uf.isCanonical(a));
+    try testing.expect(!uf.isCanonical(d));
+
+    var copy = try uf.clone(testing.allocator);
+    defer copy.deinit(testing.allocator);
+    try testing.expectEqual(a, copy.find(d));
+}
+
+// ============================================================================
+// Test 2: Hashconsing, deep congruence closure chains, determinism
+// ============================================================================
+
+test "EGraph: hashconsing and cascading congruence closure" {
+    var g = EGraph(Math, NoAnalysis).init(testing.allocator);
+    defer g.deinit();
+
+    const a = try g.add(.{ .sym = 'a' });
+    const b = try g.add(.{ .sym = 'b' });
+    const c = try g.add(.{ .sym = 'c' });
+
+    // O(1) hashcons deduplication
+    const a_dup = try g.add(.{ .sym = 'a' });
+    try testing.expectEqual(a, a_dup);
+
+    // Build two deep isomorphic chains:
+    //   f1 = (a + c), f2 = f1 * c, f3 = f2 + f1
+    //   g1 = (b + c), g2 = g1 * c, g3 = g2 + g1
+    const f1 = try g.add(.{ .add = .{ a, c } });
+    const f2 = try g.add(.{ .mul = .{ f1, c } });
+    const f3 = try g.add(.{ .add = .{ f2, f1 } });
+
+    const g1 = try g.add(.{ .add = .{ b, c } });
+    const g2 = try g.add(.{ .mul = .{ g1, c } });
+    const g3 = try g.add(.{ .add = .{ g2, g1 } });
+
+    try testing.expect(!g.areEquivalent(f3, g3));
+    try testing.expect(try g.union_(a, b));
+    try testing.expect(!g.clean);
+
+    const merges = try g.rebuild();
+    try testing.expect(merges >= 3);
+    try testing.expect(g.clean);
+    try g.checkInvariants();
+
+    try testing.expect(g.areEquivalent(f1, g1));
+    try testing.expect(g.areEquivalent(f2, g2));
+    try testing.expect(g.areEquivalent(f3, g3));
+
+    // Deterministic canonical root: smaller Id wins
+    try testing.expectEqual(a, g.find(b));
+    try testing.expectEqual(f3, g.find(g3));
+
+    // Hashcons lookup finds canonicalized expression
+    const found = try g.lookup(.{ .add = .{ b, c } });
+    try testing.expectEqual(g.find(f1), found.?);
+}
+
+// ============================================================================
+// Test 3: Cycles and zero-cost nodes in TreeExtractor & DagExtractor
+// ============================================================================
+
+test "Extractors: cycle-free extraction on cyclic e-graphs with zero-cost nodes" {
+    const CycleLang = union(enum) {
+        leaf: u32,
+        wrap_zero: [1]Id,
+        combine: [2]Id,
+
+        pub fn children(self: *const @This()) []const Id {
+            return switch (self.*) {
+                .leaf => &.{},
+                .wrap_zero => |*c| c,
+                .combine => |*c| c,
+            };
+        }
+        pub fn childrenMut(self: *@This()) []Id {
+            return switch (self.*) {
+                .leaf => &.{},
+                .wrap_zero => |*c| c,
+                .combine => |*c| c,
+            };
+        }
+    };
+
+    const ZeroWrapCost = struct {
+        pub const Cost = usize;
+        pub fn nodeCost(_: *const @This(), node: *const CycleLang) usize {
+            return switch (node.*) {
+                .leaf => 2,
+                .wrap_zero => 0, // Zero-cost cycle hazard!
+                .combine => 3,
+            };
+        }
+    };
+
+    var g = EGraph(CycleLang, NoAnalysis).init(testing.allocator);
+    defer g.deinit();
+
+    const x = try g.add(.{ .leaf = 1 });
+    const wx = try g.add(.{ .wrap_zero = .{x} });
+    const wwx = try g.add(.{ .wrap_zero = .{wx} });
+    // Create self-cycle x == wrap_zero(x) and mutual cycle!
+    _ = try g.union_(x, wx);
+    _ = try g.union_(wx, wwx);
+
+    const root = try g.add(.{ .combine = .{ x, x } });
+    _ = try g.rebuild();
+    try g.checkInvariants();
+
+    const cost_fn = ZeroWrapCost{};
+
+    // TreeExtractor must terminate cycle-free: combine(leaf, leaf) = 3 + 2 + 2 = 7
+    var te = try TreeExtractor(CycleLang, NoAnalysis, ZeroWrapCost).init(testing.allocator, &g, &cost_fn);
+    defer te.deinit();
+    var tree_res = try te.extractBest(root);
+    defer tree_res.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 7), tree_res.cost);
+    try testing.expectEqual(@as(usize, 3), tree_res.expr.len());
+
+    // DagExtractor must terminate cycle-free AND deduplicate shared `x`: 3 + 2 = 5!
+    const de = DagExtractor(CycleLang, NoAnalysis, ZeroWrapCost).init(testing.allocator, &g, &cost_fn, .{});
+    var dag_res = try de.extract(root);
+    defer dag_res.deinit(testing.allocator);
+    try testing.expect(dag_res.is_exact);
+    try testing.expectEqual(@as(usize, 5), dag_res.cost);
+    try testing.expectEqual(@as(usize, 2), dag_res.dag.len());
+}
+
+// ============================================================================
+// Test 4: Algebraic Arithmetic + ConstantFold Analysis + BackoffScheduler
+// ============================================================================
+
+test "Equality Saturation: (x * 2) / 2 -> x with ConstantFold & BackoffScheduler" {
+    var g = EGraph(Math, ConstantFold).init(testing.allocator);
+    defer g.deinit();
+
+    const x = try g.add(.{ .sym = 'x' });
+    const two = try g.add(.{ .num = 2 });
+    const mul = try g.add(.{ .mul = .{ x, two } });
+    const root = try g.add(.{ .div = .{ mul, two } });
+
+    // Also add a pure constant expression: (3 + 4) * 6 -> 42 via ConstantFold analysis!
+    const three = try g.add(.{ .num = 3 });
+    const four = try g.add(.{ .num = 4 });
+    const six = try g.add(.{ .num = 6 });
+    const sum34 = try g.add(.{ .add = .{ three, four } });
+    const prod42 = try g.add(.{ .mul = .{ sum34, six } });
+
+    // And a guarded conditional division: (3 + 4) / (3 + 4) -> 1 (guarded by non-zero analysis!)
+    const self_div = try g.add(.{ .div = .{ sum34, sum34 } });
+
+    _ = try g.rebuild();
+    try testing.expectEqual(@as(?i64, 42), g.classData(prod42).*);
+
+    // Comptime patterns (zero heap allocations!)
+    const v0: Id = .fromIndex(0);
+    const v1: Id = .fromIndex(1);
+    const v2: Id = .fromIndex(2);
+
+    const rules = [_]Rewrite(Math, ConstantFold){
+        // ?a * 2 -> ?a << 1
+        Rewrite(Math, ConstantFold).init(
+            "mul-two-to-shl",
+            Pattern(Math).fromSlice(&.{
+                .{ .variable = .fromIndex(0) },
+                .{ .enode = .{ .num = 2 } },
+                .{ .enode = .{ .mul = .{ v0, v1 } } },
+            }),
+            Pattern(Math).fromSlice(&.{
+                .{ .variable = .fromIndex(0) },
+                .{ .enode = .{ .num = 1 } },
+                .{ .enode = .{ .shl = .{ v0, v1 } } },
+            }),
+        ),
+        // (?a * ?b) / ?c -> ?a * (?b / ?c)
+        Rewrite(Math, ConstantFold).init(
+            "mul-div-assoc",
+            Pattern(Math).fromSlice(&.{
+                .{ .variable = .fromIndex(0) },
+                .{ .variable = .fromIndex(1) },
+                .{ .variable = .fromIndex(2) },
+                .{ .enode = .{ .mul = .{ v0, v1 } } },
+                .{ .enode = .{ .div = .{ .fromIndex(3), v2 } } },
+            }),
+            Pattern(Math).fromSlice(&.{
+                .{ .variable = .fromIndex(0) },
+                .{ .variable = .fromIndex(1) },
+                .{ .variable = .fromIndex(2) },
+                .{ .enode = .{ .div = .{ v1, v2 } } },
+                .{ .enode = .{ .mul = .{ v0, .fromIndex(3) } } },
+            }),
+        ),
+        // ?a * 1 -> ?a
+        Rewrite(Math, ConstantFold).init(
+            "mul-one",
+            Pattern(Math).fromSlice(&.{
+                .{ .variable = .fromIndex(0) },
+                .{ .enode = .{ .num = 1 } },
+                .{ .enode = .{ .mul = .{ v0, v1 } } },
+            }),
+            Pattern(Math).fromSlice(&.{
+                .{ .variable = .fromIndex(0) },
+            }),
+        ),
+        // ?a * ?b -> ?b * ?a (commutativity — tests BackoffScheduler)
+        Rewrite(Math, ConstantFold).init(
+            "mul-comm",
+            Pattern(Math).fromSlice(&.{
+                .{ .variable = .fromIndex(0) },
+                .{ .variable = .fromIndex(1) },
+                .{ .enode = .{ .mul = .{ v0, v1 } } },
+            }),
+            Pattern(Math).fromSlice(&.{
+                .{ .variable = .fromIndex(0) },
+                .{ .variable = .fromIndex(1) },
+                .{ .enode = .{ .mul = .{ v1, v0 } } },
+            }),
+        ),
+        // ?a + ?b -> ?b + ?a
+        Rewrite(Math, ConstantFold).init(
+            "add-comm",
+            Pattern(Math).fromSlice(&.{
+                .{ .variable = .fromIndex(0) },
+                .{ .variable = .fromIndex(1) },
+                .{ .enode = .{ .add = .{ v0, v1 } } },
+            }),
+            Pattern(Math).fromSlice(&.{
+                .{ .variable = .fromIndex(0) },
+                .{ .variable = .fromIndex(1) },
+                .{ .enode = .{ .add = .{ v1, v0 } } },
+            }),
+        ),
+        // Conditional guard: ?a / ?a -> 1 ONLY when Analysis proves ?a != 0!
+        Rewrite(Math, ConstantFold).initConditional(
+            "div-self-nonzero",
+            Pattern(Math).fromSlice(&.{
+                .{ .variable = .fromIndex(0) },
+                .{ .enode = .{ .div = .{ v0, v0 } } },
+            }),
+            Pattern(Math).fromSlice(&.{
+                .{ .enode = .{ .num = 1 } },
+            }),
+            isVar0NonZero,
+        ),
+    };
+
+    const runner = Runner(Math, ConstantFold).init(.{
+        .iter_limit = 20,
+        .node_limit = 2_000,
+        .io = testing.io,
+        .scheduler = .{ .backoff = .{ .match_limit = 64, .ban_length = 2 } },
+    });
+
+    var report = try runner.run(&g, &rules);
+    defer report.deinit(testing.allocator);
+
+    try g.checkInvariants();
+    try testing.expect(report.iterations >= 1);
+    try testing.expect(g.areEquivalent(root, x));
+    try testing.expectEqual(@as(?i64, 1), g.classData(self_div).*);
+
+    const ast_size = AstSize(Math){};
+    var extractor = try TreeExtractor(Math, ConstantFold, AstSize(Math)).init(testing.allocator, &g, &ast_size);
+    defer extractor.deinit();
+
+    var best_root = try extractor.extractBest(root);
+    defer best_root.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), best_root.cost);
+    try testing.expectEqual(Math{ .sym = 'x' }, best_root.expr.rootNode().*);
+
+    var best_42 = try extractor.extractBest(prod42);
+    defer best_42.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), best_42.cost);
+    try testing.expectEqual(Math{ .num = 42 }, best_42.expr.rootNode().*);
+
+    var best_div = try extractor.extractBest(self_div);
+    defer best_div.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), best_div.cost);
+    try testing.expectEqual(Math{ .num = 1 }, best_div.expr.rootNode().*);
+}
+
+// ============================================================================
+// Test 5: ML Tensor-Graph Fusion + Measured-Latency DAG Extraction
+//         (Transformer block: RMSNorm + Linear + Bias + SiLU + Residual &
+//          FlashAttention + Shared Multi-Consumer Intermediates!)
+// ============================================================================
+
+const TensorOp = enum(u8) {
+    input,
+    rms_norm,
+    linear,
+    bias_add,
+    silu,
+    residual_add,
+    matmul,
+    transpose,
+    softmax,
+    mul,
+    // Lowered / Fused Macro Kernel Candidates (coexisting in the same e-classes!)
+    fused_rms_linear_bias_silu_res,
+    fused_linear_bias_silu,
+    fused_rms_linear,
+    flash_attention,
+};
+
+const TensorNode = struct {
+    op: TensorOp,
+    tag: u16 = 0, // tensor ID or kernel variant ID
+    args: SmallIds(6) = .{},
+
+    pub fn leaf(tag: u16) TensorNode {
+        return .{ .op = .input, .tag = tag, .args = .{} };
+    }
+
+    pub fn make(op: TensorOp, ids: []const Id) TensorNode {
+        return .{ .op = op, .tag = 0, .args = SmallIds(6).init(ids) };
+    }
+
+    pub fn makeTagged(op: TensorOp, tag: u16, ids: []const Id) TensorNode {
+        return .{ .op = op, .tag = tag, .args = SmallIds(6).init(ids) };
+    }
+
+    pub fn children(self: *const TensorNode) []const Id {
+        return self.args.slice();
+    }
+
+    pub fn childrenMut(self: *TensorNode) []Id {
+        return self.args.sliceMut();
+    }
+};
+
+test "ML Tensor-Graph Fusion: Transformer block FlashAttention & Fused Epilogue racing" {
+    var g = EGraph(TensorNode, NoAnalysis).init(testing.allocator);
+    defer g.deinit();
+
+    // Inputs
+    const x = try g.add(TensorNode.leaf(0));
+    const w_norm = try g.add(TensorNode.leaf(1));
+    const w_lin = try g.add(TensorNode.leaf(2));
+    const bias = try g.add(TensorNode.leaf(3));
+    const q = try g.add(TensorNode.leaf(4));
+    const k = try g.add(TensorNode.leaf(5));
+    const v = try g.add(TensorNode.leaf(6));
+
+    // Structural subgraph 1: residual + silu(linear(rms_norm(x, w_norm), w_lin) + bias)
+    const norm = try g.add(TensorNode.make(.rms_norm, &.{ x, w_norm }));
+    const lin = try g.add(TensorNode.make(.linear, &.{ norm, w_lin }));
+    const biased = try g.add(TensorNode.make(.bias_add, &.{ lin, bias }));
+    const act = try g.add(TensorNode.make(.silu, &.{biased}));
+    const mlp_out = try g.add(TensorNode.make(.residual_add, &.{ act, x }));
+
+    // Structural subgraph 2: softmax(Q @ K^T) @ V
+    const kt = try g.add(TensorNode.make(.transpose, &.{k}));
+    const qk = try g.add(TensorNode.make(.matmul, &.{ q, kt }));
+    const probs = try g.add(TensorNode.make(.softmax, &.{qk}));
+    const attn_out = try g.add(TensorNode.make(.matmul, &.{ probs, v }));
+
+    // Combine attention + MLP output
+    const block_out = try g.add(TensorNode.make(.residual_add, &.{ attn_out, mlp_out }));
+
+    // Define fusion rewrite rules using PatternBuilder
+    var pb_attn_lhs = PatternBuilder(TensorNode).init(testing.allocator);
+    defer pb_attn_lhs.deinit();
+    const pq = try pb_attn_lhs.variable(0);
+    const pk = try pb_attn_lhs.variable(1);
+    const pv = try pb_attn_lhs.variable(2);
+    const pkt = try pb_attn_lhs.node(TensorNode.make(.transpose, &.{pk}));
+    const pqk = try pb_attn_lhs.node(TensorNode.make(.matmul, &.{ pq, pkt }));
+    const psm = try pb_attn_lhs.node(TensorNode.make(.softmax, &.{pqk}));
+    _ = try pb_attn_lhs.node(TensorNode.make(.matmul, &.{ psm, pv }));
+    var attn_lhs = try pb_attn_lhs.buildOwned();
+    defer attn_lhs.deinit(testing.allocator);
+
+    var pb_attn_rhs = PatternBuilder(TensorNode).init(testing.allocator);
+    defer pb_attn_rhs.deinit();
+    const rq = try pb_attn_rhs.variable(0);
+    const rk = try pb_attn_rhs.variable(1);
+    const rv = try pb_attn_rhs.variable(2);
+    _ = try pb_attn_rhs.node(TensorNode.make(.flash_attention, &.{ rq, rk, rv }));
+    var attn_rhs = try pb_attn_rhs.buildOwned();
+    defer attn_rhs.deinit(testing.allocator);
+
+    // Fusion rule: residual_add(silu(bias_add(linear(rms_norm(x, wn), wl), b)), r)
+    //           -> fused_rms_linear_bias_silu_res(x, wn, wl, b, r)
+    var pb_mlp_lhs = PatternBuilder(TensorNode).init(testing.allocator);
+    defer pb_mlp_lhs.deinit();
+    const px = try pb_mlp_lhs.variable(0);
+    const pwn = try pb_mlp_lhs.variable(1);
+    const pwl = try pb_mlp_lhs.variable(2);
+    const pbias = try pb_mlp_lhs.variable(3);
+    const pres = try pb_mlp_lhs.variable(4);
+    const pnorm = try pb_mlp_lhs.node(TensorNode.make(.rms_norm, &.{ px, pwn }));
+    const plin = try pb_mlp_lhs.node(TensorNode.make(.linear, &.{ pnorm, pwl }));
+    const pba = try pb_mlp_lhs.node(TensorNode.make(.bias_add, &.{ plin, pbias }));
+    const psilu = try pb_mlp_lhs.node(TensorNode.make(.silu, &.{pba}));
+    _ = try pb_mlp_lhs.node(TensorNode.make(.residual_add, &.{ psilu, pres }));
+    var mlp_lhs = try pb_mlp_lhs.buildOwned();
+    defer mlp_lhs.deinit(testing.allocator);
+
+    var pb_mlp_rhs = PatternBuilder(TensorNode).init(testing.allocator);
+    defer pb_mlp_rhs.deinit();
+    const rx = try pb_mlp_rhs.variable(0);
+    const rwn = try pb_mlp_rhs.variable(1);
+    const rwl = try pb_mlp_rhs.variable(2);
+    const rbias = try pb_mlp_rhs.variable(3);
+    const rres = try pb_mlp_rhs.variable(4);
+    _ = try pb_mlp_rhs.node(TensorNode.make(.fused_rms_linear_bias_silu_res, &.{ rx, rwn, rwl, rbias, rres }));
+    var mlp_rhs = try pb_mlp_rhs.buildOwned();
+    defer mlp_rhs.deinit(testing.allocator);
+
+    // Partial fusion alternative: silu(bias_add(linear(h, wl), b)) -> fused_linear_bias_silu(h, wl, b)
+    var pb_part_lhs = PatternBuilder(TensorNode).init(testing.allocator);
+    defer pb_part_lhs.deinit();
+    const ph = try pb_part_lhs.variable(0);
+    const pwl2 = try pb_part_lhs.variable(1);
+    const pb2 = try pb_part_lhs.variable(2);
+    const plin2 = try pb_part_lhs.node(TensorNode.make(.linear, &.{ ph, pwl2 }));
+    const pba2 = try pb_part_lhs.node(TensorNode.make(.bias_add, &.{ plin2, pb2 }));
+    _ = try pb_part_lhs.node(TensorNode.make(.silu, &.{pba2}));
+    var part_lhs = try pb_part_lhs.buildOwned();
+    defer part_lhs.deinit(testing.allocator);
+
+    var pb_part_rhs = PatternBuilder(TensorNode).init(testing.allocator);
+    defer pb_part_rhs.deinit();
+    const rh = try pb_part_rhs.variable(0);
+    const rwl2 = try pb_part_rhs.variable(1);
+    const rb2 = try pb_part_rhs.variable(2);
+    _ = try pb_part_rhs.node(TensorNode.make(.fused_linear_bias_silu, &.{ rh, rwl2, rb2 }));
+    var part_rhs = try pb_part_rhs.buildOwned();
+    defer part_rhs.deinit(testing.allocator);
+
+    const rules = [_]Rewrite(TensorNode, NoAnalysis){
+        Rewrite(TensorNode, NoAnalysis).init("flash-attn", attn_lhs.asPattern(), attn_rhs.asPattern()),
+        Rewrite(TensorNode, NoAnalysis).init("fused-mlp-full", mlp_lhs.asPattern(), mlp_rhs.asPattern()),
+        Rewrite(TensorNode, NoAnalysis).init("fused-linear-epilogue", part_lhs.asPattern(), part_rhs.asPattern()),
+    };
+
+    const runner = Runner(TensorNode, NoAnalysis).init(.{
+        .iter_limit = 10,
+        .node_limit = 1_000,
+        .scheduler = .simple,
+    });
+    var report = try runner.run(&g, &rules);
+    defer report.deinit(testing.allocator);
+    try testing.expectEqual(eg.StopReason.saturated, report.stop_reason);
+    try g.checkInvariants();
+
+    // Attach measured GPU latencies (microseconds) using MeasuredCost!
+    var measured = MeasuredCost(TensorNode).init(testing.allocator, 100.0);
+    defer measured.deinit();
+
+    const fallback = struct {
+        fn opLatency(_: ?*anyopaque, node: *const TensorNode) f64 {
+            return switch (node.op) {
+                .input => 0.0,
+                .rms_norm => 18.0,
+                .linear => 42.0,
+                .bias_add => 8.0,
+                .silu => 9.0,
+                .residual_add => 7.0,
+                .transpose => 6.0,
+                .matmul => 55.0,
+                .softmax => 24.0,
+                .mul => 6.0,
+                .fused_linear_bias_silu => 46.0, // faster than 42+8+9=59
+                .fused_rms_linear_bias_silu_res => 54.0, // faster than 18+46+7=71 and 18+42+8+9+7=84
+                .fused_rms_linear => 52.0,
+                .flash_attention => 62.0, // much faster than 6+55+24+55=140!
+            };
+        }
+    };
+    measured.setFallback(fallback.opLatency, null);
+
+    // Override a specific measured kernel instance (e.g., benchmarked FlashAttention = 58.5 us)
+    try measured.setCostCanonical(&g, TensorNode.make(.flash_attention, &.{ q, k, v }), 58.5);
+
+    const dag_ext = DagExtractor(TensorNode, NoAnalysis, MeasuredCost(TensorNode)).init(
+        testing.allocator,
+        &g,
+        &measured,
+        .{},
+    );
+    var res = try dag_ext.extract(block_out);
+    defer res.deinit(testing.allocator);
+
+    try testing.expect(res.is_exact);
+    // Expected optimal latency: flash_attention (58.5) + fused_rms_linear_bias_silu_res (54.0) + final residual_add (7.0) = 119.5 us
+    try testing.expectApproxEqAbs(@as(f64, 119.5), res.cost, 1e-9);
+
+    // Verify both macro kernels were chosen in the extracted DAG!
+    var has_flash = false;
+    var has_fused_mlp = false;
+    for (res.dag.slice()) |n| {
+        if (n.op == .flash_attention) has_flash = true;
+        if (n.op == .fused_rms_linear_bias_silu_res) has_fused_mlp = true;
+    }
+    try testing.expect(has_flash);
+    try testing.expect(has_fused_mlp);
+}
+
+test "ML DAG Extraction: shared multi-consumer intermediate (DagExtractor beats TreeExtractor)" {
+    // Classic SwiGLU / Dual-Projection sharing trap:
+    //   norm = rms_norm(x, w_norm)             [cost: 10.0 us]
+    //   gate = linear(norm, w_gate)            [cost:  5.0 us]  vs  fused_rms_linear(x, w_norm, w_gate) [cost: 13.0 us]
+    //   up   = linear(norm, w_up)              [cost:  5.0 us]  vs  fused_rms_linear(x, w_norm, w_up)   [cost: 13.0 us]
+    //   out  = mul(gate, up)                   [cost:  2.0 us]
+    //
+    // Naive TreeExtractor evaluates gate & up independently:
+    //   gate: fused (13) < unfused (5 + 10 = 15) -> picks fused (13)
+    //   up:   fused (13) < unfused (5 + 10 = 15) -> picks fused (13)
+    //   Total execution cost = 2 + 13 + 13 = 28.0 us!
+    //
+    // True DAG-aware DagExtractor shares `norm` across both projections:
+    //   norm (10) + gate (5) + up (5) + mul (2) = 22.0 us!
+    var g = EGraph(TensorNode, NoAnalysis).init(testing.allocator);
+    defer g.deinit();
+
+    const x = try g.add(TensorNode.leaf(0));
+    const w_norm = try g.add(TensorNode.leaf(1));
+    const w_gate = try g.add(TensorNode.leaf(2));
+    const w_up = try g.add(TensorNode.leaf(3));
+
+    const norm = try g.add(TensorNode.make(.rms_norm, &.{ x, w_norm }));
+    const gate = try g.add(TensorNode.make(.linear, &.{ norm, w_gate }));
+    const up = try g.add(TensorNode.make(.linear, &.{ norm, w_up }));
+
+    // Add competing fused macro candidates directly via `addEquivalent`!
+    _ = try g.addEquivalent(gate, TensorNode.make(.fused_rms_linear, &.{ x, w_norm, w_gate }));
+    _ = try g.addEquivalent(up, TensorNode.make(.fused_rms_linear, &.{ x, w_norm, w_up }));
+
+    const out = try g.add(TensorNode.make(.mul, &.{ gate, up }));
+    _ = try g.rebuild();
+    try g.checkInvariants();
+
+    var measured = MeasuredCost(TensorNode).init(testing.allocator, 1.0);
+    defer measured.deinit();
+    const cost_cb = struct {
+        fn f(_: ?*anyopaque, node: *const TensorNode) f64 {
+            return switch (node.op) {
+                .input => 0.0,
+                .rms_norm => 10.0,
+                .linear => 5.0,
+                .fused_rms_linear => 13.0,
+                .mul => 2.0,
+                else => 100.0,
+            };
+        }
+    };
+    measured.setFallback(cost_cb.f, null);
+
+    // 1. Naive TreeExtractor gets trapped at 28.0 us!
+    var te = try TreeExtractor(TensorNode, NoAnalysis, MeasuredCost(TensorNode)).init(testing.allocator, &g, &measured);
+    defer te.deinit();
+    var tree_res = try te.extractBest(out);
+    defer tree_res.deinit(testing.allocator);
+    try testing.expectApproxEqAbs(@as(f64, 28.0), tree_res.cost, 1e-9);
+
+    // 2. Exact Branch-and-Bound DagExtractor finds true global optimum 22.0 us!
+    const exact_de = DagExtractor(TensorNode, NoAnalysis, MeasuredCost(TensorNode)).init(
+        testing.allocator,
+        &g,
+        &measured,
+        .{ .exact_state_budget = 10_000 },
+    );
+    var exact_res = try exact_de.extract(out);
+    defer exact_res.deinit(testing.allocator);
+    try testing.expect(exact_res.is_exact);
+    try testing.expectApproxEqAbs(@as(f64, 22.0), exact_res.cost, 1e-9);
+
+    // Verify `rms_norm` appears EXACTLY ONCE in the extracted DAG!
+    var norm_count: usize = 0;
+    var linear_count: usize = 0;
+    var fused_count: usize = 0;
+    for (exact_res.dag.slice()) |n| {
+        if (n.op == .rms_norm) norm_count += 1;
+        if (n.op == .linear) linear_count += 1;
+        if (n.op == .fused_rms_linear) fused_count += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), norm_count);
+    try testing.expectEqual(@as(usize, 2), linear_count);
+    try testing.expectEqual(@as(usize, 0), fused_count);
+
+    // 3. Heuristic-only DagExtractor (exact_state_budget = 0 -> coordinated shared-subexpression swap!)
+    //    MUST ALSO find the 22.0 us shared optimum!
+    const heur_de = DagExtractor(TensorNode, NoAnalysis, MeasuredCost(TensorNode)).init(
+        testing.allocator,
+        &g,
+        &measured,
+        .{ .exact_state_budget = 0, .max_local_iters = 8 },
+    );
+    var heur_res = try heur_de.extract(out);
+    defer heur_res.deinit(testing.allocator);
+    try testing.expect(!heur_res.is_exact);
+    try testing.expectApproxEqAbs(@as(f64, 22.0), heur_res.cost, 1e-9);
+
+    // 4. Multi-root extraction (`gate` and `up` as separate outputs) shares `norm`: 10 + 5 + 5 = 20.0 us!
+    var multi_res = try exact_de.extractMulti(&.{ gate, up });
+    defer multi_res.deinit(testing.allocator);
+    try testing.expect(multi_res.is_exact);
+    try testing.expectApproxEqAbs(@as(f64, 20.0), multi_res.cost, 1e-9);
+    try testing.expectEqual(@as(usize, 2), multi_res.dag.rootSlice().len);
+}
+
+// ============================================================================
+// Test 6: Physics / Symbolic Expression Simplification (Elen-style!)
+//         sin^2(q) + cos^2(q) -> 1, x * 0 -> 0, shared subexpression DAG!
+// ============================================================================
+
+const SymPhys = union(enum) {
+    zero,
+    one,
+    var_id: u8,
+    sin: [1]Id,
+    cos: [1]Id,
+    sq: [1]Id,
+    add: [2]Id,
+    mul: [2]Id,
+
+    pub fn children(self: *const SymPhys) []const Id {
+        return switch (self.*) {
+            .zero, .one, .var_id => &.{},
+            .sin => |*c| c,
+            .cos => |*c| c,
+            .sq => |*c| c,
+            .add => |*c| c,
+            .mul => |*c| c,
+        };
+    }
+
+    pub fn childrenMut(self: *SymPhys) []Id {
+        return switch (self.*) {
+            .zero, .one, .var_id => &.{},
+            .sin => |*c| c,
+            .cos => |*c| c,
+            .sq => |*c| c,
+            .add => |*c| c,
+            .mul => |*c| c,
+        };
+    }
+};
+
+const PhysCost = struct {
+    pub const Cost = u64;
+    pub fn nodeCost(_: *const @This(), node: *const SymPhys) u64 {
+        return switch (node.*) {
+            .zero, .one, .var_id => 1,
+            .add => 2,
+            .mul, .sq => 3,
+            .sin, .cos => 20, // Expensive transcendental ops!
+        };
+    }
+};
+
+test "Physics/Symbolic Simplification: sin^2 + cos^2 -> 1, x * 0 -> 0, shared trig DAG" {
+    var g = EGraph(SymPhys, NoAnalysis).init(testing.allocator);
+    defer g.deinit();
+
+    const q = try g.add(.{ .var_id = 'q' });
+    const mass = try g.add(.{ .var_id = 'm' });
+    const grav = try g.add(.{ .var_id = 'g' });
+    const zero_id = try g.add(.zero);
+
+    // Expression 1 (energy norm): m * (sin(q)^2 + cos(q)^2) + (g * 0)  ==> simplifies to `m`!
+    const sq_val = try g.add(.{ .sin = .{q} });
+    const cq_val = try g.add(.{ .cos = .{q} });
+    const sin2 = try g.add(.{ .sq = .{sq_val} });
+    const cos2 = try g.add(.{ .sq = .{cq_val} });
+    const trig_sum = try g.add(.{ .add = .{ sin2, cos2 } });
+    const m_times_one = try g.add(.{ .mul = .{ mass, trig_sum } });
+    const g_times_zero = try g.add(.{ .mul = .{ grav, zero_id } });
+    const expr_energy = try g.add(.{ .add = .{ m_times_one, g_times_zero } });
+
+    // Expression 2 & 3 (shared trig torque outputs):
+    //   tau_a = m * sin(q) + g * cos(q)
+    //   tau_b = g * sin(q) + m * cos(q)
+    // Sharing sin(q) and cos(q) across tau_a and tau_b saves paying 20 + 20 twice!
+    const m_sin = try g.add(.{ .mul = .{ mass, sq_val } });
+    const g_cos = try g.add(.{ .mul = .{ grav, cq_val } });
+    const tau_a = try g.add(.{ .add = .{ m_sin, g_cos } });
+
+    const g_sin = try g.add(.{ .mul = .{ grav, sq_val } });
+    const m_cos = try g.add(.{ .mul = .{ mass, cq_val } });
+    const tau_b = try g.add(.{ .add = .{ g_sin, m_cos } });
+
+    const v0: Id = .fromIndex(0);
+    const v1: Id = .fromIndex(1);
+
+    const rules = [_]Rewrite(SymPhys, NoAnalysis){
+        // sin(?x)^2 + cos(?x)^2 -> 1
+        Rewrite(SymPhys, NoAnalysis).init(
+            "pythagorean",
+            Pattern(SymPhys).fromSlice(&.{
+                .{ .variable = .fromIndex(0) }, // 0: ?x
+                .{ .enode = .{ .sin = .{v0} } }, // 1: sin(?x)
+                .{ .enode = .{ .cos = .{v0} } }, // 2: cos(?x)
+                .{ .enode = .{ .sq = .{v1} } }, // 3: sin(?x)^2
+                .{ .enode = .{ .sq = .{.fromIndex(2)} } }, // 4: cos(?x)^2
+                .{ .enode = .{ .add = .{ .fromIndex(3), .fromIndex(4) } } }, // 5: sum
+            }),
+            Pattern(SymPhys).fromSlice(&.{
+                .{ .enode = .one },
+            }),
+        ),
+        // ?x * 1 -> ?x
+        Rewrite(SymPhys, NoAnalysis).init(
+            "mul-one",
+            Pattern(SymPhys).fromSlice(&.{
+                .{ .variable = .fromIndex(0) },
+                .{ .enode = .one },
+                .{ .enode = .{ .mul = .{ v0, v1 } } },
+            }),
+            Pattern(SymPhys).fromSlice(&.{
+                .{ .variable = .fromIndex(0) },
+            }),
+        ),
+        // ?x * 0 -> 0
+        Rewrite(SymPhys, NoAnalysis).init(
+            "mul-zero",
+            Pattern(SymPhys).fromSlice(&.{
+                .{ .variable = .fromIndex(0) },
+                .{ .enode = .zero },
+                .{ .enode = .{ .mul = .{ v0, v1 } } },
+            }),
+            Pattern(SymPhys).fromSlice(&.{
+                .{ .enode = .zero },
+            }),
+        ),
+        // ?x + 0 -> ?x
+        Rewrite(SymPhys, NoAnalysis).init(
+            "add-zero",
+            Pattern(SymPhys).fromSlice(&.{
+                .{ .variable = .fromIndex(0) },
+                .{ .enode = .zero },
+                .{ .enode = .{ .add = .{ v0, v1 } } },
+            }),
+            Pattern(SymPhys).fromSlice(&.{
+                .{ .variable = .fromIndex(0) },
+            }),
+        ),
+    };
+
+    const runner = Runner(SymPhys, NoAnalysis).init(.{
+        .iter_limit = 16,
+        .node_limit = 2_000,
+        .scheduler = .simple,
+    });
+    var report = try runner.run(&g, &rules);
+    defer report.deinit(testing.allocator);
+
+    try g.checkInvariants();
+    try testing.expectEqual(eg.StopReason.saturated, report.stop_reason);
+    try testing.expect(g.areEquivalent(expr_energy, mass));
+
+    const pcost = PhysCost{};
+    const dag_ext = DagExtractor(SymPhys, NoAnalysis, PhysCost).init(testing.allocator, &g, &pcost, .{});
+
+    // Energy expression simplifies all the way to single leaf `m` (cost 1).
+    var energy_res = try dag_ext.extract(expr_energy);
+    defer energy_res.deinit(testing.allocator);
+    try testing.expectEqual(@as(u64, 1), energy_res.cost);
+    try testing.expectEqual(SymPhys{ .var_id = 'm' }, energy_res.dag.rootNode().*);
+
+    // Multi-root extraction for (tau_a, tau_b):
+    // Unique nodes: q(1) + m(1) + g(1) + sin(20) + cos(20) + 4*mul(12) + 2*add(4) = 59
+    // Tree extraction separately would cost: (1+1+20+3 + 1+1+20+3 + 2)*2 = 104!
+    var te = try TreeExtractor(SymPhys, NoAnalysis, PhysCost).init(testing.allocator, &g, &pcost);
+    defer te.deinit();
+    const tree_sum = te.bestCost(tau_a).? + te.bestCost(tau_b).?;
+
+    var multi_res = try dag_ext.extractMulti(&.{ tau_a, tau_b });
+    defer multi_res.deinit(testing.allocator);
+    try testing.expect(multi_res.is_exact);
+    try testing.expectEqual(@as(u64, 59), multi_res.cost);
+    try testing.expect(multi_res.cost < tree_sum);
+
+    // Confirm sin and cos each appear ONCE in the extracted shared DAG.
+    var sin_count: usize = 0;
+    var cos_count: usize = 0;
+    for (multi_res.dag.slice()) |n| {
+        if (n == .sin) sin_count += 1;
+        if (n == .cos) cos_count += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), sin_count);
+    try testing.expectEqual(@as(usize, 1), cos_count);
+}
+
+// ============================================================================
+// Test 7: Heap-Backed Variable-Arity Language (custom clone/deinit/matches)
+// ============================================================================
+
+const HeapLang = struct {
+    op: u8,
+    kids: []Id,
+
+    pub fn children(self: *const HeapLang) []const Id {
+        return self.kids;
+    }
+
+    pub fn childrenMut(self: *HeapLang) []Id {
+        return self.kids;
+    }
+
+    pub fn clone(self: HeapLang, allocator: Allocator) Allocator.Error!HeapLang {
+        const dup = try allocator.dupe(Id, self.kids);
+        return .{ .op = self.op, .kids = dup };
+    }
+
+    pub fn deinit(self: *HeapLang, allocator: Allocator) void {
+        allocator.free(self.kids);
+        self.kids = &.{};
+    }
+
+    pub fn matches(a: HeapLang, b: HeapLang) bool {
+        return a.op == b.op and a.kids.len == b.kids.len;
+    }
+};
+
+test "Heap-backed Language: custom clone/deinit/matches with zero leaks" {
+    var g = EGraph(HeapLang, NoAnalysis).init(testing.allocator);
+    defer g.deinit();
+
+    const a = try g.add(.{ .op = 'a', .kids = &.{} });
+    const b = try g.add(.{ .op = 'b', .kids = &.{} });
+    var k1 = [_]Id{ a, b };
+    var k2 = [_]Id{ b, a };
+    const f1 = try g.add(.{ .op = 'F', .kids = &k1 });
+    const f2 = try g.add(.{ .op = 'F', .kids = &k2 });
+
+    _ = try g.union_(a, b);
+    _ = try g.rebuild();
+    try g.checkInvariants();
+    try testing.expect(g.areEquivalent(f1, f2));
+
+    const ast = AstSize(HeapLang){};
+    const de = DagExtractor(HeapLang, NoAnalysis, AstSize(HeapLang)).init(testing.allocator, &g, &ast, .{});
+    var res = try de.extract(f1);
+    defer res.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 2), res.cost);
+}
+
+// ============================================================================
+// Test 8: OOM / Allocation Failure Safety & Zero-Leak Verification
+// ============================================================================
+
+fn oomScenarioCore(allocator: Allocator) !void {
+    var g = EGraph(Math, ConstantFold).init(allocator);
+    defer g.deinit();
+
+    const x = try g.add(.{ .sym = 'x' });
+    const two = try g.add(.{ .num = 2 });
+    const three = try g.add(.{ .num = 3 });
+    const m1 = try g.add(.{ .mul = .{ x, two } });
+    const m2 = try g.add(.{ .mul = .{ x, three } });
+    const sum = try g.add(.{ .add = .{ m1, m2 } });
+    const d = try g.add(.{ .div = .{ m1, two } });
+
+    _ = try g.union_(two, three);
+    _ = try g.rebuild();
+
+    const v0: Id = .fromIndex(0);
+    const v1: Id = .fromIndex(1);
+    const rules = [_]Rewrite(Math, ConstantFold){
+        Rewrite(Math, ConstantFold).init(
+            "add-comm",
+            Pattern(Math).fromSlice(&.{
+                .{ .variable = .fromIndex(0) },
+                .{ .variable = .fromIndex(1) },
+                .{ .enode = .{ .add = .{ v0, v1 } } },
+            }),
+            Pattern(Math).fromSlice(&.{
+                .{ .variable = .fromIndex(0) },
+                .{ .variable = .fromIndex(1) },
+                .{ .enode = .{ .add = .{ v1, v0 } } },
+            }),
+        ),
+    };
+
+    const runner = Runner(Math, ConstantFold).init(.{
+        .iter_limit = 3,
+        .node_limit = 100,
+        .scheduler = .simple,
+    });
+    var report = try runner.run(&g, &rules);
+    defer report.deinit(allocator);
+
+    const ast = AstSize(Math){};
+    var te = try TreeExtractor(Math, ConstantFold, AstSize(Math)).init(allocator, &g, &ast);
+    defer te.deinit();
+    var tr = try te.extractBest(sum);
+    defer tr.deinit(allocator);
+
+    const de = DagExtractor(Math, ConstantFold, AstSize(Math)).init(allocator, &g, &ast, .{});
+    var dr = try de.extractMulti(&.{ sum, d });
+    defer dr.deinit(allocator);
+}
+
+fn oomScenarioHeapLang(allocator: Allocator) !void {
+    var g = EGraph(HeapLang, NoAnalysis).init(allocator);
+    defer g.deinit();
+
+    const a = try g.add(.{ .op = 'a', .kids = &.{} });
+    const b = try g.add(.{ .op = 'b', .kids = &.{} });
+    var k1 = [_]Id{ a, b };
+    var k2 = [_]Id{ b, a };
+    const f1 = try g.add(.{ .op = 'F', .kids = &k1 });
+    _ = try g.add(.{ .op = 'F', .kids = &k2 });
+    _ = try g.union_(a, b);
+    _ = try g.rebuild();
+
+    const ast = AstSize(HeapLang){};
+    const de = DagExtractor(HeapLang, NoAnalysis, AstSize(HeapLang)).init(allocator, &g, &ast, .{});
+    var res = try de.extract(f1);
+    defer res.deinit(allocator);
+}
+
+test "OOM safety: zero leaks across all allocation failure points (value & heap languages)" {
+    try testing.checkAllAllocationFailures(testing.allocator, oomScenarioCore, .{});
+    try testing.checkAllAllocationFailures(testing.allocator, oomScenarioHeapLang, .{});
+}
+
+test "Runner: stop reasons (node_limit, iteration_limit) and RecExpr/DagExpr round-trip" {
+    var g = EGraph(Math, NoAnalysis).init(testing.allocator);
+    defer g.deinit();
+
+    var expr: eg.RecExpr(Math) = .{};
+    defer expr.deinit(testing.allocator);
+    const rx = try expr.add(testing.allocator, .{ .sym = 'x' });
+    const ry = try expr.add(testing.allocator, .{ .sym = 'y' });
+    _ = try expr.add(testing.allocator, .{ .add = .{ rx, ry } });
+
+    const root = try g.addRecExpr(&expr);
+
+    const v0: Id = .fromIndex(0);
+    const v1: Id = .fromIndex(1);
+    // Expansive rule: ?a -> (?a + 1) - 1 (creates fresh (?a + 1) classes every iter!)
+    const rules = [_]Rewrite(Math, NoAnalysis){
+        Rewrite(Math, NoAnalysis).init(
+            "expand",
+            Pattern(Math).fromSlice(&.{.{ .variable = .fromIndex(0) }}),
+            Pattern(Math).fromSlice(&.{
+                .{ .variable = .fromIndex(0) },
+                .{ .enode = .{ .num = 1 } },
+                .{ .enode = .{ .add = .{ v0, v1 } } },
+                .{ .enode = .{ .sub = .{ .fromIndex(2), v1 } } },
+            }),
+        ),
+    };
+
+    const runner_iter = Runner(Math, NoAnalysis).init(.{
+        .iter_limit = 2,
+        .node_limit = 10_000,
+        .scheduler = .simple,
+    });
+    var rep_iter = try runner_iter.run(&g, &rules);
+    defer rep_iter.deinit(testing.allocator);
+    try testing.expectEqual(eg.StopReason.iteration_limit, rep_iter.stop_reason);
+    try testing.expectEqual(@as(usize, 2), rep_iter.iterations);
+
+    const runner_node = Runner(Math, NoAnalysis).init(.{
+        .iter_limit = 100,
+        .node_limit = 20,
+        .scheduler = .simple,
+    });
+    var rep_node = try runner_node.run(&g, &rules);
+    defer rep_node.deinit(testing.allocator);
+    try testing.expectEqual(eg.StopReason.node_limit, rep_node.stop_reason);
+
+    // Extract DagExpr and re-ingest into a fresh EGraph via addDagExpr.
+    const ast = AstSize(Math){};
+    const de = DagExtractor(Math, NoAnalysis, AstSize(Math)).init(testing.allocator, &g, &ast, .{});
+    var dag_res = try de.extract(root);
+    defer dag_res.deinit(testing.allocator);
+
+    var g2 = EGraph(Math, NoAnalysis).init(testing.allocator);
+    defer g2.deinit();
+    var out_roots = [_]Id{.invalid};
+    try g2.addDagExpr(&dag_res.dag, &out_roots);
+    try testing.expect(out_roots[0].isValid());
+    try g2.checkInvariants();
+
+    // Check AstDepth extractor as well.
+    const depth = AstDepth(Math){};
+    var d_ext = try TreeExtractor(Math, NoAnalysis, AstDepth(Math)).init(testing.allocator, &g2, &depth);
+    defer d_ext.deinit();
+    var depth_res = try d_ext.extractBest(out_roots[0]);
+    defer depth_res.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 2), depth_res.cost);
+}
+
+test "AC + Distributivity saturation with BackoffScheduler and determinism check" {
+    const v0: Id = .fromIndex(0);
+    const v1: Id = .fromIndex(1);
+    const v2: Id = .fromIndex(2);
+
+    const rules = [_]Rewrite(Math, NoAnalysis){
+        // add-comm: ?a + ?b -> ?b + ?a
+        Rewrite(Math, NoAnalysis).init(
+            "add-comm",
+            Pattern(Math).fromSlice(&.{
+                .{ .variable = .fromIndex(0) },
+                .{ .variable = .fromIndex(1) },
+                .{ .enode = .{ .add = .{ v0, v1 } } },
+            }),
+            Pattern(Math).fromSlice(&.{
+                .{ .variable = .fromIndex(0) },
+                .{ .variable = .fromIndex(1) },
+                .{ .enode = .{ .add = .{ v1, v0 } } },
+            }),
+        ),
+        // add-assoc: (?a + ?b) + ?c -> ?a + (?b + ?c)
+        Rewrite(Math, NoAnalysis).init(
+            "add-assoc",
+            Pattern(Math).fromSlice(&.{
+                .{ .variable = .fromIndex(0) },
+                .{ .variable = .fromIndex(1) },
+                .{ .variable = .fromIndex(2) },
+                .{ .enode = .{ .add = .{ v0, v1 } } },
+                .{ .enode = .{ .add = .{ .fromIndex(3), v2 } } },
+            }),
+            Pattern(Math).fromSlice(&.{
+                .{ .variable = .fromIndex(0) },
+                .{ .variable = .fromIndex(1) },
+                .{ .variable = .fromIndex(2) },
+                .{ .enode = .{ .add = .{ v1, v2 } } },
+                .{ .enode = .{ .add = .{ v0, .fromIndex(3) } } },
+            }),
+        ),
+        // factor: (?a * ?b) + (?a * ?c) -> ?a * (?b + ?c)
+        Rewrite(Math, NoAnalysis).init(
+            "factor",
+            Pattern(Math).fromSlice(&.{
+                .{ .variable = .fromIndex(0) },
+                .{ .variable = .fromIndex(1) },
+                .{ .variable = .fromIndex(2) },
+                .{ .enode = .{ .mul = .{ v0, v1 } } },
+                .{ .enode = .{ .mul = .{ v0, v2 } } },
+                .{ .enode = .{ .add = .{ .fromIndex(3), .fromIndex(4) } } },
+            }),
+            Pattern(Math).fromSlice(&.{
+                .{ .variable = .fromIndex(0) },
+                .{ .variable = .fromIndex(1) },
+                .{ .variable = .fromIndex(2) },
+                .{ .enode = .{ .add = .{ v1, v2 } } },
+                .{ .enode = .{ .mul = .{ v0, .fromIndex(3) } } },
+            }),
+        ),
+        // distribute: ?a * (?b + ?c) -> (?a * ?b) + (?a * ?c)
+        Rewrite(Math, NoAnalysis).init(
+            "distribute",
+            Pattern(Math).fromSlice(&.{
+                .{ .variable = .fromIndex(0) },
+                .{ .variable = .fromIndex(1) },
+                .{ .variable = .fromIndex(2) },
+                .{ .enode = .{ .add = .{ v1, v2 } } },
+                .{ .enode = .{ .mul = .{ v0, .fromIndex(3) } } },
+            }),
+            Pattern(Math).fromSlice(&.{
+                .{ .variable = .fromIndex(0) },
+                .{ .variable = .fromIndex(1) },
+                .{ .variable = .fromIndex(2) },
+                .{ .enode = .{ .mul = .{ v0, v1 } } },
+                .{ .enode = .{ .mul = .{ v0, v2 } } },
+                .{ .enode = .{ .add = .{ .fromIndex(3), .fromIndex(4) } } },
+            }),
+        ),
+    };
+
+    const runOnce = struct {
+        fn go(allocator: Allocator, rw: []const Rewrite(Math, NoAnalysis)) !struct {
+            root_id: Id,
+            factored_id: Id,
+            nodes: usize,
+            classes: usize,
+            best_cost: usize,
+        } {
+            var g = EGraph(Math, NoAnalysis).init(allocator);
+            defer g.deinit();
+
+            const a = try g.add(.{ .sym = 'a' });
+            const b = try g.add(.{ .sym = 'b' });
+            const c = try g.add(.{ .sym = 'c' });
+            const ab = try g.add(.{ .mul = .{ a, b } });
+            const ac = try g.add(.{ .mul = .{ a, c } });
+            const expanded = try g.add(.{ .add = .{ ab, ac } });
+
+            const bc = try g.add(.{ .add = .{ b, c } });
+            const factored = try g.add(.{ .mul = .{ a, bc } });
+
+            const runner = Runner(Math, NoAnalysis).init(.{
+                .iter_limit = 10,
+                .node_limit = 500,
+                .scheduler = .{ .backoff = .{ .match_limit = 32, .ban_length = 2 } },
+            });
+            var rep = try runner.run(&g, rw);
+            defer rep.deinit(allocator);
+            try g.checkInvariants();
+
+            try testing.expect(g.areEquivalent(expanded, factored));
+
+            const ast = AstSize(Math){};
+            const de = DagExtractor(Math, NoAnalysis, AstSize(Math)).init(allocator, &g, &ast, .{});
+            var res = try de.extract(expanded);
+            defer res.deinit(allocator);
+
+            return .{
+                .root_id = g.find(expanded),
+                .factored_id = g.find(factored),
+                .nodes = rep.egraph_nodes,
+                .classes = rep.egraph_classes,
+                .best_cost = res.cost,
+            };
+        }
+    }.go;
+
+    const r1 = try runOnce(testing.allocator, &rules);
+    const r2 = try runOnce(testing.allocator, &rules);
+
+    // Strictly deterministic across runs!
+    try testing.expectEqual(r1.root_id, r2.root_id);
+    try testing.expectEqual(r1.factored_id, r2.factored_id);
+    try testing.expectEqual(r1.nodes, r2.nodes);
+    try testing.expectEqual(r1.classes, r2.classes);
+    // Factored form a * (b + c) has 5 unique nodes vs expanded a*b + a*c (6 nodes).
+    try testing.expectEqual(@as(usize, 5), r1.best_cost);
+}
+
+test "Stateful Analysis + Custom Applier + Wall-clock time_limit_ns" {
+    const StatefulAnalysis = struct {
+        pub const Data = u32; // depth bound / tag counter
+        bias: u32,
+
+        pub fn make(self: *@This(), egraph: *const EGraph(TensorNode, @This()), enode: *const TensorNode) Data {
+            var max_child: u32 = 0;
+            for (enode.children()) |c| {
+                const cd = egraph.classData(c).*;
+                if (cd > max_child) max_child = cd;
+            }
+            return max_child + self.bias;
+        }
+
+        pub fn merge(_: *@This(), a: *Data, b: Data) DidMerge {
+            if (b < a.*) {
+                a.* = b;
+                return .left;
+            }
+            if (a.* < b) return .right;
+            return .none;
+        }
+    };
+
+    var g = EGraph(TensorNode, StatefulAnalysis).initWithAnalysis(testing.allocator, .{ .bias = 10 });
+    defer g.deinit();
+
+    const x = try g.add(TensorNode.leaf(0));
+    const wn = try g.add(TensorNode.leaf(1));
+    const wl = try g.add(TensorNode.leaf(2));
+    const norm = try g.add(TensorNode.make(.rms_norm, &.{ x, wn }));
+    const lin = try g.add(TensorNode.make(.linear, &.{ norm, wl }));
+
+    try testing.expectEqual(@as(u32, 10), g.classData(x).*);
+    try testing.expectEqual(@as(u32, 20), g.classData(norm).*);
+    try testing.expectEqual(@as(u32, 30), g.classData(lin).*);
+
+    // Custom applier that dynamically attaches a tagged fused kernel variant!
+    var variant_tag: u16 = 77;
+    const customApply = struct {
+        fn apply(
+            ctx: ?*anyopaque,
+            eg_ptr: *EGraph(TensorNode, StatefulAnalysis),
+            root_id: Id,
+            subst: *const eg.Subst,
+        ) Allocator.Error!bool {
+            const tag_ptr: *const u16 = @ptrCast(@alignCast(ctx.?));
+            const sx = subst.get(.fromIndex(0)).?;
+            const swn = subst.get(.fromIndex(1)).?;
+            const swl = subst.get(.fromIndex(2)).?;
+            const fused = try eg_ptr.add(TensorNode.makeTagged(.fused_rms_linear, tag_ptr.*, &.{ sx, swn, swl }));
+            return eg_ptr.union_(root_id, fused);
+        }
+    }.apply;
+
+    var pb = PatternBuilder(TensorNode).init(testing.allocator);
+    defer pb.deinit();
+    const px = try pb.variable(0);
+    const pwn = try pb.variable(1);
+    const pwl = try pb.variable(2);
+    const pnorm = try pb.node(TensorNode.make(.rms_norm, &.{ px, pwn }));
+    _ = try pb.node(TensorNode.make(.linear, &.{ pnorm, pwl }));
+    var lhs = try pb.buildOwned();
+    defer lhs.deinit(testing.allocator);
+
+    const rules = [_]Rewrite(TensorNode, StatefulAnalysis){
+        Rewrite(TensorNode, StatefulAnalysis).initCustomApplier(
+            "emit-fused-tagged",
+            lhs.asPattern(),
+            @ptrCast(&variant_tag),
+            customApply,
+            null,
+        ),
+    };
+
+    const runner = Runner(TensorNode, StatefulAnalysis).init(.{
+        .iter_limit = 5,
+        .node_limit = 100,
+        .io = testing.io,
+        .scheduler = .simple,
+    });
+    var report = try runner.run(&g, &rules);
+    defer report.deinit(testing.allocator);
+    try g.checkInvariants();
+
+    // After fusion, fused_rms_linear takes leaves directly (depth = 20 < 30)!
+    try testing.expectEqual(@as(u32, 20), g.classData(lin).*);
+
+    // Verify wall-clock time_limit_ns triggers cleanly when budget is 1ns on an expansive run.
+    var g_time = EGraph(Math, NoAnalysis).init(testing.allocator);
+    defer g_time.deinit();
+    _ = try g_time.add(.{ .sym = 't' });
+    const v0: Id = .fromIndex(0);
+    const v1: Id = .fromIndex(1);
+    const exp_rules = [_]Rewrite(Math, NoAnalysis){
+        Rewrite(Math, NoAnalysis).init(
+            "expand",
+            Pattern(Math).fromSlice(&.{.{ .variable = .fromIndex(0) }}),
+            Pattern(Math).fromSlice(&.{
+                .{ .variable = .fromIndex(0) },
+                .{ .enode = .{ .num = 1 } },
+                .{ .enode = .{ .add = .{ v0, v1 } } },
+                .{ .enode = .{ .sub = .{ .fromIndex(2), v1 } } },
+            }),
+        ),
+    };
+    const time_runner = Runner(Math, NoAnalysis).init(.{
+        .iter_limit = 100_000,
+        .node_limit = 100_000,
+        .time_limit_ns = 1,
+        .io = testing.io,
+        .scheduler = .simple,
+    });
+    var time_rep = try time_runner.run(&g_time, &exp_rules);
+    defer time_rep.deinit(testing.allocator);
+    try testing.expectEqual(eg.StopReason.time_limit, time_rep.stop_reason);
+}
