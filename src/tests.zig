@@ -3253,3 +3253,429 @@ fn oomScenarioG6AllPillars(allocator: Allocator) !void {
 test "OOM safety: zero leaks in G6 ColoredEGraph, Semi-Naive TrieCache & Multi-Root OptimalDagExtractor" {
     try testing.checkAllAllocationFailures(testing.allocator, oomScenarioG6AllPillars, .{});
 }
+
+// ============================================================================
+// Test 25: G7 Builtin Lattice Analyses (KnownSign, I64Interval, F64FiniteRange, ProductAnalysis)
+// ============================================================================
+
+test "Lattice Analyses: KnownSign, I64Interval, F64FiniteRange (IEEE-754) & ProductAnalysis" {
+    // 1. KnownSign semilattice meet/join & arithmetic
+    try testing.expectEqual(eg.KnownSign.positive, eg.KnownSign.non_negative.meet(.non_zero));
+    try testing.expectEqual(eg.KnownSign.zero, eg.KnownSign.non_negative.meet(.non_positive));
+    try testing.expectEqual(eg.KnownSign.bottom, eg.KnownSign.positive.meet(.negative));
+    try testing.expectEqual(eg.KnownSign.positive, eg.KnownSign.negative.mul(.negative));
+    try testing.expectEqual(eg.KnownSign.positive, eg.KnownSign.negative.abs());
+    try testing.expectEqual(eg.KnownSign.non_negative, eg.KnownSign.unknown.abs());
+
+    // 2. I64Interval meet tightening, overflow safety & ordering predicates
+    var iv = eg.I64Interval.range(0, 100);
+    const dm = iv.mergeInto(eg.I64Interval.range(10, 200));
+    try testing.expect(dm.a_changed and dm.b_changed);
+    try testing.expectEqual(@as(i64, 10), iv.lo);
+    try testing.expectEqual(@as(i64, 100), iv.hi);
+    try testing.expect(iv.isPositive());
+    try testing.expect(iv.isNonZero());
+    try testing.expect(iv.alwaysLe(eg.I64Interval.range(100, 500)));
+    try testing.expect(!iv.alwaysLe(eg.I64Interval.range(50, 500)));
+    // Overflow safety: maxInt + 1 widens soundly to top!
+    try testing.expect(eg.I64Interval.exact(std.math.maxInt(i64)).add(eg.I64Interval.exact(1)).isTop());
+
+    // 3. F64FiniteRange IEEE-754 NaN / Inf / -0.0 tracking
+    const neg_zero = eg.F64FiniteRange.constant(-0.0);
+    try testing.expect(neg_zero.isFinite());
+    try testing.expect(neg_zero.isNonNegative());
+    try testing.expect(!neg_zero.isStrictlyNonNegativeNoNegZero()); // -0.0 rejected for bit-exact sqrt/add!
+
+    const pos_zero = eg.F64FiniteRange.constant(0.0);
+    try testing.expect(pos_zero.isStrictlyNonNegativeNoNegZero());
+
+    const nan_r = eg.F64FiniteRange.constant(std.math.nan(f64));
+    try testing.expect(!nan_r.isNonNaN());
+    try testing.expect(!nan_r.isFinite());
+
+    const sq = eg.F64FiniteRange.finite(4.0, 9.0).sqrt();
+    try testing.expect(sq.isFinite());
+    try testing.expectApproxEqAbs(@as(f64, 2.0), sq.lo, 1e-12);
+    try testing.expectApproxEqAbs(@as(f64, 3.0), sq.hi, 1e-12);
+
+    // 4. ProductAnalysis(A, B) comptime composition over two generic analyses
+    const SignA = struct {
+        pub const Data = eg.KnownSign;
+        pub fn make(egraph: anytype, enode: *const Math) Data {
+            return switch (enode.*) {
+                .num => |v| eg.KnownSign.fromI64(v),
+                .mul => |c| egraph.classData(c[0]).first.mul(egraph.classData(c[1]).first),
+                else => .unknown,
+            };
+        }
+        pub fn merge(a: *Data, b: Data) DidMerge {
+            return a.mergeInto(b);
+        }
+    };
+    const LeafCountB = struct {
+        pub const Data = usize;
+        pub fn make(_: anytype, enode: *const Math) Data {
+            return if (enode.children().len == 0) 1 else 0;
+        }
+        pub fn merge(a: *Data, b: Data) DidMerge {
+            const m = @max(a.*, b);
+            const res_dm = DidMerge{ .a_changed = m != a.*, .b_changed = m != b };
+            a.* = m;
+            return res_dm;
+        }
+    };
+    const Prod = eg.ProductAnalysis(SignA, LeafCountB);
+    var g = EGraph(Math, Prod).init(testing.allocator);
+    defer g.deinit();
+    const a = try g.add(.{ .num = -6 });
+    const b = try g.add(.{ .num = -7 });
+    const prod_ab = try g.add(.{ .mul = .{ a, b } });
+    try testing.expectEqual(eg.KnownSign.positive, g.classData(prod_ab).first);
+    try testing.expectEqual(@as(usize, 1), g.classData(a).second);
+}
+
+// ============================================================================
+// Test 26: G7 IntervalAnalysis + ConditionalPredicates (x/x->1, sqrt(x*x)->x, min/max)
+// ============================================================================
+
+test "IntervalAnalysis + ConditionalPredicates: sound div-self, sqrt-sq & min/max folding" {
+    const IvLang = union(enum) {
+        num: i64,
+        sym_pos: void, // [1, 100]
+        sym_nonneg: void, // [0, 50]
+        sym_high: void, // [200, 300]
+        sym_unk: void, // top (could be 0 or negative!)
+        sym_tight_a: void, // [0, 100]
+        sym_tight_b: void, // [10, 200]
+        mul: [2]Id,
+        div: [2]Id,
+        sqrt: [1]Id,
+        min_op: [2]Id,
+        max_op: [2]Id,
+
+        pub fn children(self: *const @This()) []const Id {
+            return switch (self.*) {
+                .num, .sym_pos, .sym_nonneg, .sym_high, .sym_unk, .sym_tight_a, .sym_tight_b => &.{},
+                .mul => |*c| c,
+                .div => |*c| c,
+                .sqrt => |*c| c,
+                .min_op => |*c| c,
+                .max_op => |*c| c,
+            };
+        }
+
+        pub fn childrenMut(self: *@This()) []Id {
+            return switch (self.*) {
+                .num, .sym_pos, .sym_nonneg, .sym_high, .sym_unk, .sym_tight_a, .sym_tight_b => &.{},
+                .mul => |*c| c,
+                .div => |*c| c,
+                .sqrt => |*c| c,
+                .min_op => |*c| c,
+                .max_op => |*c| c,
+            };
+        }
+    };
+
+    const IvAdapter = struct {
+        pub fn eval(egraph: anytype, enode: IvLang) eg.IntervalData {
+            return switch (enode) {
+                .num => |v| eg.IntervalData.fromI64(v),
+                .sym_pos => eg.IntervalData.fromI64Range(eg.I64Interval.range(1, 100)),
+                .sym_nonneg => eg.IntervalData.fromI64Range(eg.I64Interval.range(0, 50)),
+                .sym_high => eg.IntervalData.fromI64Range(eg.I64Interval.range(200, 300)),
+                .sym_unk => eg.IntervalData.top,
+                .sym_tight_a => eg.IntervalData.fromI64Range(eg.I64Interval.range(0, 100)),
+                .sym_tight_b => eg.IntervalData.fromI64Range(eg.I64Interval.range(10, 200)),
+                .mul => |c| eg.IntervalData.fromI64Range(egraph.classData(c[0]).i64_range.mul(egraph.classData(c[1]).i64_range)),
+                .div => .top,
+                .sqrt => |c| eg.IntervalData.fromF64Range(egraph.classData(c[0]).f64_range.sqrt()),
+                .min_op => |c| eg.IntervalData.fromI64Range(egraph.classData(c[0]).i64_range.minOp(egraph.classData(c[1]).i64_range)),
+                .max_op => |c| eg.IntervalData.fromI64Range(egraph.classData(c[0]).i64_range.maxOp(egraph.classData(c[1]).i64_range)),
+            };
+        }
+    };
+
+    const IvAnalysis = eg.IntervalAnalysis(IvLang, IvAdapter);
+    const Cond = eg.ConditionalPredicates(IvLang, IvAnalysis);
+
+    var g = EGraph(IvLang, IvAnalysis).init(testing.allocator);
+    defer g.deinit();
+
+    const one = try g.add(.{ .num = 1 });
+    const pos = try g.add(.{ .sym_pos = {} });
+    const nn = try g.add(.{ .sym_nonneg = {} });
+    const hi = try g.add(.{ .sym_high = {} });
+    const unk = try g.add(.{ .sym_unk = {} });
+
+    const div_pos = try g.add(.{ .div = .{ pos, pos } });
+    const div_unk = try g.add(.{ .div = .{ unk, unk } });
+    const sq_nn = try g.add(.{ .sqrt = .{try g.add(.{ .mul = .{ nn, nn } })} });
+    const sq_unk = try g.add(.{ .sqrt = .{try g.add(.{ .mul = .{ unk, unk } })} });
+    const min_ph = try g.add(.{ .min_op = .{ pos, hi } });
+    const max_ph = try g.add(.{ .max_op = .{ pos, hi } });
+    const min_pn = try g.add(.{ .min_op = .{ pos, nn } }); // overlapping [1,100] & [0,50]!
+
+    // Merge tightening test: [0,100] ⊓ [10,200] = [10,100] (provably Positive -> NonZero!)
+    const ta = try g.add(.{ .sym_tight_a = {} });
+    const tb = try g.add(.{ .sym_tight_b = {} });
+    const div_tight = try g.add(.{ .div = .{ ta, ta } });
+    _ = try g.union_(ta, tb);
+    _ = try g.rebuild();
+    try testing.expect(g.classData(ta).isPositive());
+
+    const v0: Id = .fromIndex(0);
+    const v1: Id = .fromIndex(1);
+    const rules = [_]Rewrite(IvLang, IvAnalysis){
+        Rewrite(IvLang, IvAnalysis).initConditional(
+            "div-self-nonzero",
+            Pattern(IvLang).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .enode = .{ .div = .{ v0, v0 } } } }),
+            Pattern(IvLang).fromSlice(&.{.{ .enode = .{ .num = 1 } }}),
+            Cond.varNonZero(0),
+        ),
+        Rewrite(IvLang, IvAnalysis).initConditional(
+            "sqrt-sq-nonneg",
+            Pattern(IvLang).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .enode = .{ .mul = .{ v0, v0 } } }, .{ .enode = .{ .sqrt = .{v1} } } }),
+            Pattern(IvLang).fromSlice(&.{.{ .variable = .fromIndex(0) }}),
+            Cond.varNonNegative(0),
+        ),
+        Rewrite(IvLang, IvAnalysis).initConditional(
+            "min-le",
+            Pattern(IvLang).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .enode = .{ .min_op = .{ v0, v1 } } } }),
+            Pattern(IvLang).fromSlice(&.{.{ .variable = .fromIndex(0) }}),
+            Cond.varLeVar(0, 1),
+        ),
+        Rewrite(IvLang, IvAnalysis).initConditional(
+            "max-le",
+            Pattern(IvLang).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .enode = .{ .max_op = .{ v0, v1 } } } }),
+            Pattern(IvLang).fromSlice(&.{.{ .variable = .fromIndex(1) }}),
+            Cond.varLeVar(0, 1),
+        ),
+    };
+
+    var rep = try Runner(IvLang, IvAnalysis).init(.{ .iter_limit = 5, .scheduler = .simple }).run(&g, &rules);
+    defer rep.deinit(testing.allocator);
+    try g.checkInvariants();
+
+    // Sound positive matches MUST fire:
+    try testing.expect(g.areEquivalent(div_pos, one));
+    try testing.expect(g.areEquivalent(div_tight, one)); // unlocked via lattice meet tightening!
+    try testing.expect(g.areEquivalent(sq_nn, nn));
+    try testing.expect(g.areEquivalent(min_ph, pos));
+    try testing.expect(g.areEquivalent(max_ph, hi));
+
+    // Unsound matches MUST NOT fire:
+    try testing.expect(!g.areEquivalent(div_unk, one));
+    try testing.expect(!g.areEquivalent(sq_unk, unk));
+    try testing.expect(!g.areEquivalent(min_pn, pos));
+    try testing.expect(!g.areEquivalent(min_pn, nn));
+}
+
+// ============================================================================
+// Test 27: G7 ParallelDeltaRunner — Pre-Warmed Multi-Run & runSchedule Determinism
+// ============================================================================
+
+test "ParallelDeltaRunner: pre-warmed run & runSchedule 1T vs 4T vs 8T exact determinism" {
+    const v0: Id = .fromIndex(0);
+    const v1: Id = .fromIndex(1);
+    const v2: Id = .fromIndex(2);
+    const rs_alg = [_]Rewrite(Math, ConstantFold){
+        Rewrite(Math, ConstantFold).init("add-comm", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .enode = .{ .add = .{ v0, v1 } } } }), Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .enode = .{ .add = .{ v1, v0 } } } })),
+        Rewrite(Math, ConstantFold).init("add-assoc", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .add = .{ v1, v2 } } }, .{ .enode = .{ .add = .{ v0, .fromIndex(3) } } } }), Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .add = .{ v0, v1 } } }, .{ .enode = .{ .add = .{ .fromIndex(3), v2 } } } })),
+        Rewrite(Math, ConstantFold).init("add-zero", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .enode = .{ .num = 0 } }, .{ .enode = .{ .add = .{ v0, v1 } } } }), Pattern(Math).fromSlice(&.{.{ .variable = .fromIndex(0) }})),
+    };
+    const rs_lower = [_]Rewrite(Math, ConstantFold){
+        Rewrite(Math, ConstantFold).init("mul-two-shl", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .enode = .{ .num = 2 } }, .{ .enode = .{ .mul = .{ v0, v1 } } } }), Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .enode = .{ .num = 1 } }, .{ .enode = .{ .shl = .{ v0, v1 } } } })),
+        Rewrite(Math, ConstantFold).init("mul-one", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .enode = .{ .num = 1 } }, .{ .enode = .{ .mul = .{ v0, v1 } } } }), Pattern(Math).fromSlice(&.{.{ .variable = .fromIndex(0) }})),
+    };
+    const rulesets = [_][]const Rewrite(Math, ConstantFold){ &rs_alg, &rs_lower };
+    const s0 = eg.Schedule.run(.fromIndex(0));
+    const s1 = eg.Schedule.run(.fromIndex(1));
+    const plan = eg.Schedule.sequence(&.{ eg.Schedule.repeatN(3, &s0), eg.Schedule.saturateBody(&s1) });
+
+    const runCase = struct {
+        fn go(nt: usize, rsets: []const []const Rewrite(Math, ConstantFold), sch: eg.Schedule) !struct { nodes: usize, classes: usize, matches: usize } {
+            var pdr = try eg.ParallelDeltaRunner(Math, ConstantFold).init(testing.allocator, .{
+                .iter_limit = 8,
+                .node_limit = 15_000,
+                .scheduler = .{ .backoff = .{ .match_limit = 400, .ban_length = 2 } },
+                .num_threads = nt,
+            });
+            defer pdr.deinit();
+            try testing.expectEqual(nt, pdr.threadCount());
+
+            var g = EGraph(Math, ConstantFold).init(testing.allocator);
+            defer g.deinit();
+            const x = try g.add(.{ .sym = 'x' });
+            const zero = try g.add(.{ .num = 0 });
+            const one = try g.add(.{ .num = 1 });
+            const two = try g.add(.{ .num = 2 });
+            for (0..120) |i| {
+                const k = try g.add(.{ .num = @intCast(i + 3) });
+                const a = try g.add(.{ .add = .{ x, k } });
+                const b = try g.add(.{ .add = .{ a, zero } });
+                const c = try g.add(.{ .mul = .{ b, two } });
+                _ = try g.add(.{ .mul = .{ c, one } });
+            }
+
+            var rep = try pdr.runSchedule(&g, rsets, sch);
+            defer rep.deinit(testing.allocator);
+            try g.checkInvariants();
+            return .{ .nodes = rep.egraph_nodes, .classes = rep.egraph_classes, .matches = rep.total_matches };
+        }
+    }.go;
+
+    const r1 = try runCase(1, &rulesets, plan);
+    const r4 = try runCase(4, &rulesets, plan);
+    const r8 = try runCase(8, &rulesets, plan);
+    try testing.expectEqual(r1.nodes, r4.nodes);
+    try testing.expectEqual(r1.classes, r4.classes);
+    try testing.expectEqual(r1.matches, r4.matches);
+    try testing.expectEqual(r1.nodes, r8.nodes);
+    try testing.expectEqual(r1.classes, r8.classes);
+    try testing.expectEqual(r1.matches, r8.matches);
+}
+
+// ============================================================================
+// Test 28: G7 24-Layer 4-Root Exact OptimalDagExtractor (Bitset Dominators + Tarjan SCC)
+// ============================================================================
+
+test "extractMultiRootOptimal: 24-layer 4-root ML/physics DAG exact optimality via Bitset Dominators + Tarjan SCC" {
+    const DeepLang = union(enum) {
+        input: u16,
+        norm: [1]Id,
+        lin: [2]Id,
+        act: [1]Id,
+        fused_norm_lin: [2]Id,
+        res: [2]Id,
+        out_head: [1]Id,
+
+        pub fn children(self: *const @This()) []const Id {
+            return switch (self.*) {
+                .input => &.{},
+                .norm => |*c| c,
+                .lin => |*c| c,
+                .act => |*c| c,
+                .fused_norm_lin => |*c| c,
+                .res => |*c| c,
+                .out_head => |*c| c,
+            };
+        }
+
+        pub fn childrenMut(self: *@This()) []Id {
+            return switch (self.*) {
+                .input => &.{},
+                .norm => |*c| c,
+                .lin => |*c| c,
+                .act => |*c| c,
+                .fused_norm_lin => |*c| c,
+                .res => |*c| c,
+                .out_head => |*c| c,
+            };
+        }
+    };
+
+    const DeepCost = struct {
+        pub const Cost = f64;
+        pub fn nodeCost(_: *const @This(), n: *const DeepLang) f64 {
+            return switch (n.*) {
+                .input => 0.0,
+                .norm => 9.0,
+                .lin => 11.0,
+                .act => 4.0,
+                .fused_norm_lin => 14.0, // saves 6.0 per layer!
+                .res => 2.0,
+                .out_head => 3.0,
+            };
+        }
+    };
+
+    var g = EGraph(DeepLang, NoAnalysis).init(testing.allocator);
+    defer g.deinit();
+
+    var h = try g.add(.{ .input = 0 });
+    var tap6: Id = h;
+    var tap12: Id = h;
+    var tap18: Id = h;
+    for (0..24) |layer| {
+        const w = try g.add(.{ .input = @intCast(layer + 1) });
+        const nm = try g.add(.{ .norm = .{h} });
+        const ln = try g.add(.{ .lin = .{ nm, w } });
+        const fused = try g.add(.{ .fused_norm_lin = .{ h, w } });
+        _ = try g.union_(ln, fused);
+        const ac = try g.add(.{ .act = .{ln} });
+        h = try g.add(.{ .res = .{ ac, h } });
+        if (layer == 5) tap6 = h;
+        if (layer == 11) tap12 = h;
+        if (layer == 17) tap18 = h;
+    }
+    const final_head = try g.add(.{ .out_head = .{h} });
+    _ = try g.rebuild();
+
+    const roots = [_]Id{ tap6, tap12, tap18, final_head };
+    const cf = DeepCost{};
+    var res = try eg.extractMultiRootOptimal(DeepLang, NoAnalysis, DeepCost, testing.allocator, &g, &cf, &roots, .{});
+    defer res.deinit(testing.allocator);
+
+    // Exact global minimum = 24 * (14 + 4 + 2) + 3 = 483.0!
+    try testing.expect(res.is_exact);
+    try testing.expectApproxEqAbs(@as(f64, 483.0), res.cost, 1e-6);
+    try testing.expectEqual(@as(usize, 4), res.dag.rootSlice().len);
+    try testing.expect(res.cuts_solved >= 24);
+    try testing.expect(res.shared_classes >= 3);
+}
+
+fn oomScenarioG7AllPillars(allocator: Allocator) !void {
+    // 1. IntervalAnalysis + ConditionalPredicates OOM
+    const MiniLang = union(enum) {
+        num: i64,
+        div: [2]Id,
+        pub fn children(self: *const @This()) []const Id {
+            return switch (self.*) {
+                .num => &.{},
+                .div => |*c| c,
+            };
+        }
+        pub fn childrenMut(self: *@This()) []Id {
+            return switch (self.*) {
+                .num => &.{},
+                .div => |*c| c,
+            };
+        }
+    };
+    const MiniAdp = struct {
+        pub fn eval(_: anytype, n: MiniLang) eg.IntervalData {
+            return switch (n) {
+                .num => |v| eg.IntervalData.fromI64(v),
+                .div => .top,
+            };
+        }
+    };
+    const MA = eg.IntervalAnalysis(MiniLang, MiniAdp);
+    const MC = eg.ConditionalPredicates(MiniLang, MA);
+    var g = EGraph(MiniLang, MA).init(allocator);
+    defer g.deinit();
+    const five = try g.add(.{ .num = 5 });
+    const d = try g.add(.{ .div = .{ five, five } });
+    const v0: Id = .fromIndex(0);
+    const rws = [_]Rewrite(MiniLang, MA){
+        Rewrite(MiniLang, MA).initConditional(
+            "div-self",
+            Pattern(MiniLang).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .enode = .{ .div = .{ v0, v0 } } } }),
+            Pattern(MiniLang).fromSlice(&.{.{ .enode = .{ .num = 1 } }}),
+            MC.varNonZero(0),
+        ),
+    };
+    var pdr = try eg.ParallelDeltaRunner(MiniLang, MA).init(allocator, .{ .iter_limit = 3, .scheduler = .simple, .num_threads = 1 });
+    defer pdr.deinit();
+    var rep = try pdr.run(&g, &rws);
+    defer rep.deinit(allocator);
+
+    // 2. Bitset-Dominator + Tarjan SCC OptimalDagExtractor OOM
+    const ast = AstSize(MiniLang){};
+    var opt = try eg.extractMultiRootOptimal(MiniLang, MA, AstSize(MiniLang), allocator, &g, &ast, &.{ five, d }, .{});
+    defer opt.deinit(allocator);
+}
+
+test "OOM safety: zero leaks in G7 IntervalAnalysis, ParallelDeltaRunner & Tarjan-SCC OptimalDagExtractor" {
+    try testing.checkAllAllocationFailures(testing.allocator, oomScenarioG7AllPillars, .{});
+}

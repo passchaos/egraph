@@ -1753,7 +1753,8 @@ pub const Database = struct {
                         total_leaf_est += pl.trie.keys[pl.trie.depth - 1].len;
                     }
                 }
-                if (min_span >= 32 and total_leaf_est >= 4096) {
+                const min_work: usize = if (n_atoms >= 3) 4096 else 24_576;
+                if (min_span >= 32 and total_leaf_est >= min_work) {
                     const drv_ai = part0[drv_idx];
                     const drv_plan = &plans[drv_ai];
                     const drv_lv = drv_plan.depth_to_level[0];

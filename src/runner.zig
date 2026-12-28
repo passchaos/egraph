@@ -757,6 +757,18 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
             rulesets: []const []const RW,
             sched: Schedule,
         ) Allocator.Error!RunReport {
+            return self.runScheduleWithPool(egraph, rulesets, sched, null);
+        }
+
+        /// Executes a composable `Schedule` reusing an optional pre-warmed `ParallelPool`
+        /// (zero per-run thread spawn overhead for multi-pass compiler pipelines).
+        pub fn runScheduleWithPool(
+            self: Self,
+            egraph: *EG,
+            rulesets: []const []const RW,
+            sched: Schedule,
+            external_pool: ?*ParallelPool,
+        ) Allocator.Error!RunReport {
             const allocator = egraph.allocator;
             const start_ts: ?std.Io.Timestamp = if (self.config.io) |io|
                 std.Io.Clock.awake.now(io)
@@ -846,11 +858,12 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
             defer delta_stamp.deinit(allocator);
             var delta_gen: u32 = 0;
 
-            var pool: ?*ParallelPool = null;
-            if (self.config.num_threads != 1) {
-                pool = ParallelPool.init(allocator, self.config.num_threads) catch null;
+            var owned_pool: ?*ParallelPool = null;
+            if (external_pool == null and self.config.num_threads != 1) {
+                owned_pool = ParallelPool.init(allocator, self.config.num_threads) catch null;
             }
-            defer if (pool) |p| p.deinit();
+            defer if (owned_pool) |p| p.deinit();
+            const pool: ?*ParallelPool = external_pool orelse owned_pool;
 
             const SearchTask = struct {
                 batch_idx: usize,
@@ -1360,6 +1373,71 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
             else
                 0;
             return report;
+        }
+    };
+}
+
+/// Persistent, zero-spawn-overhead **Parallel Semi-Naive Delta Runner** combining:
+/// 1. Pre-warmed futex-backed `ParallelPool` (reused across multiple `run()` and
+///    `runSchedule()` calls with 0% idle CPU during Apply/Rebuild),
+/// 2. Per-worker zero-contention thread-local `ArenaAllocator`s + sharded E-Machine
+///    read-only search,
+/// 3. Exact per-epoch Semi-Naive `DeltaNodeTracker` + upward delta-frontier matching
+///    (`semi_naive = true`), and
+/// 4. Deterministic canonical single-threaded Apply + Rebuild (bit-for-bit identical
+///    across 1T, 4T, and 8T!).
+pub fn ParallelDeltaRunner(comptime Language: type, comptime Analysis: type) type {
+    return struct {
+        const Self = @This();
+        pub const EG = egraph_mod.EGraph(Language, Analysis);
+        pub const RW = pattern_mod.Rewrite(Language, Analysis);
+        pub const BaseRunner = Runner(Language, Analysis);
+
+        allocator: Allocator,
+        config: RunnerConfig,
+        pool: ?*ParallelPool = null,
+
+        /// Initializes a `ParallelDeltaRunner` with a pre-warmed `ParallelPool`
+        /// (`config.num_threads == 1` stays strictly single-threaded with zero threads spawned;
+        /// `0` auto-detects CPU core count; `>= 2` spawns a reusable N-worker pool).
+        pub fn init(allocator: Allocator, config: RunnerConfig) !Self {
+            var cfg = config;
+            cfg.semi_naive = true;
+            var p: ?*ParallelPool = null;
+            if (cfg.num_threads != 1) {
+                p = try ParallelPool.init(allocator, cfg.num_threads);
+            }
+            return .{
+                .allocator = allocator,
+                .config = cfg,
+                .pool = p,
+            };
+        }
+
+        pub fn deinit(self: *Self) void {
+            if (self.pool) |p| p.deinit();
+            self.* = undefined;
+        }
+
+        /// Returns the active number of parallel search workers (`1` when single-threaded).
+        pub fn threadCount(self: *const Self) usize {
+            return if (self.pool) |p| p.num_workers else 1;
+        }
+
+        /// Runs semi-naive parallel equality saturation reusing the pre-warmed worker pool.
+        pub fn run(self: *const Self, egraph: *EG, rules: []const RW) Allocator.Error!RunReport {
+            return BaseRunner.init(self.config).runWithPool(egraph, rules, self.pool);
+        }
+
+        /// Runs a multi-stage composable `Schedule` reusing the pre-warmed worker pool
+        /// and per-ruleset semi-naive delta tracking.
+        pub fn runSchedule(
+            self: *const Self,
+            egraph: *EG,
+            rulesets: []const []const RW,
+            sched: Schedule,
+        ) Allocator.Error!RunReport {
+            return BaseRunner.init(self.config).runScheduleWithPool(egraph, rulesets, sched, self.pool);
         }
     };
 }

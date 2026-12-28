@@ -36,6 +36,13 @@ pub const DagExpr = language.DagExpr;
 
 pub const DidMerge = analysis.DidMerge;
 pub const NoAnalysis = analysis.NoAnalysis;
+pub const KnownSign = analysis.KnownSign;
+pub const I64Interval = analysis.I64Interval;
+pub const F64FiniteRange = analysis.F64FiniteRange;
+pub const IntervalData = analysis.IntervalData;
+pub const ProductAnalysis = analysis.ProductAnalysis;
+pub const IntervalAnalysis = analysis.IntervalAnalysis;
+pub const ConditionalPredicates = analysis.ConditionalPredicates;
 
 pub const EGraph = egraph.EGraph;
 
@@ -57,6 +64,7 @@ pub const RunnerConfig = runner.RunnerConfig;
 pub const IterationStats = runner.IterationStats;
 pub const RunReport = runner.RunReport;
 pub const Runner = runner.Runner;
+pub const ParallelDeltaRunner = runner.ParallelDeltaRunner;
 pub const RulesetId = schedule.RulesetId;
 pub const Schedule = schedule.Schedule;
 
