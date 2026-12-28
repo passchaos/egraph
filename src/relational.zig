@@ -1,0 +1,1614 @@
+//! Zero-dependency Columnar SoA Relational E-Graph & Worst-Case Optimal
+//! Free-Join (WCOJ) Engine.
+//!
+//! Surpasses `egglog`'s `core-relations` + `free_join` by eliminating lock/Arc/
+//! dynamic-dispatch overhead in favor of flat contiguous SoA column buffers,
+//! open-addressed key tables, monotonic epoch-sliced semi-naive delta tracking,
+//! arena-backed radix-sorted packed tries with per-iteration caching, direct
+//! functional-key probes, and adaptive congruence closure.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const id_mod = @import("id.zig");
+const lang_mod = @import("language.zig");
+
+pub const Value = u32;
+pub const RowId = u32;
+pub const max_arity: usize = 16;
+pub const max_vars: usize = 32;
+
+pub const TableId = enum(u32) {
+    _,
+
+    pub inline fn fromIndex(idx: usize) TableId {
+        return @enumFromInt(@as(u32, @intCast(idx)));
+    }
+
+    pub inline fn index(self: TableId) usize {
+        return @intCast(@intFromEnum(self));
+    }
+};
+
+/// Disjoint-set Union-Find for equivalence-sort values with single-pass path
+/// halving, deterministic `@min` root selection, and an append-only `displaced`
+/// log enabling incremental congruence closure across relational tables.
+pub const RelUnionFind = struct {
+    parents: std.ArrayList(Value) = .empty,
+    /// Append-only log of IDs that ceased to be canonical roots.
+    displaced: std.ArrayList(Value) = .empty,
+
+    pub fn deinit(self: *RelUnionFind, allocator: Allocator) void {
+        self.parents.deinit(allocator);
+        self.displaced.deinit(allocator);
+        self.* = .{};
+    }
+
+    pub inline fn len(self: *const RelUnionFind) usize {
+        return self.parents.items.len;
+    }
+
+    /// Allocates a fresh equivalence-class ID.
+    pub fn makeSet(self: *RelUnionFind, allocator: Allocator) Allocator.Error!Value {
+        const id: Value = @intCast(self.parents.items.len);
+        try self.parents.append(allocator, id);
+        return id;
+    }
+
+    /// Ensures IDs `0..=val` exist in the union-find (for user-supplied integer IDs).
+    pub fn ensureId(self: *RelUnionFind, allocator: Allocator, val: Value) Allocator.Error!void {
+        const needed: usize = @as(usize, val) + 1;
+        if (needed <= self.parents.items.len) return;
+        const old_len = self.parents.items.len;
+        try self.parents.resize(allocator, needed);
+        for (old_len..needed) |i| {
+            self.parents.items[i] = @intCast(i);
+        }
+    }
+
+    pub inline fn find(self: *const RelUnionFind, v: Value) Value {
+        if (v >= self.parents.items.len) return v;
+        var cur = v;
+        const p = self.parents.items;
+        while (p[cur] != cur) {
+            cur = p[cur];
+        }
+        return cur;
+    }
+
+    pub inline fn findMut(self: *RelUnionFind, v: Value) Value {
+        if (v >= self.parents.items.len) return v;
+        var cur = v;
+        const p = self.parents.items;
+        while (true) {
+            const par = p[cur];
+            if (par == cur) return cur;
+            const gp = p[par];
+            p[cur] = gp;
+            cur = gp;
+        }
+    }
+
+    /// Merges `a` and `b`, deterministically picking `@min(ra, rb)` as winner.
+    /// Returns `true` if the two classes were distinct.
+    pub fn union_(self: *RelUnionFind, allocator: Allocator, a: Value, b: Value) Allocator.Error!bool {
+        try self.ensureId(allocator, @max(a, b));
+        const ra = self.findMut(a);
+        const rb = self.findMut(b);
+        if (ra == rb) return false;
+        const winner = @min(ra, rb);
+        const loser = @max(ra, rb);
+        try self.displaced.append(allocator, loser);
+        self.parents.items[loser] = winner;
+        return true;
+    }
+};
+
+/// Conflict-resolution / lattice merge policy for functional tables (`n_keys < arity`).
+pub const MergePolicy = union(enum) {
+    /// Last write overwrites existing value.
+    overwrite,
+    /// First write wins; subsequent conflicting inserts keep old value.
+    keep_old,
+    /// Semilattice minimum (`@min(old, new)`).
+    min,
+    /// Semilattice maximum (`@max(old, new)`).
+    max,
+    /// Congruence closure: unions `old` and `new` in `RelUnionFind` and keeps canonical root.
+    union_val,
+    /// Arbitrary user-defined lattice merge function.
+    custom: struct {
+        ctx: ?*anyopaque = null,
+        func: *const fn (ctx: ?*anyopaque, old: Value, new: Value, uf: *RelUnionFind) Value,
+    },
+};
+
+pub const RelationSpec = struct {
+    name: []const u8,
+    /// Total number of columns (`1..=16`).
+    arity: u8,
+    /// Number of leading primary-key columns (`1..=arity`).
+    /// When `n_keys == arity`, the table is a set relation (no duplicate rows).
+    /// When `n_keys < arity`, the table is a functional map `key_cols -> val_cols`.
+    n_keys: u8,
+    /// Bitmask of columns storing equivalence-class IDs (bit `c` set => column `c` participates
+    /// in congruence closure and canonicalization during `rebuild()`).
+    eq_sort_mask: u16 = 0,
+    /// Merge policy applied to non-key value columns (`n_keys .. arity`) on key collision.
+    merge: MergePolicy = .union_val,
+};
+
+const empty_slot: RowId = std.math.maxInt(RowId);
+const tombstone_slot: RowId = std.math.maxInt(RowId) - 1;
+
+inline fn mixKey(acc: u64, v: Value) u64 {
+    return (std.math.rotl(u64, acc, 5) ^ @as(u64, v)) *% 0x517cc1b727220a95;
+}
+
+inline fn hashTuple(vals: []const Value) u64 {
+    var h: u64 = 0x9e3779b97f4a7c15;
+    for (vals) |v| {
+        h = mixKey(h, v);
+    }
+    h ^= h >> 33;
+    h *%= 0xff51afd7ed558ccd;
+    h ^= h >> 33;
+    return h;
+}
+
+/// Columnar Structure-of-Arrays (SoA) Relation with open-addressed primary-key
+/// hash index, compact liveness bitset, and O(1) monotonic epoch delta slicing.
+const OccNode = struct {
+    row: RowId,
+    next: u32,
+};
+
+pub const Relation = struct {
+    spec: RelationSpec,
+    cols: [max_arity]std.ArrayList(Value) = [_]std.ArrayList(Value){.empty} ** max_arity,
+    alive_bits: std.ArrayList(u64) = .empty,
+    num_rows: u32 = 0,
+    live_rows: u32 = 0,
+
+    /// Monotonic row counts at epoch boundaries: rows inserted during epoch `e`
+    /// lie in `epoch_offsets[e] .. epoch_offsets[e + 1]`.
+    epoch_offsets: std.ArrayList(u32) = .empty,
+
+    // Open-addressed flat hash index over key columns `0..spec.n_keys`.
+    key_slots: []RowId = &.{},
+    key_hashes: []u32 = &.{},
+    key_count: u32 = 0,
+    key_tombstones: u32 = 0,
+
+    /// Cursor into `uf.displaced` up to which this table has been rebuilt.
+    rebuild_cursor: usize = 0,
+
+    // Dense flat inverted occurrence index for O(delta) incremental congruence closure:
+    // `occ_head[eq_val]` -> linked list head into `occ_pool` of rows mentioning `eq_val`.
+    occ_head: std.ArrayList(u32) = .empty,
+    occ_pool: std.ArrayList(OccNode) = .empty,
+    occ_indexed_rows: u32 = 0,
+    occ_row_stamp: std.ArrayList(u32) = .empty,
+    occ_stamp_gen: u32 = 0,
+
+    pub fn init(allocator: Allocator, spec: RelationSpec) Allocator.Error!Relation {
+        std.debug.assert(spec.arity >= 1 and spec.arity <= max_arity);
+        std.debug.assert(spec.n_keys >= 1 and spec.n_keys <= spec.arity);
+        var rel = Relation{ .spec = spec };
+        try rel.epoch_offsets.append(allocator, 0);
+        return rel;
+    }
+
+    pub fn deinit(self: *Relation, allocator: Allocator) void {
+        for (0..self.spec.arity) |c| {
+            self.cols[c].deinit(allocator);
+        }
+        self.alive_bits.deinit(allocator);
+        self.epoch_offsets.deinit(allocator);
+        if (self.key_slots.len > 0) allocator.free(self.key_slots);
+        if (self.key_hashes.len > 0) allocator.free(self.key_hashes);
+        self.occ_head.deinit(allocator);
+        self.occ_pool.deinit(allocator);
+        self.occ_row_stamp.deinit(allocator);
+        self.* = undefined;
+    }
+
+    pub inline fn isAlive(self: *const Relation, row: RowId) bool {
+        return (self.alive_bits.items[row >> 6] & (@as(u64, 1) << @as(u6, @intCast(row & 63)))) != 0;
+    }
+
+    inline fn setAlive(self: *Relation, row: RowId) void {
+        self.alive_bits.items[row >> 6] |= (@as(u64, 1) << @as(u6, @intCast(row & 63)));
+    }
+
+    inline fn clearAlive(self: *Relation, row: RowId) void {
+        self.alive_bits.items[row >> 6] &= ~(@as(u64, 1) << @as(u6, @intCast(row & 63)));
+    }
+
+    pub inline fn rowCount(self: *const Relation) usize {
+        return self.live_rows;
+    }
+
+    pub inline fn totalSlots(self: *const Relation) usize {
+        return self.num_rows;
+    }
+
+    pub inline fn getCell(self: *const Relation, row: RowId, col: usize) Value {
+        return self.cols[col].items[row];
+    }
+
+    pub fn getRow(self: *const Relation, row: RowId, out: []Value) void {
+        for (0..self.spec.arity) |c| {
+            out[c] = self.cols[c].items[row];
+        }
+    }
+
+    /// Returns the `[start, end)` row-ID range corresponding to `filter`.
+    pub inline fn resolveEpochRange(self: *const Relation, filter: EpochFilter) struct { start: u32, end: u32 } {
+        return switch (filter) {
+            .all => .{ .start = 0, .end = self.num_rows },
+            .range => |r| blk: {
+                const n_ep = self.epoch_offsets.items.len;
+                const s: u32 = if (r.start_epoch < n_ep) self.epoch_offsets.items[r.start_epoch] else self.num_rows;
+                const e: u32 = if (r.end_epoch < n_ep) self.epoch_offsets.items[r.end_epoch] else self.num_rows;
+                break :blk .{ .start = s, .end = @max(s, e) };
+            },
+        };
+    }
+
+    pub fn recordEpochBoundary(self: *Relation, allocator: Allocator) Allocator.Error!void {
+        try self.epoch_offsets.append(allocator, self.num_rows);
+    }
+
+    inline fn keysMatchRow(self: *const Relation, row: RowId, keys: []const Value) bool {
+        for (0..self.spec.n_keys) |c| {
+            if (self.cols[c].items[row] != keys[c]) return false;
+        }
+        return true;
+    }
+
+    fn growKeyIndex(self: *Relation, allocator: Allocator, min_cap: usize) Allocator.Error!void {
+        var new_cap: usize = if (self.key_slots.len == 0) 64 else self.key_slots.len * 2;
+        while (new_cap < min_cap) new_cap *= 2;
+
+        const new_slots = try allocator.alloc(RowId, new_cap);
+        errdefer allocator.free(new_slots);
+        @memset(new_slots, empty_slot);
+
+        const new_hashes = try allocator.alloc(u32, new_cap);
+        errdefer allocator.free(new_hashes);
+
+        const mask: usize = new_cap - 1;
+        var key_buf: [max_arity]Value = undefined;
+        const n_keys = self.spec.n_keys;
+
+        if (self.key_slots.len > 0) {
+            for (self.key_slots, self.key_hashes) |slot, h32| {
+                if (slot == empty_slot or slot == tombstone_slot) continue;
+                var idx: usize = @as(usize, h32) & mask;
+                while (new_slots[idx] != empty_slot) {
+                    idx = (idx + 1) & mask;
+                }
+                new_slots[idx] = slot;
+                new_hashes[idx] = h32;
+            }
+            allocator.free(self.key_slots);
+            allocator.free(self.key_hashes);
+        } else {
+            _ = &key_buf;
+            _ = n_keys;
+        }
+
+        self.key_slots = new_slots;
+        self.key_hashes = new_hashes;
+        self.key_tombstones = 0;
+    }
+
+    /// O(1) primary-key probe returning the live `RowId` matching `keys[0..n_keys]`, or `null`.
+    pub fn lookupKey(self: *const Relation, keys: []const Value) ?RowId {
+        if (self.key_slots.len == 0) return null;
+        std.debug.assert(keys.len == self.spec.n_keys);
+        const h64 = hashTuple(keys);
+        const h32: u32 = @truncate(h64);
+        const mask = self.key_slots.len - 1;
+        var idx: usize = @as(usize, h32) & mask;
+        while (true) {
+            const slot = self.key_slots[idx];
+            if (slot == empty_slot) return null;
+            if (slot != tombstone_slot and self.key_hashes[idx] == h32) {
+                if (self.keysMatchRow(slot, keys)) return slot;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    fn removeKeySlot(self: *Relation, row: RowId) void {
+        if (self.key_slots.len == 0) return;
+        var key_buf: [max_arity]Value = undefined;
+        for (0..self.spec.n_keys) |c| key_buf[c] = self.cols[c].items[row];
+        const h32: u32 = @truncate(hashTuple(key_buf[0..self.spec.n_keys]));
+        const mask = self.key_slots.len - 1;
+        var idx: usize = @as(usize, h32) & mask;
+        while (true) {
+            const slot = self.key_slots[idx];
+            if (slot == empty_slot) return;
+            if (slot == row) {
+                self.key_slots[idx] = tombstone_slot;
+                self.key_count -= 1;
+                self.key_tombstones += 1;
+                return;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    /// Inserts a row (canonicalizing `eq_sort_mask` columns via `uf`).
+    /// Returns `true` if a new row was inserted or an existing functional row changed/merged.
+    pub fn insert(
+        self: *Relation,
+        allocator: Allocator,
+        raw_row: []const Value,
+        uf: *RelUnionFind,
+    ) Allocator.Error!bool {
+        std.debug.assert(raw_row.len == self.spec.arity);
+        var row: [max_arity]Value = undefined;
+        const eq_mask = self.spec.eq_sort_mask;
+        for (0..self.spec.arity) |c| {
+            var v = raw_row[c];
+            if (((eq_mask >> @as(u4, @intCast(c))) & 1) != 0) {
+                v = uf.findMut(v);
+            }
+            row[c] = v;
+        }
+
+        // Grow key table if load (live + tombstones) > 70%.
+        if ((self.key_count + self.key_tombstones + 1) * 10 >= self.key_slots.len * 7) {
+            const target = @max(@as(usize, self.key_count) * 2 + 16, 64);
+            try self.growKeyIndex(allocator, target);
+        }
+
+        const n_keys = self.spec.n_keys;
+        const h32: u32 = @truncate(hashTuple(row[0..n_keys]));
+        const mask = self.key_slots.len - 1;
+        var idx: usize = @as(usize, h32) & mask;
+        var first_tombstone: ?usize = null;
+
+        while (true) {
+            const slot = self.key_slots[idx];
+            if (slot == empty_slot) {
+                // Insert brand new row!
+                const row_id = self.num_rows;
+                for (0..self.spec.arity) |c| {
+                    try self.cols[c].ensureUnusedCapacity(allocator, 1);
+                }
+                const needed_words = (@as(usize, row_id) >> 6) + 1;
+                if (self.alive_bits.items.len < needed_words) {
+                    try self.alive_bits.append(allocator, 0);
+                }
+
+                // Infallible commit:
+                for (0..self.spec.arity) |c| {
+                    self.cols[c].appendAssumeCapacity(row[c]);
+                }
+                self.setAlive(row_id);
+                self.num_rows += 1;
+                self.live_rows += 1;
+
+                const insert_idx = first_tombstone orelse idx;
+                if (first_tombstone != null) self.key_tombstones -= 1;
+                self.key_slots[insert_idx] = row_id;
+                self.key_hashes[insert_idx] = h32;
+                self.key_count += 1;
+                return true;
+            }
+            if (slot == tombstone_slot) {
+                if (first_tombstone == null) first_tombstone = idx;
+            } else if (self.key_hashes[idx] == h32 and self.keysMatchRow(slot, row[0..n_keys])) {
+                // Key already exists: apply MergePolicy on value columns (`n_keys..arity`).
+                if (n_keys == self.spec.arity) return false;
+
+                var any_changed = false;
+                var new_vals: [max_arity]Value = undefined;
+                for (0..n_keys) |c| new_vals[c] = row[c];
+
+                for (n_keys..self.spec.arity) |c| {
+                    const old_v = self.cols[c].items[slot];
+                    const new_v = row[c];
+                    const merged_v: Value = switch (self.spec.merge) {
+                        .overwrite => new_v,
+                        .keep_old => old_v,
+                        .min => @min(old_v, new_v),
+                        .max => @max(old_v, new_v),
+                        .union_val => blk: {
+                            _ = try uf.union_(allocator, old_v, new_v);
+                            break :blk uf.findMut(old_v);
+                        },
+                        .custom => |cb| cb.func(cb.ctx, old_v, new_v, uf),
+                    };
+                    new_vals[c] = merged_v;
+                    if (merged_v != old_v) any_changed = true;
+                }
+
+                if (!any_changed) return false;
+
+                // Subsumption: supersede old row and append updated row in the current epoch
+                // so semi-naive rules observe the updated value as a fresh delta!
+                const row_id = self.num_rows;
+                for (0..self.spec.arity) |c| {
+                    try self.cols[c].ensureUnusedCapacity(allocator, 1);
+                }
+                const needed_words = (@as(usize, row_id) >> 6) + 1;
+                if (self.alive_bits.items.len < needed_words) {
+                    try self.alive_bits.append(allocator, 0);
+                }
+
+                self.clearAlive(slot);
+                for (0..self.spec.arity) |c| {
+                    self.cols[c].appendAssumeCapacity(new_vals[c]);
+                }
+                self.setAlive(row_id);
+                self.num_rows += 1;
+                self.key_slots[idx] = row_id;
+                return true;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    /// Marks the row matching `keys` as deleted (subsumed). Returns `true` if deleted.
+    pub fn deleteKey(self: *Relation, keys: []const Value) bool {
+        const row = self.lookupKey(keys) orelse return false;
+        self.removeKeySlot(row);
+        self.clearAlive(row);
+        self.live_rows -= 1;
+        return true;
+    }
+
+    fn refreshOccurrenceIndex(self: *Relation, allocator: Allocator) Allocator.Error!void {
+        const eq_mask = self.spec.eq_sort_mask;
+        const arity = self.spec.arity;
+        const start_row = self.occ_indexed_rows;
+        const end_row = self.num_rows;
+        if (start_row >= end_row) return;
+
+        // Find max eq value in new rows to size `occ_head` once cleanly.
+        var max_v: Value = 0;
+        for (0..arity) |c| {
+            if (((eq_mask >> @as(u4, @intCast(c))) & 1) == 0) continue;
+            for (self.cols[c].items[start_row..end_row]) |v| {
+                if (v > max_v) max_v = v;
+            }
+        }
+        const needed = @as(usize, max_v) + 1;
+        if (self.occ_head.items.len < needed) {
+            const old_len = self.occ_head.items.len;
+            try self.occ_head.resize(allocator, needed);
+            @memset(self.occ_head.items[old_len..needed], empty_slot);
+        }
+
+        for (start_row..end_row) |r_us| {
+            const r: RowId = @intCast(r_us);
+            if (!self.isAlive(r)) continue;
+            for (0..arity) |c| {
+                if (((eq_mask >> @as(u4, @intCast(c))) & 1) == 0) continue;
+                const v = self.cols[c].items[r];
+                const idx: u32 = @intCast(self.occ_pool.items.len);
+                try self.occ_pool.append(allocator, .{ .row = r, .next = self.occ_head.items[v] });
+                self.occ_head.items[v] = idx;
+            }
+        }
+        self.occ_indexed_rows = end_row;
+    }
+
+    /// Canonicalizes all rows affected by recent union-find merges, performing
+    /// adaptive incremental (via dense flat occurrence index) or columnar-sweep
+    /// relational congruence closure (`MergePolicy`) on colliding canonical keys.
+    /// Returns `true` if any row changed or triggered new merges.
+    pub fn rebuild(
+        self: *Relation,
+        allocator: Allocator,
+        uf: *RelUnionFind,
+        scratch_dirty_rows: *std.ArrayList(RowId),
+    ) Allocator.Error!bool {
+        const eq_mask = self.spec.eq_sort_mask;
+        if (eq_mask == 0 or self.rebuild_cursor == uf.displaced.items.len) {
+            return false;
+        }
+        const disp_start = self.rebuild_cursor;
+        const disp_end = uf.displaced.items.len;
+        const new_disp = uf.displaced.items[disp_start..disp_end];
+        self.rebuild_cursor = disp_end;
+
+        scratch_dirty_rows.clearRetainingCapacity();
+        const arity = self.spec.arity;
+
+        // Adaptive strategy: use O(delta) dense occurrence index when displaced count is
+        // small relative to table size (e.g., deep congruence chains), else flat bitset sweep!
+        if (self.live_rows >= 64 and new_disp.len * 8 < self.live_rows) {
+            try self.refreshOccurrenceIndex(allocator);
+
+            if (self.occ_row_stamp.items.len < self.num_rows) {
+                const old_len = self.occ_row_stamp.items.len;
+                try self.occ_row_stamp.resize(allocator, self.num_rows);
+                @memset(self.occ_row_stamp.items[old_len..self.num_rows], 0);
+            }
+            if (self.occ_stamp_gen == std.math.maxInt(u32)) {
+                @memset(self.occ_row_stamp.items, 0);
+                self.occ_stamp_gen = 1;
+            } else {
+                self.occ_stamp_gen += 1;
+            }
+            const stamp = self.occ_stamp_gen;
+
+            for (new_disp) |v| {
+                if (v >= self.occ_head.items.len) continue;
+                var cur = self.occ_head.items[v];
+                while (cur != empty_slot) {
+                    const node = self.occ_pool.items[cur];
+                    cur = node.next;
+                    const r = node.row;
+                    if (self.isAlive(r) and self.occ_row_stamp.items[r] != stamp) {
+                        self.occ_row_stamp.items[r] = stamp;
+                        try scratch_dirty_rows.append(allocator, r);
+                    }
+                }
+            }
+        } else {
+            const n_words = self.alive_bits.items.len;
+            for (0..n_words) |w| {
+                var bits = self.alive_bits.items[w];
+                while (bits != 0) {
+                    const tz: u32 = @ctz(bits);
+                    bits &= bits - 1;
+                    const r: RowId = @as(RowId, @intCast(w << 6)) + tz;
+                    var dirty = false;
+                    for (0..arity) |c| {
+                        if (((eq_mask >> @as(u4, @intCast(c))) & 1) == 0) continue;
+                        const v = self.cols[c].items[r];
+                        if (uf.findMut(v) != v) {
+                            dirty = true;
+                            break;
+                        }
+                    }
+                    if (dirty) {
+                        try scratch_dirty_rows.append(allocator, r);
+                    }
+                }
+            }
+        }
+
+        if (scratch_dirty_rows.items.len == 0) return false;
+
+        // Remove all dirty rows from KeyIndex & mark dead first, then re-insert
+        // canonicalized versions (triggering congruence merges on key collisions!).
+        var row_buf: [max_arity]Value = undefined;
+        for (scratch_dirty_rows.items) |r| {
+            self.removeKeySlot(r);
+            self.clearAlive(r);
+            self.live_rows -= 1;
+        }
+
+        var changed = false;
+        for (scratch_dirty_rows.items) |r| {
+            for (0..arity) |c| {
+                row_buf[c] = self.cols[c].items[r];
+            }
+            if (try self.insert(allocator, row_buf[0..arity], uf)) {
+                changed = true;
+            }
+        }
+
+        return changed or scratch_dirty_rows.items.len > 0;
+    }
+};
+
+// ============================================================================
+// Query & Worst-Case Optimal Free-Join (WCOJ) Engine
+// ============================================================================
+
+pub const EpochFilter = union(enum) {
+    all,
+    range: struct {
+        start_epoch: usize,
+        end_epoch: usize,
+    },
+};
+
+pub const QueryTerm = union(enum) {
+    variable: u8,
+    constant: Value,
+};
+
+pub const Atom = struct {
+    table: TableId,
+    terms: []const QueryTerm,
+    epoch_filter: EpochFilter = .all,
+};
+
+pub const FilterOp = enum { eq, neq, lt, le };
+
+pub const Filter = struct {
+    op: FilterOp,
+    lhs_var: u8,
+    rhs_var: u8,
+};
+
+pub const Query = struct {
+    atoms: []const Atom,
+    filters: []const Filter = &.{},
+};
+
+/// Arena-allocated CSR-packed multi-level sorted trie for an atom projected onto
+/// a specific join column order. Zero per-node heap allocations!
+const PackedTrie = struct {
+    depth: u8,
+    /// For each level `d in 0..depth`:
+    /// - `keys[d]` holds distinct sorted values within each parent bucket.
+    /// - `offsets[d]` has length `parent_buckets + 1`: parent bucket `p` spans
+    ///   `offsets[d][p] .. offsets[d][p + 1]` in `keys[d]`.
+    /// Level 0 has 1 root bucket: `keys[0][0..keys[0].len]`.
+    keys: [max_arity][]Value = [_][]Value{&.{}} ** max_arity,
+    offsets: [max_arity][]u32 = [_][]u32{&.{}} ** max_arity,
+    is_empty: bool = true,
+};
+
+/// Fast radix-assisted tuple sort + CSR trie builder allocated purely inside `arena`.
+fn buildPackedTrie(
+    arena: Allocator,
+    rel: *const Relation,
+    proj_cols: []const u8,
+    const_cols: []const u8,
+    const_vals: []const Value,
+    same_var_pairs: []const [2]u8,
+    epoch_filter: EpochFilter,
+) Allocator.Error!PackedTrie {
+    const depth: usize = proj_cols.len;
+    const range = rel.resolveEpochRange(epoch_filter);
+    if (range.start >= range.end) return .{ .depth = @intCast(depth), .is_empty = true };
+
+    // Collect matching row IDs in `[range.start, range.end)` using bitset scanning!
+    var rows: std.ArrayList(RowId) = .empty;
+    const start_word = range.start >> 6;
+    const end_word = (range.end + 63) >> 6;
+    for (start_word..@min(end_word, rel.alive_bits.items.len)) |w| {
+        var bits = rel.alive_bits.items[w];
+        const base: u32 = @intCast(w << 6);
+        if (base < range.start) {
+            bits &= (~@as(u64, 0)) << @as(u6, @intCast(range.start - base));
+        }
+        if (base + 64 > range.end) {
+            const keep: u6 = @intCast(range.end - base);
+            bits &= (@as(u64, 1) << keep) - 1;
+        }
+        while (bits != 0) {
+            const tz: u32 = @ctz(bits);
+            bits &= bits - 1;
+            const r: RowId = base + tz;
+
+            var ok = true;
+            for (const_cols, const_vals) |cc, cv| {
+                if (rel.cols[cc].items[r] != cv) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok) continue;
+            for (same_var_pairs) |pair| {
+                if (rel.cols[pair[0]].items[r] != rel.cols[pair[1]].items[r]) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok) continue;
+
+            try rows.append(arena, r);
+        }
+    }
+
+    const n = rows.items.len;
+    if (n == 0) return .{ .depth = @intCast(depth), .is_empty = true };
+    if (depth == 0) return .{ .depth = 0, .is_empty = false };
+
+    // Sort `rows` lexicographically by `proj_cols[0..depth]`.
+    // Use 8-bit LSD radix sort when `n >= 256` (O(depth * n) linear time!),
+    // or pdq/std.mem.sort when `n < 256` (super fast in L1 cache).
+    if (n >= 256) {
+        const tmp = try arena.alloc(RowId, n);
+        var src = rows.items;
+        var dst = tmp;
+        var counts: [256]u32 = undefined;
+
+        var d: usize = depth;
+        while (d > 0) {
+            d -= 1;
+            const col_data = rel.cols[proj_cols[d]].items;
+
+            // Check maximum value in this column to skip zero upper bytes (huge win for dense IDs < 65536!).
+            var max_v: Value = 0;
+            for (src) |r| {
+                const v = col_data[r];
+                if (v > max_v) max_v = v;
+            }
+            const passes: u5 = if (max_v <= 0xFF) 1 else if (max_v <= 0xFFFF) 2 else if (max_v <= 0xFFFFFF) 3 else 4;
+
+            var pass: u5 = 0;
+            while (pass < passes) : (pass += 1) {
+                const shift: u5 = pass * 8;
+                @memset(&counts, 0);
+                for (src) |r| {
+                    counts[(col_data[r] >> shift) & 0xFF] += 1;
+                }
+                var sum: u32 = 0;
+                for (&counts) |*c| {
+                    const cnt = c.*;
+                    c.* = sum;
+                    sum += cnt;
+                }
+                for (src) |r| {
+                    const b = (col_data[r] >> shift) & 0xFF;
+                    dst[counts[b]] = r;
+                    counts[b] += 1;
+                }
+                const swap = src;
+                src = dst;
+                dst = swap;
+            }
+        }
+        rows.items = src;
+    } else {
+        const SortCtx = struct {
+            rel: *const Relation,
+            proj: []const u8,
+            fn lessThan(ctx: @This(), a: RowId, b: RowId) bool {
+                for (ctx.proj) |c| {
+                    const va = ctx.rel.cols[c].items[a];
+                    const vb = ctx.rel.cols[c].items[b];
+                    if (va != vb) return va < vb;
+                }
+                return false;
+            }
+        };
+        std.mem.sort(RowId, rows.items, SortCtx{ .rel = rel, .proj = proj_cols }, SortCtx.lessThan);
+    }
+
+    // Build compact CSR levels bottom-up/top-down from sorted `rows`.
+    var trie = PackedTrie{ .depth = @intCast(depth), .is_empty = false };
+
+    // Track row-ranges `[start, end)` for each node in the previous level.
+    var prev_starts: std.ArrayList(u32) = .empty;
+    var prev_ends: std.ArrayList(u32) = .empty;
+    try prev_starts.append(arena, 0);
+    try prev_ends.append(arena, @intCast(n));
+
+    var next_starts: std.ArrayList(u32) = .empty;
+    var next_ends: std.ArrayList(u32) = .empty;
+
+    for (0..depth) |d| {
+        const col_data = rel.cols[proj_cols[d]].items;
+        const parent_cnt = prev_starts.items.len;
+        const offsets = try arena.alloc(u32, parent_cnt + 1);
+        var level_keys: std.ArrayList(Value) = .empty;
+        next_starts.clearRetainingCapacity();
+        next_ends.clearRetainingCapacity();
+
+        for (0..parent_cnt) |p| {
+            offsets[p] = @intCast(level_keys.items.len);
+            const r_start = prev_starts.items[p];
+            const r_end = prev_ends.items[p];
+            var cur = r_start;
+            while (cur < r_end) {
+                const k = col_data[rows.items[cur]];
+                const group_start = cur;
+                cur += 1;
+                while (cur < r_end and col_data[rows.items[cur]] == k) : (cur += 1) {}
+                try level_keys.append(arena, k);
+                if (d + 1 < depth) {
+                    try next_starts.append(arena, group_start);
+                    try next_ends.append(arena, cur);
+                }
+            }
+        }
+        offsets[parent_cnt] = @intCast(level_keys.items.len);
+        trie.keys[d] = level_keys.items;
+        trie.offsets[d] = offsets;
+
+        std.mem.swap(std.ArrayList(u32), &prev_starts, &next_starts);
+        std.mem.swap(std.ArrayList(u32), &prev_ends, &next_ends);
+    }
+
+    return trie;
+}
+
+/// Branchless / linear-hybrid sorted lookup returning index of `target` in `slice`, or `null`.
+inline fn sortedFind(slice: []const Value, target: Value) ?usize {
+    const len = slice.len;
+    if (len == 0) return null;
+    if (len <= 16) {
+        for (slice, 0..) |v, i| {
+            if (v >= target) return if (v == target) i else null;
+        }
+        return null;
+    }
+    var base: usize = 0;
+    var rem: usize = len;
+    while (rem > 1) {
+        const half = rem >> 1;
+        const mid = base + half;
+        if (slice[mid] <= target) base = mid;
+        rem -= half;
+    }
+    return if (slice[base] == target) base else null;
+}
+
+/// Declarative rule action executed for each tuple matched by a relational rule.
+pub const ActionTerm = union(enum) {
+    variable: u8,
+    constant: Value,
+    fresh_id,
+};
+
+pub const RuleAction = union(enum) {
+    insert: struct {
+        table: TableId,
+        args: []const ActionTerm,
+    },
+    union_vars: [2]u8,
+    custom: struct {
+        ctx: ?*anyopaque = null,
+        func: *const fn (ctx: ?*anyopaque, db: *Database, bindings: []const Value) Allocator.Error!void,
+    },
+};
+
+pub const RelationalRule = struct {
+    name: []const u8,
+    query: Query,
+    actions: []const RuleAction,
+};
+
+pub const RunStats = struct {
+    iterations: usize = 0,
+    saturated: bool = false,
+    total_matches: usize = 0,
+};
+
+/// Multi-relation Relational E-Graph & Semi-Naive Free-Join (WCOJ) Database.
+const StagedInsert = struct {
+    table: TableId,
+    arity: u8,
+    row: [max_arity]Value,
+};
+
+pub const Database = struct {
+    allocator: Allocator,
+    uf: RelUnionFind = .{},
+    tables: std.ArrayList(Relation) = .empty,
+    epoch: usize = 0,
+
+    // Reusable arena for packed tries built during a single saturation iteration (zero steady-state mallocs!).
+    query_arena: std.heap.ArenaAllocator,
+    scratch_dirty_rows: std.ArrayList(RowId) = .empty,
+
+    // Staged mutation buffers for batched semi-naive rule application.
+    staged_inserts: std.ArrayList(StagedInsert) = .empty,
+    staged_unions: std.ArrayList([2]Value) = .empty,
+
+    pub fn init(allocator: Allocator) Database {
+        return .{
+            .allocator = allocator,
+            .query_arena = std.heap.ArenaAllocator.init(allocator),
+        };
+    }
+
+    pub fn deinit(self: *Database) void {
+        for (self.tables.items) |*t| {
+            t.deinit(self.allocator);
+        }
+        self.tables.deinit(self.allocator);
+        self.uf.deinit(self.allocator);
+        self.query_arena.deinit();
+        self.scratch_dirty_rows.deinit(self.allocator);
+        self.staged_inserts.deinit(self.allocator);
+        self.staged_unions.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    pub fn addTable(self: *Database, spec: RelationSpec) Allocator.Error!TableId {
+        const id = TableId.fromIndex(self.tables.items.len);
+        var rel = try Relation.init(self.allocator, spec);
+        errdefer rel.deinit(self.allocator);
+        // Align new table's epoch_offsets with current db.epoch.
+        while (rel.epoch_offsets.items.len <= self.epoch) {
+            try rel.epoch_offsets.append(self.allocator, 0);
+        }
+        try self.tables.append(self.allocator, rel);
+        return id;
+    }
+
+    pub inline fn getTable(self: *const Database, id: TableId) *const Relation {
+        return &self.tables.items[id.index()];
+    }
+
+    pub inline fn getTableMut(self: *Database, id: TableId) *Relation {
+        return &self.tables.items[id.index()];
+    }
+
+    pub fn makeId(self: *Database) Allocator.Error!Value {
+        return self.uf.makeSet(self.allocator);
+    }
+
+    pub inline fn find(self: *const Database, v: Value) Value {
+        return self.uf.find(v);
+    }
+
+    pub inline fn findMut(self: *Database, v: Value) Value {
+        return self.uf.findMut(v);
+    }
+
+    pub fn union_(self: *Database, a: Value, b: Value) Allocator.Error!bool {
+        return self.uf.union_(self.allocator, a, b);
+    }
+
+    pub fn insert(self: *Database, table: TableId, row: []const Value) Allocator.Error!bool {
+        return self.tables.items[table.index()].insert(self.allocator, row, &self.uf);
+    }
+
+    pub fn lookup(self: *const Database, table: TableId, keys: []const Value) ?RowId {
+        return self.tables.items[table.index()].lookupKey(keys);
+    }
+
+    /// Runs fixpoint congruence closure across all tables until no more merges
+    /// or canonicalizations occur. Returns `true` if any table changed.
+    pub fn rebuild(self: *Database) Allocator.Error!bool {
+        var any_changed = false;
+        while (true) {
+            var round_changed = false;
+            for (self.tables.items) |*t| {
+                if (try t.rebuild(self.allocator, &self.uf, &self.scratch_dirty_rows)) {
+                    round_changed = true;
+                    any_changed = true;
+                }
+            }
+            if (!round_changed) break;
+        }
+        return any_changed;
+    }
+
+    pub fn advanceEpoch(self: *Database) Allocator.Error!void {
+        self.epoch += 1;
+        for (self.tables.items) |*t| {
+            try t.recordEpochBoundary(self.allocator);
+        }
+    }
+
+    /// Executes a conjunctive `Query` via Worst-Case Optimal Free-Join (WCOJ),
+    /// invoking `callback(ctx, bindings)` for every satisfying variable assignment.
+    ///
+    /// Automatically computes an AGM-guided variable ordering, builds compact
+    /// radix-sorted `PackedTrie`s inside the reusable `query_arena`, uses direct
+    /// O(1) functional key probes where applicable, and intersects sorted slices
+    /// from the smallest active bucket at every variable depth!
+    pub fn queryFreeJoin(
+        self: *Database,
+        q: Query,
+        ctx: anytype,
+        comptime callback: fn (@TypeOf(ctx), []const Value) Allocator.Error!void,
+    ) Allocator.Error!void {
+        _ = self.query_arena.reset(.retain_capacity);
+        try self.queryFreeJoinWithArena(self.query_arena.allocator(), q, ctx, callback);
+    }
+
+    fn queryFreeJoinWithArena(
+        self: *const Database,
+        arena: Allocator,
+        q: Query,
+        ctx: anytype,
+        comptime callback: fn (@TypeOf(ctx), []const Value) Allocator.Error!void,
+    ) Allocator.Error!void {
+        const n_atoms = q.atoms.len;
+        if (n_atoms == 0) return;
+
+        // 1. Collect all distinct variables and check for empty relations early.
+        var var_present: [max_vars]bool = [_]bool{false} ** max_vars;
+        var var_min_card: [max_vars]usize = [_]usize{std.math.maxInt(usize)} ** max_vars;
+        var var_degree: [max_vars]u16 = [_]u16{0} ** max_vars;
+        var max_var_idx: usize = 0;
+        var num_vars: usize = 0;
+
+        for (q.atoms) |atom| {
+            const rel = self.getTable(atom.table);
+            const range = rel.resolveEpochRange(atom.epoch_filter);
+            if (range.start >= range.end or rel.live_rows == 0) return;
+            const est_card = @min(@as(usize, range.end - range.start), rel.live_rows);
+
+            var atom_seen: [max_vars]bool = [_]bool{false} ** max_vars;
+            for (atom.terms) |t| {
+                switch (t) {
+                    .variable => |v| {
+                        std.debug.assert(v < max_vars);
+                        if (!var_present[v]) {
+                            var_present[v] = true;
+                            num_vars += 1;
+                            if (v + 1 > max_var_idx) max_var_idx = v + 1;
+                        }
+                        if (!atom_seen[v]) {
+                            atom_seen[v] = true;
+                            var_degree[v] += 1;
+                            if (est_card < var_min_card[v]) var_min_card[v] = est_card;
+                        }
+                    },
+                    .constant => {},
+                }
+            }
+        }
+
+        // 2. Plan variable elimination order: smallest driving cardinality first, then highest join degree.
+        var var_order: [max_vars]u8 = undefined;
+        var var_rank: [max_vars]u8 = [_]u8{255} ** max_vars;
+        var picked: [max_vars]bool = [_]bool{false} ** max_vars;
+
+        for (0..num_vars) |d| {
+            var best_v: u8 = 0;
+            var best_card: usize = std.math.maxInt(usize);
+            var best_deg: u16 = 0;
+            var found = false;
+
+            for (0..max_var_idx) |vi| {
+                if (!var_present[vi] or picked[vi]) continue;
+                const card = var_min_card[vi];
+                const deg = var_degree[vi];
+                if (!found or card < best_card or (card == best_card and deg > best_deg)) {
+                    found = true;
+                    best_v = @intCast(vi);
+                    best_card = card;
+                    best_deg = deg;
+                }
+            }
+            picked[best_v] = true;
+            var_order[d] = best_v;
+            var_rank[best_v] = @intCast(d);
+        }
+
+        // 3. Per-atom trie compilation (aligned to `var_order`) + direct key-probe detection.
+        const AtomPlan = struct {
+            trie: PackedTrie = .{ .depth = 0, .is_empty = true },
+            /// Rank in `var_order` for each level `0..trie.depth` of this atom's trie.
+            level_var_rank: [max_arity]u8 = [_]u8{255} ** max_arity,
+            /// Maps global join depth `0..num_vars` -> trie level index (or 255 if atom doesn't contain var).
+            depth_to_level: [max_vars]u8 = [_]u8{255} ** max_vars,
+            /// Direct O(1) key-probe optimization for fully bound key-only atoms (`epoch_filter == .all`).
+            use_key_probe: bool = false,
+            probe_trigger_depth: u8 = 255,
+            atom_idx: usize = 0,
+        };
+
+        const plans = try arena.alloc(AtomPlan, n_atoms);
+        for (q.atoms, 0..) |atom, ai| {
+            const rel = self.getTable(atom.table);
+            var plan = AtomPlan{ .atom_idx = ai };
+
+            // Extract constants, intra-atom repeated-variable pairs, and distinct variable columns.
+            var const_cols: [max_arity]u8 = undefined;
+            var const_vals: [max_arity]Value = undefined;
+            var n_const: usize = 0;
+
+            var same_pairs: [max_arity][2]u8 = undefined;
+            var n_same: usize = 0;
+
+            var first_col_for_var: [max_vars]u8 = [_]u8{255} ** max_vars;
+            var atom_vars: [max_arity]struct { col: u8, v: u8, rank: u8 } = undefined;
+            var n_av: usize = 0;
+
+            for (atom.terms, 0..) |t, col_idx| {
+                const c: u8 = @intCast(col_idx);
+                switch (t) {
+                    .constant => |cv| {
+                        const_cols[n_const] = c;
+                        const_vals[n_const] = cv;
+                        n_const += 1;
+                    },
+                    .variable => |v| {
+                        if (first_col_for_var[v] != 255) {
+                            same_pairs[n_same] = .{ first_col_for_var[v], c };
+                            n_same += 1;
+                        } else {
+                            first_col_for_var[v] = c;
+                            atom_vars[n_av] = .{ .col = c, .v = v, .rank = var_rank[v] };
+                            n_av += 1;
+                        }
+                    },
+                }
+            }
+
+            // Sort `atom_vars` by ascending global `var_rank` so trie levels align with `var_order`!
+            for (1..n_av) |i| {
+                const key = atom_vars[i];
+                var j = i;
+                while (j > 0 and atom_vars[j - 1].rank > key.rank) : (j -= 1) {
+                    atom_vars[j] = atom_vars[j - 1];
+                }
+                atom_vars[j] = key;
+            }
+
+            // Direct key-probe check: if `epoch == .all`, `n_keys == arity` (set relation),
+            // and ALL variables of this atom are already covered by OTHER atoms at earlier/equal depths,
+            // we can skip building a trie completely and just O(1) probe `rel.lookupKey(...)`!
+            const can_probe = blk: {
+                if (atom.epoch_filter != .all) break :blk false;
+                if (rel.spec.n_keys != rel.spec.arity) break :blk false;
+                if (n_av == 0 or n_atoms < 2) break :blk false;
+                for (0..n_av) |k| {
+                    if (var_degree[atom_vars[k].v] < 2) break :blk false;
+                }
+                // Ensure at least one earlier atom remains a trie driver for the last variable.
+                break :blk (ai == n_atoms - 1);
+            };
+
+            if (can_probe) {
+                plan.use_key_probe = true;
+                plan.probe_trigger_depth = atom_vars[n_av - 1].rank;
+                plans[ai] = plan;
+                continue;
+            }
+
+            var proj_cols: [max_arity]u8 = undefined;
+            for (0..n_av) |k| {
+                proj_cols[k] = atom_vars[k].col;
+                plan.level_var_rank[k] = atom_vars[k].rank;
+                plan.depth_to_level[atom_vars[k].rank] = @intCast(k);
+            }
+
+            plan.trie = try buildPackedTrie(
+                arena,
+                rel,
+                proj_cols[0..n_av],
+                const_cols[0..n_const],
+                const_vals[0..n_const],
+                same_pairs[0..n_same],
+                atom.epoch_filter,
+            );
+            if (plan.trie.is_empty) return;
+            plans[ai] = plan;
+        }
+
+        // Precompute which filters activate at each join depth `d` (as soon as both vars are bound!).
+        var filters_at_depth: [max_vars]std.ArrayList(Filter) = [_]std.ArrayList(Filter){.empty} ** max_vars;
+        for (q.filters) |f| {
+            const d = @max(var_rank[f.lhs_var], var_rank[f.rhs_var]);
+            if (d < num_vars) {
+                try filters_at_depth[d].append(arena, f);
+            }
+        }
+
+        // Precompute which trie atoms participate at each join depth `d`.
+        var atoms_at_depth: [max_vars]std.ArrayList(u16) = [_]std.ArrayList(u16){.empty} ** max_vars;
+        var probes_at_depth: [max_vars]std.ArrayList(u16) = [_]std.ArrayList(u16){.empty} ** max_vars;
+        for (plans, 0..) |plan, ai| {
+            if (plan.use_key_probe) {
+                try probes_at_depth[plan.probe_trigger_depth].append(arena, @intCast(ai));
+            } else {
+                for (0..plan.trie.depth) |lv| {
+                    try atoms_at_depth[plan.level_var_rank[lv]].append(arena, @intCast(ai));
+                }
+            }
+        }
+
+        // 4. Execute Worst-Case Optimal Free-Join recursion with stack-resident cursors!
+        var bindings: [max_vars]Value = [_]Value{0} ** max_vars;
+        // `bucket_idx[ai]` holds the current parent bucket index in `plans[ai].trie` (starts at 0 for root!).
+        const cursors = try arena.alloc(u32, n_atoms);
+        @memset(cursors, 0);
+
+        const Executor = struct {
+            db: *const Database,
+            q: Query,
+            plans: []const AtomPlan,
+            var_order: *const [max_vars]u8,
+            num_vars: usize,
+            max_var_idx: usize,
+            atoms_at_depth: *const [max_vars]std.ArrayList(u16),
+            probes_at_depth: *const [max_vars]std.ArrayList(u16),
+            filters_at_depth: *const [max_vars]std.ArrayList(Filter),
+            bindings: *[max_vars]Value,
+            cursors: []u32,
+            ctx: @TypeOf(ctx),
+
+            inline fn checkFiltersAndProbes(ex: *const @This(), depth: usize) bool {
+                for (ex.filters_at_depth[depth].items) |f| {
+                    const a = ex.bindings[f.lhs_var];
+                    const b = ex.bindings[f.rhs_var];
+                    const pass = switch (f.op) {
+                        .eq => a == b,
+                        .neq => a != b,
+                        .lt => a < b,
+                        .le => a <= b,
+                    };
+                    if (!pass) return false;
+                }
+                for (ex.probes_at_depth[depth].items) |ai| {
+                    const atom = ex.q.atoms[ai];
+                    const rel = ex.db.getTable(atom.table);
+                    var key_buf: [max_arity]Value = undefined;
+                    for (atom.terms, 0..) |t, ci| {
+                        key_buf[ci] = switch (t) {
+                            .variable => |v| ex.bindings[v],
+                            .constant => |cv| cv,
+                        };
+                    }
+                    if (rel.lookupKey(key_buf[0..rel.spec.n_keys]) == null) return false;
+                }
+                return true;
+            }
+
+            fn run(ex: *@This(), depth: usize) Allocator.Error!void {
+                if (depth == ex.num_vars) {
+                    try callback(ex.ctx, ex.bindings[0..ex.max_var_idx]);
+                    return;
+                }
+
+                const v = ex.var_order[depth];
+                const part = ex.atoms_at_depth[depth].items;
+                std.debug.assert(part.len > 0);
+
+                // Single-atom fast path (zero intersection overhead!).
+                if (part.len == 1) {
+                    const ai = part[0];
+                    const plan = &ex.plans[ai];
+                    const lv = plan.depth_to_level[depth];
+                    const parent_bucket = ex.cursors[ai];
+                    const lo = plan.trie.offsets[lv][parent_bucket];
+                    const hi = plan.trie.offsets[lv][parent_bucket + 1];
+                    const keys = plan.trie.keys[lv][lo..hi];
+
+                    for (keys, lo..) |k, child_bucket| {
+                        ex.bindings[v] = k;
+                        if (!ex.checkFiltersAndProbes(depth)) continue;
+                        ex.cursors[ai] = @intCast(child_bucket);
+                        try ex.run(depth + 1);
+                    }
+                    ex.cursors[ai] = parent_bucket;
+                    return;
+                }
+
+                // 2-way merge fast path when two sorted slices have comparable lengths!
+                if (part.len == 2) {
+                    const a0 = part[0];
+                    const a1 = part[1];
+                    const p0 = &ex.plans[a0];
+                    const p1 = &ex.plans[a1];
+                    const lv0 = p0.depth_to_level[depth];
+                    const lv1 = p1.depth_to_level[depth];
+                    const pb0 = ex.cursors[a0];
+                    const pb1 = ex.cursors[a1];
+                    const lo0 = p0.trie.offsets[lv0][pb0];
+                    const hi0 = p0.trie.offsets[lv0][pb0 + 1];
+                    const lo1 = p1.trie.offsets[lv1][pb1];
+                    const hi1 = p1.trie.offsets[lv1][pb1 + 1];
+                    const k0 = p0.trie.keys[lv0][lo0..hi0];
+                    const k1 = p1.trie.keys[lv1][lo1..hi1];
+
+                    if (k0.len == 0 or k1.len == 0) return;
+
+                    // Merge join if sizes are within 4x; otherwise smallest-driver binary probe!
+                    if (k0.len * 4 >= k1.len and k1.len * 4 >= k0.len) {
+                        var idx0: usize = 0;
+                        var idx1: usize = 0;
+                        while (idx0 < k0.len and idx1 < k1.len) {
+                            const v0 = k0[idx0];
+                            const v1 = k1[idx1];
+                            if (v0 == v1) {
+                                ex.bindings[v] = v0;
+                                if (ex.checkFiltersAndProbes(depth)) {
+                                    ex.cursors[a0] = @intCast(lo0 + idx0);
+                                    ex.cursors[a1] = @intCast(lo1 + idx1);
+                                    try ex.run(depth + 1);
+                                }
+                                idx0 += 1;
+                                idx1 += 1;
+                            } else if (v0 < v1) {
+                                idx0 += 1;
+                            } else {
+                                idx1 += 1;
+                            }
+                        }
+                        ex.cursors[a0] = pb0;
+                        ex.cursors[a1] = pb1;
+                        return;
+                    }
+                }
+
+                // General WCOJ k-way intersection: pick atom with SMALLEST active key bucket!
+                var saved_cursors: [max_arity]u32 = undefined;
+                var lo_arr: [max_arity]u32 = undefined;
+                var hi_arr: [max_arity]u32 = undefined;
+                var driver_idx: usize = 0;
+                var min_len: u32 = std.math.maxInt(u32);
+
+                for (part, 0..) |ai, idx| {
+                    const plan = &ex.plans[ai];
+                    const lv = plan.depth_to_level[depth];
+                    const pb = ex.cursors[ai];
+                    saved_cursors[idx] = pb;
+                    const lo = plan.trie.offsets[lv][pb];
+                    const hi = plan.trie.offsets[lv][pb + 1];
+                    lo_arr[idx] = lo;
+                    hi_arr[idx] = hi;
+                    const span = hi - lo;
+                    if (span == 0) return;
+                    if (span < min_len) {
+                        min_len = span;
+                        driver_idx = idx;
+                    }
+                }
+
+                const drv_ai = part[driver_idx];
+                const drv_plan = &ex.plans[drv_ai];
+                const drv_lv = drv_plan.depth_to_level[depth];
+                const drv_lo = lo_arr[driver_idx];
+                const drv_keys = drv_plan.trie.keys[drv_lv][drv_lo..hi_arr[driver_idx]];
+
+                for (drv_keys, drv_lo..) |k, drv_child| {
+                    var matched_all = true;
+                    ex.cursors[drv_ai] = @intCast(drv_child);
+
+                    for (part, 0..) |ai, idx| {
+                        if (idx == driver_idx) continue;
+                        const plan = &ex.plans[ai];
+                        const lv = plan.depth_to_level[depth];
+                        const slice = plan.trie.keys[lv][lo_arr[idx]..hi_arr[idx]];
+                        if (sortedFind(slice, k)) |pos| {
+                            ex.cursors[ai] = @intCast(lo_arr[idx] + pos);
+                        } else {
+                            matched_all = false;
+                            break;
+                        }
+                    }
+
+                    if (matched_all) {
+                        ex.bindings[v] = k;
+                        if (ex.checkFiltersAndProbes(depth)) {
+                            try ex.run(depth + 1);
+                        }
+                    }
+                }
+
+                for (part, 0..) |ai, idx| {
+                    ex.cursors[ai] = saved_cursors[idx];
+                }
+            }
+        };
+
+        var executor = Executor{
+            .db = self,
+            .q = q,
+            .plans = plans,
+            .var_order = &var_order,
+            .num_vars = num_vars,
+            .max_var_idx = max_var_idx,
+            .atoms_at_depth = &atoms_at_depth,
+            .probes_at_depth = &probes_at_depth,
+            .filters_at_depth = &filters_at_depth,
+            .bindings = &bindings,
+            .cursors = cursors,
+            .ctx = ctx,
+        };
+        try executor.run(0);
+    }
+
+    /// Runs a set of relational rules to fixpoint using automatic **semi-naive
+    /// delta decomposition**, batched action staging, and congruence closure rebuild.
+    pub fn runRules(
+        self: *Database,
+        rules: []const RelationalRule,
+        max_iters: usize,
+    ) Allocator.Error!RunStats {
+        var stats = RunStats{};
+        _ = try self.rebuild();
+
+        // Record epoch boundary for initial seed facts so iteration 0 treats them as delta!
+        if (self.epoch == 0) {
+            try self.advanceEpoch();
+        }
+
+        const StageCtx = struct {
+            db: *Database,
+            actions: []const RuleAction,
+            matches: *usize,
+        };
+
+        const stageCallback = struct {
+            fn cb(c: *StageCtx, bindings: []const Value) Allocator.Error!void {
+                c.matches.* += 1;
+                for (c.actions) |act| {
+                    switch (act) {
+                        .insert => |ins| {
+                            var row: [max_arity]Value = undefined;
+                            for (ins.args, 0..) |arg, idx| {
+                                row[idx] = switch (arg) {
+                                    .variable => |v| bindings[v],
+                                    .constant => |cv| cv,
+                                    .fresh_id => try c.db.makeId(),
+                                };
+                            }
+                            try c.db.staged_inserts.append(c.db.allocator, .{
+                                .table = ins.table,
+                                .arity = @intCast(ins.args.len),
+                                .row = row,
+                            });
+                        },
+                        .union_vars => |uv| {
+                            try c.db.staged_unions.append(c.db.allocator, .{ bindings[uv[0]], bindings[uv[1]] });
+                        },
+                        .custom => |cust| {
+                            try cust.func(cust.ctx, c.db, bindings);
+                        },
+                    }
+                }
+            }
+        }.cb;
+
+        var iter: usize = 0;
+        while (iter < max_iters) : (iter += 1) {
+            self.staged_inserts.clearRetainingCapacity();
+            self.staged_unions.clearRetainingCapacity();
+
+            const cur_ep = self.epoch;
+            const prev_ep = cur_ep - 1;
+
+            // Phase 1: Semi-naive delta evaluation across all rules.
+            for (rules) |rule| {
+                const m = rule.query.atoms.len;
+                if (m == 0) continue;
+
+                var atom_buf: [max_arity]Atom = undefined;
+                std.debug.assert(m <= atom_buf.len);
+
+                var stage_ctx = StageCtx{
+                    .db = self,
+                    .actions = rule.actions,
+                    .matches = &stats.total_matches,
+                };
+
+                // Semi-naive expansion: for each atom position `d in 0..m`,
+                // atom `d` scans delta `[prev_ep, cur_ep)`, atoms `< d` scan `[0, prev_ep)`,
+                // and atoms `> d` scan `[0, cur_ep)`.
+                for (0..m) |d| {
+                    const delta_rel = self.getTable(rule.query.atoms[d].table);
+                    const delta_range = delta_rel.resolveEpochRange(.{
+                        .range = .{ .start_epoch = prev_ep, .end_epoch = cur_ep },
+                    });
+                    if (delta_range.start >= delta_range.end) continue;
+
+                    var skip = false;
+                    for (0..m) |j| {
+                        atom_buf[j] = rule.query.atoms[j];
+                        if (j == d) {
+                            atom_buf[j].epoch_filter = .{ .range = .{ .start_epoch = prev_ep, .end_epoch = cur_ep } };
+                        } else if (j < d) {
+                            if (prev_ep == 0) {
+                                skip = true;
+                                break;
+                            }
+                            atom_buf[j].epoch_filter = .{ .range = .{ .start_epoch = 0, .end_epoch = prev_ep } };
+                        } else {
+                            atom_buf[j].epoch_filter = .{ .range = .{ .start_epoch = 0, .end_epoch = cur_ep } };
+                        }
+                    }
+                    if (skip) continue;
+
+                    const subq = Query{
+                        .atoms = atom_buf[0..m],
+                        .filters = rule.query.filters,
+                    };
+                    try self.queryFreeJoin(subq, &stage_ctx, stageCallback);
+                }
+            }
+
+            // Phase 2: Commit staged inserts and unions into the new epoch.
+            var any_mutated = false;
+            for (self.staged_unions.items) |u| {
+                if (try self.union_(u[0], u[1])) {
+                    any_mutated = true;
+                }
+            }
+            for (self.staged_inserts.items) |ins| {
+                if (try self.insert(ins.table, ins.row[0..ins.arity])) {
+                    any_mutated = true;
+                }
+            }
+
+            // Phase 3: Congruence closure rebuild across all tables.
+            if (try self.rebuild()) {
+                any_mutated = true;
+            }
+
+            stats.iterations = iter + 1;
+            if (!any_mutated) {
+                stats.saturated = true;
+                break;
+            }
+            try self.advanceEpoch();
+        }
+
+        return stats;
+    }
+};
+
+// ============================================================================
+// Relational E-Matching Bridge for `EGraph(Language, Analysis)`
+// ============================================================================
+
+/// Projects an `EGraph`'s e-nodes by `opTag` into a columnar `Database` so complex
+/// multi-pattern & cyclic compiler rewrites execute via Worst-Case Optimal Free-Join
+/// instead of exponential tree-walking backtracking!
+pub fn EGraphRelationalView(comptime Language: type) type {
+    return struct {
+        const Self = @This();
+
+        db: Database,
+        /// Maps `(op_tag, arity)` -> `TableId` with schema `(child_0, ..., child_{arity-1}, class_id)`.
+        op_tables: std.AutoHashMapUnmanaged(u64, TableId) = .empty,
+
+        pub fn init(allocator: Allocator) Self {
+            return .{
+                .db = Database.init(allocator),
+            };
+        }
+
+        pub fn deinit(self: *Self) void {
+            self.op_tables.deinit(self.db.allocator);
+            self.db.deinit();
+            self.* = undefined;
+        }
+
+        inline fn makeKey(op_tag: u32, arity: u8) u64 {
+            return (@as(u64, op_tag) << 8) | @as(u64, arity);
+        }
+
+        pub fn tableForOp(self: *const Self, op_tag: u32, arity: u8) ?TableId {
+            return self.op_tables.get(makeKey(op_tag, arity));
+        }
+
+        /// Populates relational tables from all live canonical e-nodes in `egraph`.
+        pub fn populateFromEGraph(self: *Self, egraph: anytype) Allocator.Error!void {
+            var row_buf: [max_arity]Value = undefined;
+            for (egraph.classIds(), egraph.classValues()) |cid, eclass| {
+                const cid_val: Value = cid.raw();
+                for (eclass.nodes.items) |*node| {
+                    const tag = lang_mod.opTag(Language, node);
+                    const ch = node.children();
+                    const arity: u8 = @intCast(ch.len);
+                    std.debug.assert(arity + 1 <= max_arity);
+
+                    const key = makeKey(tag, arity);
+                    const tid: TableId = if (self.op_tables.get(key)) |existing|
+                        existing
+                    else blk: {
+                        const t = try self.db.addTable(.{
+                            .name = "enode",
+                            .arity = arity + 1,
+                            .n_keys = arity + 1,
+                            .eq_sort_mask = 0, // already canonicalized in clean EGraph
+                        });
+                        try self.op_tables.put(self.db.allocator, key, t);
+                        break :blk t;
+                    };
+
+                    for (ch, 0..) |c, ci| {
+                        row_buf[ci] = egraph.find(c).raw();
+                    }
+                    row_buf[arity] = cid_val;
+                    _ = try self.db.insert(tid, row_buf[0 .. arity + 1]);
+                }
+            }
+        }
+
+        /// Runs a WCOJ `FreeJoin` query over the projected E-Graph relations.
+        pub fn search(
+            self: *Self,
+            q: Query,
+            ctx: anytype,
+            comptime callback: fn (@TypeOf(ctx), []const Value) Allocator.Error!void,
+        ) Allocator.Error!void {
+            try self.db.queryFreeJoin(q, ctx, callback);
+        }
+    };
+}

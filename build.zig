@@ -44,4 +44,24 @@ pub fn build(b: *std.Build) void {
 
     const bench_step = b.step("bench", "Run egraph microbenchmarks");
     bench_step.dependOn(&run_bench.step);
+
+    const bench_vs_exe = b.addExecutable(.{
+        .name = "egraph-bench-vs",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("bench/vs_egg_egglog.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "egraph", .module = egraph_mod },
+            },
+        }),
+    });
+
+    const run_bench_vs = b.addRunArtifact(bench_vs_exe);
+    if (b.args) |args| {
+        run_bench_vs.addArgs(args);
+    }
+
+    const bench_vs_step = b.step("bench-vs", "Run head-to-head benchmark suite vs egg & egglog");
+    bench_vs_step.dependOn(&run_bench_vs.step);
 }

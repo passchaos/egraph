@@ -115,7 +115,8 @@ pub fn Pattern(comptime Language: type) type {
             return self.nodes.len - 1;
         }
 
-        /// Searches the entire e-graph for all matches of this pattern.
+        /// Searches the entire e-graph for all matches of this pattern using
+        /// the compiled bytecode E-Machine and op-tag inverted index when ready.
         /// If `limit` is non-null, stops once `out_matches.items.len >= limit`.
         pub fn search(
             self: Self,
@@ -124,15 +125,14 @@ pub fn Pattern(comptime Language: type) type {
             out_matches: *std.ArrayList(Match),
             limit: ?usize,
         ) Allocator.Error!void {
-            for (egraph.classIds()) |cid| {
-                if (limit) |lim| {
-                    if (out_matches.items.len >= lim) return;
-                }
-                try self.searchClass(allocator, egraph, cid, out_matches, limit);
-            }
+            const machine_mod = @import("machine.zig");
+            var prog = try machine_mod.CompiledProgram(Language).compile(allocator, self);
+            defer prog.deinit(allocator);
+            try prog.runAll(allocator, egraph, out_matches, limit);
         }
 
-        /// Searches a single canonical e-class `class_id` for matches of this pattern.
+        /// Searches a single canonical e-class `class_id` for matches of this pattern
+        /// using the compiled bytecode E-Machine.
         pub fn searchClass(
             self: Self,
             allocator: Allocator,
@@ -141,141 +141,29 @@ pub fn Pattern(comptime Language: type) type {
             out_matches: *std.ArrayList(Match),
             limit: ?usize,
         ) Allocator.Error!void {
-            const canon = egraph.find(class_id);
-            var substs: std.ArrayList(Subst) = .empty;
-            defer {
-                for (substs.items) |*s| s.deinit(allocator);
-                substs.deinit(allocator);
-            }
-
-            const remaining_limit: ?usize = if (limit) |lim|
-                if (out_matches.items.len >= lim) return else lim - out_matches.items.len
-            else
-                null;
-
-            var initial: Subst = .{};
-            try self.matchNode(allocator, egraph, self.rootIndex(), canon, &initial, &substs, remaining_limit);
-
-            try out_matches.ensureUnusedCapacity(allocator, substs.items.len);
-            for (substs.items) |*s| {
-                out_matches.appendAssumeCapacity(.{
-                    .root_id = canon,
-                    .subst = s.*,
-                });
-                s.* = .{};
-            }
-            substs.clearRetainingCapacity();
-        }
-
-        fn matchNode(
-            self: Self,
-            allocator: Allocator,
-            egraph: anytype,
-            pat_idx: usize,
-            class_id: Id,
-            base_subst: *const Subst,
-            out_substs: *std.ArrayList(Subst),
-            limit: ?usize,
-        ) Allocator.Error!void {
-            if (limit) |lim| {
-                if (out_substs.items.len >= lim) return;
-            }
-            const canon = egraph.find(class_id);
-            switch (self.nodes[pat_idx]) {
-                .variable => |v| {
-                    if (base_subst.get(v)) |bound| {
-                        if (egraph.find(bound) == canon) {
-                            var copy = try base_subst.clone(allocator);
-                            errdefer copy.deinit(allocator);
-                            try out_substs.append(allocator, copy);
-                        }
-                    } else {
-                        var copy = try base_subst.clone(allocator);
-                        errdefer copy.deinit(allocator);
-                        try copy.put(allocator, v, canon);
-                        try out_substs.append(allocator, copy);
-                    }
-                },
-                .enode => |p_node| {
-                    const eclass = egraph.getClass(canon);
-                    const p_children = p_node.children();
-
-                    var current: std.ArrayList(Subst) = .empty;
-                    defer {
-                        for (current.items) |*s| s.deinit(allocator);
-                        current.deinit(allocator);
-                    }
-                    var next: std.ArrayList(Subst) = .empty;
-                    defer {
-                        for (next.items) |*s| s.deinit(allocator);
-                        next.deinit(allocator);
-                    }
-
-                    for (eclass.nodes.items) |enode| {
-                        if (limit) |lim| {
-                            if (out_substs.items.len >= lim) return;
-                        }
-                        if (!lang_mod.matchesNode(Language, p_node, enode)) continue;
-
-                        const e_children = enode.children();
-                        if (p_children.len == 0) {
-                            var copy = try base_subst.clone(allocator);
-                            errdefer copy.deinit(allocator);
-                            try out_substs.append(allocator, copy);
-                            continue;
-                        }
-
-                        for (current.items) |*s| s.deinit(allocator);
-                        current.clearRetainingCapacity();
-
-                        var seed = try base_subst.clone(allocator);
-                        errdefer seed.deinit(allocator);
-                        try current.append(allocator, seed);
-
-                        for (p_children, e_children) |p_child, e_child| {
-                            for (next.items) |*s| s.deinit(allocator);
-                            next.clearRetainingCapacity();
-
-                            for (current.items) |*s| {
-                                try self.matchNode(
-                                    allocator,
-                                    egraph,
-                                    p_child.index(),
-                                    e_child,
-                                    s,
-                                    &next,
-                                    limit,
-                                );
-                                if (limit) |lim| {
-                                    if (next.items.len >= lim) break;
-                                }
-                            }
-
-                            std.mem.swap(std.ArrayList(Subst), &current, &next);
-                            if (current.items.len == 0) break;
-                        }
-
-                        for (current.items) |*s| {
-                            if (limit) |lim| {
-                                if (out_substs.items.len >= lim) break;
-                            }
-                            try out_substs.append(allocator, s.*);
-                            s.* = .{};
-                        }
-                    }
-                },
-            }
+            const machine_mod = @import("machine.zig");
+            var prog = try machine_mod.CompiledProgram(Language).compile(allocator, self);
+            defer prog.deinit(allocator);
+            try prog.runClass(allocator, egraph, class_id, out_matches, limit);
         }
 
         /// Instantiates this pattern into `egraph` using `subst` and returns
-        /// the canonical `Id` of the instantiated root.
+        /// the canonical `Id` of the instantiated root (stack-allocated fast path).
         pub fn apply(
             self: Self,
             egraph: anytype,
             subst: *const Subst,
         ) Allocator.Error!Id {
-            var ids = try egraph.allocator.alloc(Id, self.nodes.len);
-            defer egraph.allocator.free(ids);
+            var stack_ids: [32]Id = undefined;
+            var heap_ids: ?[]Id = null;
+            defer if (heap_ids) |h| egraph.allocator.free(h);
+            const ids: []Id = if (self.nodes.len <= stack_ids.len)
+                stack_ids[0..self.nodes.len]
+            else blk: {
+                const h = try egraph.allocator.alloc(Id, self.nodes.len);
+                heap_ids = h;
+                break :blk h;
+            };
 
             for (self.nodes, 0..) |pnode, i| {
                 switch (pnode) {
@@ -284,12 +172,20 @@ pub fn Pattern(comptime Language: type) type {
                         ids[i] = egraph.findMut(bound);
                     },
                     .enode => |raw| {
-                        var copy = try lang_mod.cloneNode(Language, raw, egraph.allocator);
-                        defer lang_mod.deinitNode(Language, &copy, egraph.allocator);
-                        for (copy.childrenMut()) |*c| {
-                            c.* = ids[c.index()];
+                        if (comptime !lang_mod.hasCustomDeinit(Language)) {
+                            var copy = raw;
+                            for (copy.childrenMut()) |*c| {
+                                c.* = ids[c.index()];
+                            }
+                            ids[i] = try egraph.add(copy);
+                        } else {
+                            var copy = try lang_mod.cloneNode(Language, raw, egraph.allocator);
+                            defer lang_mod.deinitNode(Language, &copy, egraph.allocator);
+                            for (copy.childrenMut()) |*c| {
+                                c.* = ids[c.index()];
+                            }
+                            ids[i] = try egraph.add(copy);
                         }
-                        ids[i] = try egraph.add(copy);
                     },
                 }
             }
@@ -479,6 +375,9 @@ pub fn Rewrite(comptime Language: type, comptime Analysis: type) type {
             switch (self.applier) {
                 .pattern => |rhs| {
                     const rhs_id = try rhs.apply(egraph, &m.subst);
+                    if (egraph.explanations != null) {
+                        return egraph.unionWithReason(m.root_id, rhs_id, self.name);
+                    }
                     return egraph.union_(root, rhs_id);
                 },
                 .custom => |c| return c.apply_fn(c.ctx, egraph, root, &m.subst),

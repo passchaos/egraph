@@ -1,0 +1,710 @@
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const eg = @import("egraph");
+
+const Id = eg.Id;
+const SmallIds = eg.SmallIds;
+const EGraph = eg.EGraph;
+const NoAnalysis = eg.NoAnalysis;
+const DidMerge = eg.DidMerge;
+const Pattern = eg.Pattern;
+const PatternBuilder = eg.PatternBuilder;
+const Rewrite = eg.Rewrite;
+const Runner = eg.Runner;
+const AstSize = eg.AstSize;
+const MeasuredCost = eg.MeasuredCost;
+const TreeExtractor = eg.TreeExtractor;
+const DagExtractor = eg.DagExtractor;
+const rel = eg.relational;
+
+const Math = union(enum) {
+    num: i64,
+    sym: u16,
+    add: [2]Id,
+    sub: [2]Id,
+    mul: [2]Id,
+    div: [2]Id,
+    shl: [2]Id,
+
+    pub fn children(self: *const Math) []const Id {
+        return switch (self.*) {
+            .num, .sym => &.{},
+            .add => |*c| c,
+            .sub => |*c| c,
+            .mul => |*c| c,
+            .div => |*c| c,
+            .shl => |*c| c,
+        };
+    }
+
+    pub fn childrenMut(self: *Math) []Id {
+        return switch (self.*) {
+            .num, .sym => &.{},
+            .add => |*c| c,
+            .sub => |*c| c,
+            .mul => |*c| c,
+            .div => |*c| c,
+            .shl => |*c| c,
+        };
+    }
+};
+
+const ConstantFold = struct {
+    pub const Data = ?i64;
+
+    pub fn make(egraph: *const EGraph(Math, ConstantFold), enode: *const Math) Data {
+        return switch (enode.*) {
+            .num => |n| n,
+            .sym => null,
+            .add => |c| blk: {
+                const a = egraph.classData(c[0]).* orelse break :blk null;
+                const b = egraph.classData(c[1]).* orelse break :blk null;
+                break :blk std.math.add(i64, a, b) catch null;
+            },
+            .sub => |c| blk: {
+                const a = egraph.classData(c[0]).* orelse break :blk null;
+                const b = egraph.classData(c[1]).* orelse break :blk null;
+                break :blk std.math.sub(i64, a, b) catch null;
+            },
+            .mul => |c| blk: {
+                const a = egraph.classData(c[0]).* orelse break :blk null;
+                const b = egraph.classData(c[1]).* orelse break :blk null;
+                break :blk std.math.mul(i64, a, b) catch null;
+            },
+            .div => |c| blk: {
+                const a = egraph.classData(c[0]).* orelse break :blk null;
+                const b = egraph.classData(c[1]).* orelse break :blk null;
+                if (b == 0 or (a == std.math.minInt(i64) and b == -1) or @rem(a, b) != 0) break :blk null;
+                break :blk @divTrunc(a, b);
+            },
+            .shl => |c| blk: {
+                const a = egraph.classData(c[0]).* orelse break :blk null;
+                const b = egraph.classData(c[1]).* orelse break :blk null;
+                if (b < 0 or b >= 63) break :blk null;
+                break :blk std.math.shl(i64, a, @as(u6, @intCast(b)));
+            },
+        };
+    }
+
+    pub fn merge(a: *Data, b: Data) DidMerge {
+        if (a.* == null and b != null) {
+            a.* = b;
+            return .left;
+        }
+        if (a.* != null and b == null) return .right;
+        return .none;
+    }
+
+    pub fn modify(egraph: *EGraph(Math, ConstantFold), id: Id) Allocator.Error!void {
+        if (egraph.classData(id).*) |v| {
+            const nid = try egraph.add(.{ .num = v });
+            _ = try egraph.union_(id, nid);
+        }
+    }
+};
+
+const TensorOp = enum(u8) {
+    input,
+    rms_norm,
+    linear,
+    bias_add,
+    silu,
+    residual_add,
+    matmul,
+    transpose,
+    softmax,
+    mul,
+    fused_rms_linear_bias_silu_res,
+    fused_linear_bias_silu,
+    fused_rms_linear,
+    flash_attention,
+};
+
+const TensorNode = struct {
+    op: TensorOp,
+    tag: u16 = 0,
+    args: SmallIds(6) = .{},
+
+    pub fn leaf(tag: u16) TensorNode {
+        return .{ .op = .input, .tag = tag };
+    }
+
+    pub fn make(op: TensorOp, ids: []const Id) TensorNode {
+        return .{ .op = op, .args = SmallIds(6).init(ids) };
+    }
+
+    pub fn children(self: *const TensorNode) []const Id {
+        return self.args.slice();
+    }
+
+    pub fn childrenMut(self: *TensorNode) []Id {
+        return self.args.sliceMut();
+    }
+};
+
+fn elapsedNs(start: Io.Timestamp, end: Io.Timestamp) u64 {
+    const ns = start.durationTo(end).nanoseconds;
+    return if (ns <= 0) 0 else @intCast(ns);
+}
+
+fn peakRssKb() usize {
+    var ru: std.os.linux.rusage = std.mem.zeroes(std.os.linux.rusage);
+    _ = std.os.linux.getrusage(std.os.linux.rusage.SELF, &ru);
+    return @intCast(ru.maxrss);
+}
+
+pub fn main(init: std.process.Init) !void {
+    const gpa = init.gpa;
+    const io = init.io;
+
+    var stdout_buf: [8192]u8 = undefined;
+    var stdout_writer: Io.File.Writer = .init(.stdout(), io, &stdout_buf);
+    const out = &stdout_writer.interface;
+
+    try out.print("=== Zig egraph (ReleaseFast) Head-to-Head Benchmark Suite ===\n", .{});
+
+    // -------------------------------------------------------------------------
+    // Workload 1: Symbolic Algebra Equality Saturation + Tree Extraction
+    // -------------------------------------------------------------------------
+    {
+        const v0: Id = .fromIndex(0);
+        const v1: Id = .fromIndex(1);
+        const v2: Id = .fromIndex(2);
+
+        const rules = [_]Rewrite(Math, ConstantFold){
+            Rewrite(Math, ConstantFold).init("add-comm", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .enode = .{ .add = .{ v0, v1 } } } }), Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .enode = .{ .add = .{ v1, v0 } } } })),
+            Rewrite(Math, ConstantFold).init("mul-comm", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .enode = .{ .mul = .{ v0, v1 } } } }), Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .enode = .{ .mul = .{ v1, v0 } } } })),
+            Rewrite(Math, ConstantFold).init("add-assoc", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .add = .{ v1, v2 } } }, .{ .enode = .{ .add = .{ v0, .fromIndex(3) } } } }), Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .add = .{ v0, v1 } } }, .{ .enode = .{ .add = .{ .fromIndex(3), v2 } } } })),
+            Rewrite(Math, ConstantFold).init("mul-assoc", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .mul = .{ v1, v2 } } }, .{ .enode = .{ .mul = .{ v0, .fromIndex(3) } } } }), Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .mul = .{ v0, v1 } } }, .{ .enode = .{ .mul = .{ .fromIndex(3), v2 } } } })),
+            Rewrite(Math, ConstantFold).init("dist-mul-add", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .add = .{ v1, v2 } } }, .{ .enode = .{ .mul = .{ v0, .fromIndex(3) } } } }), Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .mul = .{ v0, v1 } } }, .{ .enode = .{ .mul = .{ v0, v2 } } }, .{ .enode = .{ .add = .{ .fromIndex(3), .fromIndex(4) } } } })),
+            Rewrite(Math, ConstantFold).init("factor-mul-add", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .mul = .{ v0, v1 } } }, .{ .enode = .{ .mul = .{ v0, v2 } } }, .{ .enode = .{ .add = .{ .fromIndex(3), .fromIndex(4) } } } }), Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .add = .{ v1, v2 } } }, .{ .enode = .{ .mul = .{ v0, .fromIndex(3) } } } })),
+            Rewrite(Math, ConstantFold).init("mul-div-assoc", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .mul = .{ v0, v1 } } }, .{ .enode = .{ .div = .{ .fromIndex(3), v2 } } } }), Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .div = .{ v1, v2 } } }, .{ .enode = .{ .mul = .{ v0, .fromIndex(3) } } } })),
+            Rewrite(Math, ConstantFold).init("mul-two-shl", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .enode = .{ .num = 2 } }, .{ .enode = .{ .mul = .{ v0, v1 } } } }), Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .enode = .{ .num = 1 } }, .{ .enode = .{ .shl = .{ v0, v1 } } } })),
+            Rewrite(Math, ConstantFold).init("mul-one", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .enode = .{ .num = 1 } }, .{ .enode = .{ .mul = .{ v0, v1 } } } }), Pattern(Math).fromSlice(&.{.{ .variable = .fromIndex(0) }})),
+            Rewrite(Math, ConstantFold).init("add-zero", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .enode = .{ .num = 0 } }, .{ .enode = .{ .add = .{ v0, v1 } } } }), Pattern(Math).fromSlice(&.{.{ .variable = .fromIndex(0) }})),
+        };
+
+        const runs: usize = 20;
+        var total_ns: u64 = 0;
+        var last_nodes: usize = 0;
+        var last_classes: usize = 0;
+        var last_cost: usize = 0;
+
+        for (0..runs) |_| {
+            const t0 = Io.Clock.awake.now(io);
+            var g = EGraph(Math, ConstantFold).init(gpa);
+            defer g.deinit();
+
+            const x = try g.add(.{ .sym = 1 });
+            const y = try g.add(.{ .sym = 2 });
+            const z = try g.add(.{ .sym = 3 });
+            const a = try g.add(.{ .sym = 4 });
+            const b = try g.add(.{ .sym = 5 });
+            const c = try g.add(.{ .sym = 6 });
+            const two = try g.add(.{ .num = 2 });
+
+            const xd = try g.add(.{ .div = .{ try g.add(.{ .mul = .{ x, two } }), two } });
+            const yd = try g.add(.{ .div = .{ try g.add(.{ .mul = .{ y, two } }), two } });
+            const zd = try g.add(.{ .div = .{ try g.add(.{ .mul = .{ z, two } }), two } });
+            const ab = try g.add(.{ .mul = .{ a, b } });
+            const ac = try g.add(.{ .mul = .{ a, c } });
+            const abc = try g.add(.{ .add = .{ ab, ac } });
+            const root = try g.add(.{ .add = .{ try g.add(.{ .add = .{ xd, yd } }), try g.add(.{ .add = .{ zd, abc } }) } });
+
+            const runner = Runner(Math, ConstantFold).init(.{
+                .iter_limit = 8,
+                .node_limit = 5_000,
+                .scheduler = .{ .backoff = .{ .match_limit = 256, .ban_length = 2 } },
+            });
+            var rep = try runner.run(&g, &rules);
+            defer rep.deinit(gpa);
+
+            const ast = AstSize(Math){};
+            var te = try TreeExtractor(Math, ConstantFold, AstSize(Math)).init(gpa, &g, &ast);
+            defer te.deinit();
+            var best = try te.extractBest(root);
+            defer best.deinit(gpa);
+
+            const t1 = Io.Clock.awake.now(io);
+            total_ns += elapsedNs(t0, t1);
+            last_nodes = rep.egraph_nodes;
+            last_classes = rep.egraph_classes;
+            last_cost = best.cost;
+        }
+        const avg_ms = @as(f64, @floatFromInt(total_ns)) / @as(f64, @floatFromInt(runs)) / 1e6;
+        try out.print("W1. Math Algebra Saturation + Extract:   {d:8.3} ms  (nodes={}, classes={}, cost={})\n", .{ avg_ms, last_nodes, last_classes, last_cost });
+
+        // W1b: Identical SimpleScheduler (4 iters, no backoff variance) -> identical e-graph size!
+        var total_ns_simple: u64 = 0;
+        var s_nodes: usize = 0;
+        var s_classes: usize = 0;
+        var s_cost: usize = 0;
+        for (0..runs) |_| {
+            const t0 = Io.Clock.awake.now(io);
+            var g = EGraph(Math, ConstantFold).init(gpa);
+            defer g.deinit();
+
+            const x = try g.add(.{ .sym = 1 });
+            const y = try g.add(.{ .sym = 2 });
+            const z = try g.add(.{ .sym = 3 });
+            const a = try g.add(.{ .sym = 4 });
+            const b = try g.add(.{ .sym = 5 });
+            const c = try g.add(.{ .sym = 6 });
+            const two = try g.add(.{ .num = 2 });
+
+            const xd = try g.add(.{ .div = .{ try g.add(.{ .mul = .{ x, two } }), two } });
+            const yd = try g.add(.{ .div = .{ try g.add(.{ .mul = .{ y, two } }), two } });
+            const zd = try g.add(.{ .div = .{ try g.add(.{ .mul = .{ z, two } }), two } });
+            const ab = try g.add(.{ .mul = .{ a, b } });
+            const ac = try g.add(.{ .mul = .{ a, c } });
+            const abc = try g.add(.{ .add = .{ ab, ac } });
+            const root = try g.add(.{ .add = .{ try g.add(.{ .add = .{ xd, yd } }), try g.add(.{ .add = .{ zd, abc } }) } });
+
+            const runner = Runner(Math, ConstantFold).init(.{
+                .iter_limit = 4,
+                .node_limit = 50_000,
+                .scheduler = .simple,
+            });
+            var rep = try runner.run(&g, &rules);
+            defer rep.deinit(gpa);
+
+            const ast = AstSize(Math){};
+            var te = try TreeExtractor(Math, ConstantFold, AstSize(Math)).init(gpa, &g, &ast);
+            defer te.deinit();
+            var best = try te.extractBest(root);
+            defer best.deinit(gpa);
+
+            const t1 = Io.Clock.awake.now(io);
+            total_ns_simple += elapsedNs(t0, t1);
+            s_nodes = rep.egraph_nodes;
+            s_classes = rep.egraph_classes;
+            s_cost = best.cost;
+        }
+        const s_ms = @as(f64, @floatFromInt(total_ns_simple)) / @as(f64, @floatFromInt(runs)) / 1e6;
+        try out.print("W1b.Math Algebra Simple (4 iters exact): {d:8.3} ms  (nodes={}, classes={}, cost={})\n", .{ s_ms, s_nodes, s_classes, s_cost });
+    }
+
+    // -------------------------------------------------------------------------
+    // Workload 2: 12-Layer ML Transformer DAG Fusion + Tree & Shared DAG Extract
+    // -------------------------------------------------------------------------
+    {
+        var pb_attn_l = PatternBuilder(TensorNode).init(gpa);
+        defer pb_attn_l.deinit();
+        const pq = try pb_attn_l.variable(0);
+        const pk = try pb_attn_l.variable(1);
+        const pv = try pb_attn_l.variable(2);
+        const pkt = try pb_attn_l.node(TensorNode.make(.transpose, &.{pk}));
+        const pqk = try pb_attn_l.node(TensorNode.make(.matmul, &.{ pq, pkt }));
+        const psm = try pb_attn_l.node(TensorNode.make(.softmax, &.{pqk}));
+        _ = try pb_attn_l.node(TensorNode.make(.matmul, &.{ psm, pv }));
+        var attn_lhs = try pb_attn_l.buildOwned();
+        defer attn_lhs.deinit(gpa);
+
+        var pb_attn_r = PatternBuilder(TensorNode).init(gpa);
+        defer pb_attn_r.deinit();
+        const rq = try pb_attn_r.variable(0);
+        const rk = try pb_attn_r.variable(1);
+        const rv = try pb_attn_r.variable(2);
+        _ = try pb_attn_r.node(TensorNode.make(.flash_attention, &.{ rq, rk, rv }));
+        var attn_rhs = try pb_attn_r.buildOwned();
+        defer attn_rhs.deinit(gpa);
+
+        var pb_rl_l = PatternBuilder(TensorNode).init(gpa);
+        defer pb_rl_l.deinit();
+        const px = try pb_rl_l.variable(0);
+        const pwn = try pb_rl_l.variable(1);
+        const pwl = try pb_rl_l.variable(2);
+        const pn = try pb_rl_l.node(TensorNode.make(.rms_norm, &.{ px, pwn }));
+        _ = try pb_rl_l.node(TensorNode.make(.linear, &.{ pn, pwl }));
+        var rl_lhs = try pb_rl_l.buildOwned();
+        defer rl_lhs.deinit(gpa);
+
+        var pb_rl_r = PatternBuilder(TensorNode).init(gpa);
+        defer pb_rl_r.deinit();
+        const rx = try pb_rl_r.variable(0);
+        const rwn = try pb_rl_r.variable(1);
+        const rwl = try pb_rl_r.variable(2);
+        _ = try pb_rl_r.node(TensorNode.make(.fused_rms_linear, &.{ rx, rwn, rwl }));
+        var rl_rhs = try pb_rl_r.buildOwned();
+        defer rl_rhs.deinit(gpa);
+
+        var pb_lbs_l = PatternBuilder(TensorNode).init(gpa);
+        defer pb_lbs_l.deinit();
+        const ph = try pb_lbs_l.variable(0);
+        const pw2 = try pb_lbs_l.variable(1);
+        const pb2 = try pb_lbs_l.variable(2);
+        const pl2 = try pb_lbs_l.node(TensorNode.make(.linear, &.{ ph, pw2 }));
+        const pba2 = try pb_lbs_l.node(TensorNode.make(.bias_add, &.{ pl2, pb2 }));
+        _ = try pb_lbs_l.node(TensorNode.make(.silu, &.{pba2}));
+        var lbs_lhs = try pb_lbs_l.buildOwned();
+        defer lbs_lhs.deinit(gpa);
+
+        var pb_lbs_r = PatternBuilder(TensorNode).init(gpa);
+        defer pb_lbs_r.deinit();
+        const rh = try pb_lbs_r.variable(0);
+        const rw2 = try pb_lbs_r.variable(1);
+        const rb2 = try pb_lbs_r.variable(2);
+        _ = try pb_lbs_r.node(TensorNode.make(.fused_linear_bias_silu, &.{ rh, rw2, rb2 }));
+        var lbs_rhs = try pb_lbs_r.buildOwned();
+        defer lbs_rhs.deinit(gpa);
+
+        const rules = [_]Rewrite(TensorNode, NoAnalysis){
+            Rewrite(TensorNode, NoAnalysis).init("flash-attn", attn_lhs.asPattern(), attn_rhs.asPattern()),
+            Rewrite(TensorNode, NoAnalysis).init("fused-rms-linear", rl_lhs.asPattern(), rl_rhs.asPattern()),
+            Rewrite(TensorNode, NoAnalysis).init("fused-linear-bias-silu", lbs_lhs.asPattern(), lbs_rhs.asPattern()),
+        };
+
+        var measured = MeasuredCost(TensorNode).init(gpa, 100.0);
+        defer measured.deinit();
+        const cost_cb = struct {
+            fn f(_: ?*anyopaque, node: *const TensorNode) f64 {
+                return switch (node.op) {
+                    .input => 0.0,
+                    .rms_norm => 12.0,
+                    .linear => 6.0,
+                    .bias_add => 4.0,
+                    .silu => 5.0,
+                    .residual_add => 3.0,
+                    .transpose => 4.0,
+                    .matmul => 30.0,
+                    .softmax => 14.0,
+                    .mul => 2.0,
+                    .fused_rms_linear => 15.0,
+                    .fused_linear_bias_silu => 11.0,
+                    .fused_rms_linear_bias_silu_res => 20.0,
+                    .flash_attention => 35.0,
+                };
+            }
+        };
+        measured.setFallback(cost_cb.f, null);
+
+        const runs: usize = 50;
+        var tree_ns: u64 = 0;
+        var dag_ns: u64 = 0;
+        var last_nodes: usize = 0;
+        var tree_cost: f64 = 0;
+        var dag_cost: f64 = 0;
+
+        for (0..runs) |_| {
+            const t0 = Io.Clock.awake.now(io);
+            var g = EGraph(TensorNode, NoAnalysis).init(gpa);
+            defer g.deinit();
+
+            var h = try g.add(TensorNode.leaf(0));
+            for (0..12) |layer| {
+                const base: u16 = @intCast(layer * 10 + 1);
+                const wn = try g.add(TensorNode.leaf(base + 0));
+                const wg = try g.add(TensorNode.leaf(base + 1));
+                const wu = try g.add(TensorNode.leaf(base + 2));
+                const bg = try g.add(TensorNode.leaf(base + 3));
+                const q = try g.add(TensorNode.leaf(base + 4));
+                const k = try g.add(TensorNode.leaf(base + 5));
+                const v = try g.add(TensorNode.leaf(base + 6));
+
+                const norm = try g.add(TensorNode.make(.rms_norm, &.{ h, wn }));
+                const gate_lin = try g.add(TensorNode.make(.linear, &.{ norm, wg }));
+                const gate_bias = try g.add(TensorNode.make(.bias_add, &.{ gate_lin, bg }));
+                const gate = try g.add(TensorNode.make(.silu, &.{gate_bias}));
+                const up = try g.add(TensorNode.make(.linear, &.{ norm, wu }));
+                const mlp = try g.add(TensorNode.make(.mul, &.{ gate, up }));
+
+                const kt = try g.add(TensorNode.make(.transpose, &.{k}));
+                const qk = try g.add(TensorNode.make(.matmul, &.{ q, kt }));
+                const sm = try g.add(TensorNode.make(.softmax, &.{qk}));
+                const attn = try g.add(TensorNode.make(.matmul, &.{ sm, v }));
+
+                h = try g.add(TensorNode.make(.residual_add, &.{ attn, mlp }));
+            }
+
+            const runner = Runner(TensorNode, NoAnalysis).init(.{
+                .iter_limit = 10,
+                .node_limit = 5_000,
+                .scheduler = .simple,
+            });
+            var rep = try runner.run(&g, &rules);
+            defer rep.deinit(gpa);
+
+            var te = try TreeExtractor(TensorNode, NoAnalysis, MeasuredCost(TensorNode)).init(gpa, &g, &measured);
+            defer te.deinit();
+            var tr = try te.extractBestCompact(h);
+            defer tr.deinit(gpa);
+            const t1 = Io.Clock.awake.now(io);
+
+            const de = DagExtractor(TensorNode, NoAnalysis, MeasuredCost(TensorNode)).init(gpa, &g, &measured, .{
+                .exact_state_budget = 0,
+                .max_local_iters = 8,
+            });
+            var dr = try de.extract(h);
+            defer dr.deinit(gpa);
+            const t2 = Io.Clock.awake.now(io);
+
+            tree_ns += elapsedNs(t0, t1);
+            dag_ns += elapsedNs(t0, t1) + elapsedNs(t1, t2);
+            last_nodes = rep.egraph_nodes;
+            tree_cost = tr.cost;
+            dag_cost = dr.cost;
+        }
+        const tree_ms = @as(f64, @floatFromInt(tree_ns)) / @as(f64, @floatFromInt(runs)) / 1e6;
+        const dag_ms = @as(f64, @floatFromInt(dag_ns)) / @as(f64, @floatFromInt(runs)) / 1e6;
+        try out.print("W2. 12-Layer ML Fusion + TreeExtract:    {d:8.3} ms  (nodes={}, tree_cost={d:.1})\n", .{ tree_ms, last_nodes, tree_cost });
+        try out.print("W2b.12-Layer ML Fusion + DagExtract:     {d:8.3} ms  (nodes={}, dag_cost={d:.1})\n", .{ dag_ms, last_nodes, dag_cost });
+    }
+
+    // -------------------------------------------------------------------------
+    // Workload 3: Large-Scale 20,000+ Node Physics SSA Saturation + Extraction
+    // -------------------------------------------------------------------------
+    {
+        const v0: Id = .fromIndex(0);
+        const v1: Id = .fromIndex(1);
+        const rules = [_]Rewrite(Math, ConstantFold){
+            Rewrite(Math, ConstantFold).init("add-zero", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .enode = .{ .num = 0 } }, .{ .enode = .{ .add = .{ v0, v1 } } } }), Pattern(Math).fromSlice(&.{.{ .variable = .fromIndex(0) }})),
+            Rewrite(Math, ConstantFold).init("mul-one", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .enode = .{ .num = 1 } }, .{ .enode = .{ .mul = .{ v0, v1 } } } }), Pattern(Math).fromSlice(&.{.{ .variable = .fromIndex(0) }})),
+            Rewrite(Math, ConstantFold).init("sub-add-cancel", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .enode = .{ .add = .{ v0, v1 } } }, .{ .enode = .{ .sub = .{ .fromIndex(2), v1 } } } }), Pattern(Math).fromSlice(&.{.{ .variable = .fromIndex(0) }})),
+        };
+
+        const runs: usize = 5;
+        var total_ns: u64 = 0;
+        var last_nodes: usize = 0;
+        var last_classes: usize = 0;
+        var last_cost: usize = 0;
+
+        for (0..runs) |_| {
+            const t0 = Io.Clock.awake.now(io);
+            var g = EGraph(Math, ConstantFold).init(gpa);
+            defer g.deinit();
+
+            const x = try g.add(.{ .sym = 1 });
+            const zero = try g.add(.{ .num = 0 });
+            const one = try g.add(.{ .num = 1 });
+            var cur = x;
+            for (0..5_000) |i| {
+                const k = try g.add(.{ .num = @intCast((i & 15) + 1) });
+                const t1 = try g.add(.{ .add = .{ cur, zero } });
+                const t2 = try g.add(.{ .mul = .{ t1, one } });
+                const t3 = try g.add(.{ .add = .{ t2, k } });
+                cur = try g.add(.{ .sub = .{ t3, k } });
+            }
+
+            const runner = Runner(Math, ConstantFold).init(.{
+                .iter_limit = 8,
+                .node_limit = 100_000,
+                .scheduler = .simple,
+            });
+            var rep = try runner.run(&g, &rules);
+            defer rep.deinit(gpa);
+
+            const ast = AstSize(Math){};
+            var te = try TreeExtractor(Math, ConstantFold, AstSize(Math)).init(gpa, &g, &ast);
+            defer te.deinit();
+            var best = try te.extractBest(cur);
+            defer best.deinit(gpa);
+
+            const t1 = Io.Clock.awake.now(io);
+            total_ns += elapsedNs(t0, t1);
+            last_nodes = rep.egraph_nodes;
+            last_classes = rep.egraph_classes;
+            last_cost = best.cost;
+        }
+        const avg_ms = @as(f64, @floatFromInt(total_ns)) / @as(f64, @floatFromInt(runs)) / 1e6;
+        try out.print("W3. 20k-Node Physics SSA Saturate+Ext:   {d:8.3} ms  (nodes={}, classes={}, cost={})\n", .{ avg_ms, last_nodes, last_classes, last_cost });
+    }
+
+    // -------------------------------------------------------------------------
+    // Workload 4a: Relational Cyclic Triangle Join (WCOJ Free-Join)
+    // -------------------------------------------------------------------------
+    {
+        const runs: usize = 10;
+        var total_ns: u64 = 0;
+        var tri_count: usize = 0;
+
+        for (0..runs) |_| {
+            const t0 = Io.Clock.awake.now(io);
+            var db = rel.Database.init(gpa);
+            defer db.deinit();
+
+            const edge_tbl = try db.addTable(.{ .name = "Edge", .arity = 2, .n_keys = 2 });
+            const n_verts: rel.Value = 250;
+            for (0..n_verts) |u_us| {
+                const u: rel.Value = @intCast(u_us);
+                for (1..19) |k_us| {
+                    const k: rel.Value = @intCast(k_us);
+                    const v: rel.Value = (u + k * 7 + (u * 3) % 11) % n_verts;
+                    if (v != u) {
+                        _ = try db.insert(edge_tbl, &.{ u, v });
+                    }
+                }
+            }
+
+            const Counter = struct {
+                cnt: usize = 0,
+                fn cb(self: *@This(), _: []const rel.Value) Allocator.Error!void {
+                    self.cnt += 1;
+                }
+            };
+            var c = Counter{};
+            try db.queryFreeJoin(.{
+                .atoms = &.{
+                    .{ .table = edge_tbl, .terms = &.{ .{ .variable = 0 }, .{ .variable = 1 } } },
+                    .{ .table = edge_tbl, .terms = &.{ .{ .variable = 1 }, .{ .variable = 2 } } },
+                    .{ .table = edge_tbl, .terms = &.{ .{ .variable = 2 }, .{ .variable = 0 } } },
+                },
+                .filters = &.{
+                    .{ .op = .lt, .lhs_var = 0, .rhs_var = 1 },
+                    .{ .op = .lt, .lhs_var = 1, .rhs_var = 2 },
+                },
+            }, &c, Counter.cb);
+            const t1 = Io.Clock.awake.now(io);
+            total_ns += elapsedNs(t0, t1);
+            tri_count = c.cnt;
+        }
+        const avg_ms = @as(f64, @floatFromInt(total_ns)) / @as(f64, @floatFromInt(runs)) / 1e6;
+        try out.print("W4a.Relational Cyclic Triangle WCOJ:     {d:8.3} ms  (triangles={})\n", .{ avg_ms, tri_count });
+    }
+
+    // -------------------------------------------------------------------------
+    // Workload 4b: Relational Semi-Naive Transitive Closure (100-node cyclic graph)
+    // -------------------------------------------------------------------------
+    {
+        const runs: usize = 10;
+        var total_ns: u64 = 0;
+        var path_rows: usize = 0;
+        var iters: usize = 0;
+
+        for (0..runs) |_| {
+            const t0 = Io.Clock.awake.now(io);
+            var db = rel.Database.init(gpa);
+            defer db.deinit();
+
+            const edge_tbl = try db.addTable(.{ .name = "Edge", .arity = 2, .n_keys = 2 });
+            const path_tbl = try db.addTable(.{ .name = "Path", .arity = 2, .n_keys = 2 });
+
+            const n_verts: rel.Value = 100;
+            for (0..n_verts) |u_us| {
+                const u: rel.Value = @intCast(u_us);
+                const targets = [_]rel.Value{ (u + 1) % n_verts, (u + 7) % n_verts, (u + 19) % n_verts };
+                for (targets) |v| {
+                    _ = try db.insert(edge_tbl, &.{ u, v });
+                    _ = try db.insert(path_tbl, &.{ u, v });
+                }
+            }
+
+            const rules = [_]rel.RelationalRule{
+                .{
+                    .name = "tc-step",
+                    .query = .{
+                        .atoms = &.{
+                            .{ .table = path_tbl, .terms = &.{ .{ .variable = 0 }, .{ .variable = 1 } } },
+                            .{ .table = edge_tbl, .terms = &.{ .{ .variable = 1 }, .{ .variable = 2 } } },
+                        },
+                    },
+                    .actions = &.{
+                        .{ .insert = .{ .table = path_tbl, .args = &.{ .{ .variable = 0 }, .{ .variable = 2 } } } },
+                    },
+                },
+            };
+
+            const stats = try db.runRules(&rules, 50);
+            const t1 = Io.Clock.awake.now(io);
+            total_ns += elapsedNs(t0, t1);
+            path_rows = db.getTable(path_tbl).rowCount();
+            iters = stats.iterations;
+        }
+        const avg_ms = @as(f64, @floatFromInt(total_ns)) / @as(f64, @floatFromInt(runs)) / 1e6;
+        try out.print("W4b.Relational Semi-Naive TransClosure:  {d:8.3} ms  (paths={}, iters={})\n", .{ avg_ms, path_rows, iters });
+    }
+
+    // -------------------------------------------------------------------------
+    // Workload 4c: Deep Relational Congruence Closure (5,000-deep cascade)
+    // -------------------------------------------------------------------------
+    {
+        const runs: usize = 10;
+        var total_ns: u64 = 0;
+        var rem_rows: usize = 0;
+
+        for (0..runs) |_| {
+            const t0 = Io.Clock.awake.now(io);
+            var db = rel.Database.init(gpa);
+            defer db.deinit();
+
+            const add_tbl = try db.addTable(.{
+                .name = "Add",
+                .arity = 3,
+                .n_keys = 2,
+                .eq_sort_mask = 0b111,
+                .merge = .union_val,
+            });
+
+            const a0 = try db.makeId();
+            const b0 = try db.makeId();
+            const c = try db.makeId();
+            var cur_a = a0;
+            var cur_b = b0;
+            for (0..5_000) |_| {
+                const na = try db.makeId();
+                const nb = try db.makeId();
+                _ = try db.insert(add_tbl, &.{ cur_a, c, na });
+                _ = try db.insert(add_tbl, &.{ cur_b, c, nb });
+                cur_a = na;
+                cur_b = nb;
+            }
+            _ = try db.union_(a0, b0);
+            _ = try db.rebuild();
+            std.debug.assert(db.find(cur_a) == db.find(cur_b));
+            const t1 = Io.Clock.awake.now(io);
+            total_ns += elapsedNs(t0, t1);
+            rem_rows = db.getTable(add_tbl).rowCount();
+        }
+        const avg_ms = @as(f64, @floatFromInt(total_ns)) / @as(f64, @floatFromInt(runs)) / 1e6;
+        try out.print("W4c.Relational Congruence (5k cascade):  {d:8.3} ms  (live_rows={})\n", .{ avg_ms, rem_rows });
+    }
+
+    // -------------------------------------------------------------------------
+    // Microbench parity: M1 (10k add + hashcons) & M2 (2k congruence chain)
+    // -------------------------------------------------------------------------
+    {
+        const iters: usize = 20;
+        var total_ns: u64 = 0;
+        for (0..iters) |_| {
+            var g = EGraph(Math, NoAnalysis).init(gpa);
+            defer g.deinit();
+            const t0 = Io.Clock.awake.now(io);
+            var prev = try g.add(.{ .num = 0 });
+            for (1..10_000) |i| {
+                const s = try g.add(.{ .num = @intCast(i & 0xFF) });
+                prev = try g.add(.{ .add = .{ prev, s } });
+            }
+            total_ns += elapsedNs(t0, Io.Clock.awake.now(io));
+            std.mem.doNotOptimizeAway(prev);
+        }
+        const avg_us = @as(f64, @floatFromInt(total_ns)) / @as(f64, @floatFromInt(iters)) / 1e3;
+        try out.print("M1. add + hashcons (10k nodes):          {d:8.2} us  ({d:6.1} ns/node)\n", .{ avg_us, avg_us * 1000.0 / 10_000.0 });
+    }
+    {
+        const iters: usize = 50;
+        var total_ns: u64 = 0;
+        for (0..iters) |_| {
+            var g = EGraph(Math, NoAnalysis).init(gpa);
+            defer g.deinit();
+            var a = try g.add(.{ .num = 1 });
+            var b = try g.add(.{ .num = 2 });
+            const c = try g.add(.{ .num = 3 });
+            const a0 = a;
+            const b0 = b;
+            for (0..2_000) |_| {
+                a = try g.add(.{ .add = .{ a, c } });
+                b = try g.add(.{ .add = .{ b, c } });
+            }
+            const t0 = Io.Clock.awake.now(io);
+            _ = try g.union_(a0, b0);
+            _ = try g.rebuild();
+            total_ns += elapsedNs(t0, Io.Clock.awake.now(io));
+            std.mem.doNotOptimizeAway(g.find(a));
+        }
+        const avg_us = @as(f64, @floatFromInt(total_ns)) / @as(f64, @floatFromInt(iters)) / 1e3;
+        try out.print("M2. union + rebuild (2k chain):          {d:8.2} us  ({d:6.1} ns/merge)\n", .{ avg_us, avg_us * 1000.0 / 2_000.0 });
+    }
+
+    try out.print("Peak RSS: {} KB\n", .{peakRssKb()});
+    try out.flush();
+}

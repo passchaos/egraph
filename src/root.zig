@@ -7,9 +7,18 @@ pub const id = @import("id.zig");
 pub const language = @import("language.zig");
 pub const analysis = @import("analysis.zig");
 pub const egraph = @import("egraph.zig");
+pub const explain = @import("explain.zig");
+pub const machine = @import("machine.zig");
 pub const pattern = @import("pattern.zig");
 pub const runner = @import("runner.zig");
 pub const extract = @import("extract.zig");
+pub const relational = @import("relational.zig");
+
+pub const Justification = explain.Justification;
+pub const ProofStep = explain.ProofStep;
+pub const Explanation = explain.Explanation;
+pub const ExplanationForest = explain.ExplanationForest;
+pub const CompiledProgram = machine.CompiledProgram;
 
 pub const Id = id.Id;
 pub const UnionFind = id.UnionFind;

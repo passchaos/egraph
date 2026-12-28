@@ -84,21 +84,17 @@ pub const UnionFind = struct {
         }
     }
 
-    /// Returns the canonical representative of `id` with full iterative path compression.
-    pub fn findMut(self: *UnionFind, id: Id) Id {
-        var root = id;
-        while (true) {
-            const p = self.parents.items[root.index()];
-            if (p == root) break;
-            root = p;
-        }
+    /// Returns the canonical representative of `id` with single-pass path halving.
+    pub inline fn findMut(self: *UnionFind, id: Id) Id {
         var cur = id;
-        while (cur != root) {
-            const next = self.parents.items[cur.index()];
-            self.parents.items[cur.index()] = root;
-            cur = next;
+        const parents = self.parents.items;
+        while (true) {
+            const p = parents[cur.index()];
+            if (p == cur) return cur;
+            const gp = parents[p.index()];
+            parents[cur.index()] = gp;
+            cur = gp;
         }
-        return root;
     }
 
     /// Returns true if `id` is currently a canonical root.

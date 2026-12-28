@@ -1,7 +1,11 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const id_mod = @import("id.zig");
 const egraph_mod = @import("egraph.zig");
 const pattern_mod = @import("pattern.zig");
+const machine_mod = @import("machine.zig");
+
+const Id = id_mod.Id;
 
 pub const StopReason = enum {
     saturated,
@@ -68,6 +72,9 @@ pub const RunReport = struct {
 const RuleBackoffState = struct {
     times_banned: u32 = 0,
     banned_until: usize = 0,
+    /// Epoch at which this rule last completed a full (non-truncated) search.
+    /// `null` means the rule must scan all classes matching its root op.
+    last_complete_epoch: ?u64 = null,
 
     fn effectiveMatchLimit(self: RuleBackoffState, cfg: BackoffConfig) usize {
         const shift: u6 = @intCast(@min(self.times_banned, 30));
@@ -81,11 +88,13 @@ const RuleBackoffState = struct {
 };
 
 /// Bounded Equality Saturation runner implementing the 3-phase `egg` loop:
-/// **Search -> Apply -> Rebuild**, with pluggable simple/backoff scheduling.
+/// **Compiled E-Machine Semi-Naive Search -> Apply -> Rebuild**, with op-tag
+/// inverted indexing and pluggable simple/backoff scheduling.
 pub fn Runner(comptime Language: type, comptime Analysis: type) type {
     const EG = egraph_mod.EGraph(Language, Analysis);
     const RW = pattern_mod.Rewrite(Language, Analysis);
     const Match = pattern_mod.Match;
+    const Program = machine_mod.CompiledProgram(Language);
 
     return struct {
         const Self = @This();
@@ -112,6 +121,10 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
                 _ = try egraph.rebuild();
             }
 
+            // Enable op-tag inverted index and semi-naive delta epoch tracking.
+            try egraph.ensureOpIndex();
+            try egraph.beginEpochTracking();
+
             var report = RunReport{
                 .stop_reason = .saturated,
                 .iterations = 0,
@@ -122,6 +135,24 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
                 .total_elapsed_ns = 0,
             };
             errdefer report.deinit(allocator);
+
+            // Pre-compile every pattern rule ONCE before the saturation loop!
+            var compiled = try allocator.alloc(?Program, rules.len);
+            @memset(compiled, null);
+            defer {
+                for (compiled) |*opt_p| {
+                    if (opt_p.*) |*p| p.deinit(allocator);
+                }
+                allocator.free(compiled);
+            }
+            for (rules, 0..) |*rule, r_idx| {
+                switch (rule.searcher) {
+                    .pattern => |pat| {
+                        compiled[r_idx] = try Program.compile(allocator, pat);
+                    },
+                    .custom => {},
+                }
+            }
 
             var rule_states = try allocator.alloc(RuleBackoffState, rules.len);
             defer allocator.free(rule_states);
@@ -144,6 +175,17 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
                 for (batches) |*b| b.deinit(allocator);
                 allocator.free(batches);
             }
+
+            // Reusable scratch buffers for semi-naive upward parent-hop expansion.
+            var delta_candidates: std.ArrayList(Id) = .empty;
+            defer delta_candidates.deinit(allocator);
+            var frontier_a: std.ArrayList(Id) = .empty;
+            defer frontier_a.deinit(allocator);
+            var frontier_b: std.ArrayList(Id) = .empty;
+            defer frontier_b.deinit(allocator);
+            var delta_stamp: std.ArrayList(u32) = .empty;
+            defer delta_stamp.deinit(allocator);
+            var delta_gen: u32 = 0;
 
             var iter: usize = 0;
             while (true) {
@@ -171,6 +213,9 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
                 else
                     null;
 
+                // Refresh op-tag inverted index (O(1) no-op if no merges occurred).
+                try egraph.ensureOpIndex();
+
                 // Fast-forward bans if every single rule is currently banned.
                 if (rules.len > 0) {
                     switch (self.config.scheduler) {
@@ -197,13 +242,14 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
                     }
                 }
 
+                const search_epoch = egraph.current_epoch;
                 const version_before = egraph.memo_version;
                 var rules_searched: usize = 0;
                 var rules_banned: usize = 0;
                 var iter_matches: usize = 0;
                 var batch_count: usize = 0;
 
-                // Phase 1: Search (read-only over current e-graph).
+                // Phase 1: Compiled E-Machine Semi-Naive Search (read-only over current e-graph).
                 for (rules, 0..) |*rule, r_idx| {
                     var search_limit: ?usize = null;
                     switch (self.config.scheduler) {
@@ -225,24 +271,74 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
                     batch.rule_idx = r_idx;
                     batch.hit_limit = false;
 
-                    try rule.search(allocator, egraph, &batch.matches, search_limit);
+                    if (compiled[r_idx]) |*prog| {
+                        if (rule_states[r_idx].last_complete_epoch) |last_ep| {
+                            const raw_mod = egraph.modifiedSinceEpoch(last_ep);
+                            if (raw_mod.len > 0) {
+                                const op_slice: []const Id = if (prog.root_op_tag) |tag|
+                                    egraph.classesForOp(tag) orelse egraph.classIds()
+                                else
+                                    egraph.classIds();
 
+                                if (op_slice.len <= 32) {
+                                    try prog.runOnClasses(allocator, egraph, op_slice, &batch.matches, search_limit);
+                                } else {
+                                    const hops: u16 = if (rule.condition != null) prog.total_depth else prog.non_var_depth;
+                                    const fallback_threshold = op_slice.len / 2;
+
+                                    const use_delta = try collectDeltaCandidates(
+                                        allocator,
+                                        egraph,
+                                        raw_mod,
+                                        hops,
+                                        fallback_threshold,
+                                        &delta_candidates,
+                                        &frontier_a,
+                                        &frontier_b,
+                                        &delta_stamp,
+                                        &delta_gen,
+                                    );
+
+                                    if (use_delta) {
+                                        try prog.runOnClasses(allocator, egraph, delta_candidates.items, &batch.matches, search_limit);
+                                    } else {
+                                        try prog.runOnClasses(allocator, egraph, op_slice, &batch.matches, search_limit);
+                                    }
+                                }
+                            }
+                        } else {
+                            try prog.runAll(allocator, egraph, &batch.matches, search_limit);
+                        }
+                    } else {
+                        try rule.search(allocator, egraph, &batch.matches, search_limit);
+                    }
+
+                    var truncated = false;
                     switch (self.config.scheduler) {
                         .simple => {},
                         .backoff => |cfg| {
                             const lim = rule_states[r_idx].effectiveMatchLimit(cfg);
                             if (batch.matches.items.len > lim) {
                                 batch.hit_limit = true;
+                                truncated = true;
                                 const ban_len = rule_states[r_idx].nextBanLength(cfg);
                                 rule_states[r_idx].banned_until = iter + 1 + ban_len;
                                 rule_states[r_idx].times_banned +|= 1;
-                                // Trim excess matches so the banned rule doesn't explode this iter.
                                 while (batch.matches.items.len > lim) {
                                     var popped = batch.matches.pop().?;
                                     popped.deinit(allocator);
                                 }
                             }
                         },
+                    }
+
+                    if (!truncated) {
+                        // All matches up through `search_epoch` have been enumerated;
+                        // future iterations only need delta modifications logged from `search_epoch` onward.
+                        rule_states[r_idx].last_complete_epoch = search_epoch;
+                    } else {
+                        // Some matches were discarded by backoff; force full op-indexed scan on unban.
+                        rule_states[r_idx].last_complete_epoch = null;
                     }
 
                     iter_matches += batch.matches.items.len;
@@ -268,6 +364,7 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
 
                 // Phase 3: Rebuild congruence closure and analysis fixpoint.
                 const rebuild_merges = try egraph.rebuild();
+                try egraph.advanceEpoch();
 
                 const iter_elapsed: u64 = if (self.config.io) |io|
                     elapsedNs(iter_start.?, std.Io.Clock.awake.now(io))
@@ -299,7 +396,6 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
                     break;
                 }
 
-                // Saturated only if e-graph did not change AND no rules are currently banned.
                 const any_still_banned = blk: {
                     switch (self.config.scheduler) {
                         .simple => break :blk false,
@@ -327,6 +423,75 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
             return report;
         }
     };
+}
+
+/// Collects all canonical e-classes within `hops` upward parent edges of `raw_mod`.
+/// Returns `false` if the candidate set exceeds `fallback_threshold` (caller should
+/// scan the full op-tag index instead).
+fn collectDeltaCandidates(
+    allocator: Allocator,
+    egraph: anytype,
+    raw_mod: []const Id,
+    hops: u16,
+    fallback_threshold: usize,
+    out_candidates: *std.ArrayList(Id),
+    frontier_a: *std.ArrayList(Id),
+    frontier_b: *std.ArrayList(Id),
+    stamp: *std.ArrayList(u32),
+    gen: *u32,
+) Allocator.Error!bool {
+    const EG = @TypeOf(egraph.*);
+    const needed = egraph.unionfind.len();
+    if (stamp.items.len < needed) {
+        const old_len = stamp.items.len;
+        try stamp.resize(allocator, needed);
+        @memset(stamp.items[old_len..needed], 0);
+    }
+    if (gen.* == std.math.maxInt(u32)) {
+        @memset(stamp.items, 0);
+        gen.* = 1;
+    } else {
+        gen.* += 1;
+    }
+    const cur_stamp = gen.*;
+
+    out_candidates.clearRetainingCapacity();
+    frontier_a.clearRetainingCapacity();
+
+    for (raw_mod) |raw_id| {
+        const cid = egraph.find(raw_id);
+        if (stamp.items[cid.index()] == cur_stamp) continue;
+        stamp.items[cid.index()] = cur_stamp;
+        try out_candidates.append(allocator, cid);
+        if (out_candidates.items.len > fallback_threshold) return false;
+        if (hops > 0) {
+            try frontier_a.append(allocator, cid);
+        }
+    }
+
+    var h: u16 = 0;
+    while (h < hops and frontier_a.items.len > 0) : (h += 1) {
+        frontier_b.clearRetainingCapacity();
+        for (frontier_a.items) |cid| {
+            const eclass = egraph.getClass(cid);
+            var cur = egraph.parentHead(eclass);
+            while (!EG.isParentEnd(cur)) {
+                const edge = egraph.parentEdgeAt(cur);
+                cur = egraph.parentNext(cur);
+                const pid = egraph.find(edge.class_id);
+                if (stamp.items[pid.index()] == cur_stamp) continue;
+                stamp.items[pid.index()] = cur_stamp;
+                try out_candidates.append(allocator, pid);
+                if (out_candidates.items.len > fallback_threshold) return false;
+                if (h + 1 < hops) {
+                    try frontier_b.append(allocator, pid);
+                }
+            }
+        }
+        std.mem.swap(std.ArrayList(Id), frontier_a, frontier_b);
+    }
+
+    return true;
 }
 
 fn elapsedNs(start: std.Io.Timestamp, end: std.Io.Timestamp) u64 {

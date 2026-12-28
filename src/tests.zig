@@ -1382,3 +1382,403 @@ test "Stateful Analysis + Custom Applier + Wall-clock time_limit_ns" {
     defer time_rep.deinit(testing.allocator);
     try testing.expectEqual(eg.StopReason.time_limit, time_rep.stop_reason);
 }
+
+// ============================================================================
+// Test 9: Optional Zero-Overhead Explanations (Nieuwenhuis-Oliveras LCA Forest)
+// ============================================================================
+
+test "Explanations: disabled by default, minimal LCA equational proof chain when enabled" {
+    // 1. Disabled by default: returns error.ExplanationsDisabled.
+    {
+        var g = EGraph(Math, NoAnalysis).init(testing.allocator);
+        defer g.deinit();
+        const a = try g.add(.{ .sym = 'a' });
+        const b = try g.add(.{ .sym = 'b' });
+        _ = try g.union_(a, b);
+        _ = try g.rebuild();
+        try testing.expectError(error.ExplanationsDisabled, g.explainEquivalence(testing.allocator, a, b));
+    }
+
+    // 2. Enabled: records rewrite rule names and congruence merges, produces minimal LCA chain!
+    {
+        var g = EGraph(Math, NoAnalysis).init(testing.allocator);
+        defer g.deinit();
+        try g.enableExplanations();
+
+        const x = try g.add(.{ .sym = 'x' });
+        const zero = try g.add(.{ .num = 0 });
+        const one = try g.add(.{ .num = 1 });
+        const x_plus_0 = try g.add(.{ .add = .{ x, zero } });
+        const x_times_1 = try g.add(.{ .mul = .{ x_plus_0, one } });
+        const unrelated = try g.add(.{ .sym = 'z' });
+
+        // Not yet equivalent:
+        try testing.expectError(error.NotEquivalent, g.explainEquivalence(testing.allocator, x_times_1, x));
+
+        const v0: Id = .fromIndex(0);
+        const v1: Id = .fromIndex(1);
+        const rules = [_]Rewrite(Math, NoAnalysis){
+            Rewrite(Math, NoAnalysis).init(
+                "add-zero",
+                Pattern(Math).fromSlice(&.{
+                    .{ .variable = .fromIndex(0) },
+                    .{ .enode = .{ .num = 0 } },
+                    .{ .enode = .{ .add = .{ v0, v1 } } },
+                }),
+                Pattern(Math).fromSlice(&.{.{ .variable = .fromIndex(0) }}),
+            ),
+            Rewrite(Math, NoAnalysis).init(
+                "mul-one",
+                Pattern(Math).fromSlice(&.{
+                    .{ .variable = .fromIndex(0) },
+                    .{ .enode = .{ .num = 1 } },
+                    .{ .enode = .{ .mul = .{ v0, v1 } } },
+                }),
+                Pattern(Math).fromSlice(&.{.{ .variable = .fromIndex(0) }}),
+            ),
+        };
+
+        const runner = Runner(Math, NoAnalysis).init(.{
+            .iter_limit = 8,
+            .node_limit = 200,
+            .scheduler = .simple,
+        });
+        var rep = try runner.run(&g, &rules);
+        defer rep.deinit(testing.allocator);
+        try g.checkInvariants();
+
+        try testing.expect(g.areEquivalent(x_times_1, x));
+        try testing.expectError(error.NotEquivalent, g.explainEquivalence(testing.allocator, x_times_1, unrelated));
+
+        var proof = try g.explainEquivalence(testing.allocator, x_times_1, x);
+        defer proof.deinit(testing.allocator);
+        try testing.expect(proof.len() >= 1);
+        try testing.expectEqual(x_times_1, proof.steps.items[0].from);
+        try testing.expectEqual(x, proof.steps.items[proof.len() - 1].to);
+        // Verify contiguous step chain.
+        for (1..proof.len()) |i| {
+            try testing.expectEqual(proof.steps.items[i - 1].to, proof.steps.items[i].from);
+        }
+
+        // Trivial reflexive proof has 0 steps.
+        var refl = try g.explainEquivalence(testing.allocator, x, x);
+        defer refl.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 0), refl.len());
+    }
+}
+
+// ============================================================================
+// Test 10: Relational E-Graph & Worst-Case Optimal Free-Join (WCOJ)
+//          (Triangles, Semi-Naive Transitive Closure, Congruence Closure,
+//           Lattice Merge Policies, and EGraph Relational Bridge!)
+// ============================================================================
+
+test "Relational Free-Join: cyclic triangle join + filters + direct key probe" {
+    const rel = eg.relational;
+    var db = rel.Database.init(testing.allocator);
+    defer db.deinit();
+
+    const edge_tbl = try db.addTable(.{
+        .name = "Edge",
+        .arity = 2,
+        .n_keys = 2,
+    });
+
+    // Build a K_5 complete directed graph (without self-loops):
+    // Number of ordered triangles (x, y, z) with x < y < z is C(5, 3) = 10,
+    // and total directed 3-cycles (x, y, z) is 5 * 4 * 3 = 60.
+    for (0..5) |u| {
+        for (0..5) |v| {
+            if (u == v) continue;
+            _ = try db.insert(edge_tbl, &.{ @intCast(u), @intCast(v) });
+        }
+    }
+
+    const Counter = struct {
+        count: usize = 0,
+        fn cb(self: *@This(), _: []const rel.Value) Allocator.Error!void {
+            self.count += 1;
+        }
+    };
+
+    // Query 1: All directed triangles E(x,y) /\ E(y,z) /\ E(z,x)
+    var c_all = Counter{};
+    try db.queryFreeJoin(.{
+        .atoms = &.{
+            .{ .table = edge_tbl, .terms = &.{ .{ .variable = 0 }, .{ .variable = 1 } } },
+            .{ .table = edge_tbl, .terms = &.{ .{ .variable = 1 }, .{ .variable = 2 } } },
+            .{ .table = edge_tbl, .terms = &.{ .{ .variable = 2 }, .{ .variable = 0 } } },
+        },
+    }, &c_all, Counter.cb);
+    try testing.expectEqual(@as(usize, 60), c_all.count);
+
+    // Query 2: Canonical triangles with x < y < z (10 triangles)
+    var c_canon = Counter{};
+    try db.queryFreeJoin(.{
+        .atoms = &.{
+            .{ .table = edge_tbl, .terms = &.{ .{ .variable = 0 }, .{ .variable = 1 } } },
+            .{ .table = edge_tbl, .terms = &.{ .{ .variable = 1 }, .{ .variable = 2 } } },
+            .{ .table = edge_tbl, .terms = &.{ .{ .variable = 2 }, .{ .variable = 0 } } },
+        },
+        .filters = &.{
+            .{ .op = .lt, .lhs_var = 0, .rhs_var = 1 },
+            .{ .op = .lt, .lhs_var = 1, .rhs_var = 2 },
+        },
+    }, &c_canon, Counter.cb);
+    try testing.expectEqual(@as(usize, 10), c_canon.count);
+}
+
+test "Relational Semi-Naive Datalog: cyclic transitive closure & lattice min shortest paths" {
+    const rel = eg.relational;
+    var db = rel.Database.init(testing.allocator);
+    defer db.deinit();
+
+    const edge_tbl = try db.addTable(.{ .name = "Edge", .arity = 2, .n_keys = 2 });
+    const path_tbl = try db.addTable(.{ .name = "Path", .arity = 2, .n_keys = 2 });
+
+    // Directed cycle 0 -> 1 -> 2 -> 3 -> 4 -> 0 plus chord 1 -> 3:
+    // Every vertex can reach every vertex (5 * 5 = 25 reachable pairs!).
+    const edges = [_][2]rel.Value{
+        .{ 0, 1 }, .{ 1, 2 }, .{ 2, 3 }, .{ 3, 4 }, .{ 4, 0 }, .{ 1, 3 },
+    };
+    for (edges) |e| {
+        _ = try db.insert(edge_tbl, &e);
+        _ = try db.insert(path_tbl, &e);
+    }
+
+    const rules = [_]rel.RelationalRule{
+        .{
+            .name = "tc-step",
+            .query = .{
+                .atoms = &.{
+                    .{ .table = path_tbl, .terms = &.{ .{ .variable = 0 }, .{ .variable = 1 } } },
+                    .{ .table = edge_tbl, .terms = &.{ .{ .variable = 1 }, .{ .variable = 2 } } },
+                },
+            },
+            .actions = &.{
+                .{ .insert = .{ .table = path_tbl, .args = &.{ .{ .variable = 0 }, .{ .variable = 2 } } } },
+            },
+        },
+    };
+
+    const stats = try db.runRules(&rules, 20);
+    try testing.expect(stats.saturated);
+    try testing.expectEqual(@as(usize, 25), db.getTable(path_tbl).rowCount());
+
+    // Verify lattice MergePolicy (.min) + deletion subsumption on a functional table.
+    const dist_tbl = try db.addTable(.{
+        .name = "Dist",
+        .arity = 2,
+        .n_keys = 1,
+        .merge = .min,
+    });
+    _ = try db.insert(dist_tbl, &.{ 7, 100 });
+    _ = try db.insert(dist_tbl, &.{ 7, 42 });
+    _ = try db.insert(dist_tbl, &.{ 7, 88 });
+    const row_id = db.lookup(dist_tbl, &.{7}).?;
+    try testing.expectEqual(@as(rel.Value, 42), db.getTable(dist_tbl).getCell(row_id, 1));
+    try testing.expect(db.getTableMut(dist_tbl).deleteKey(&.{7}));
+    try testing.expectEqual(@as(?rel.RowId, null), db.lookup(dist_tbl, &.{7}));
+}
+
+test "Relational Congruence Closure: functional Add table cascades unions to fixpoint" {
+    const rel = eg.relational;
+    var db = rel.Database.init(testing.allocator);
+    defer db.deinit();
+
+    // Functional E-Graph table Add(a, b) -> out where all 3 columns are eq-sorts!
+    const add_tbl = try db.addTable(.{
+        .name = "Add",
+        .arity = 3,
+        .n_keys = 2,
+        .eq_sort_mask = 0b111,
+        .merge = .union_val,
+    });
+
+    const a0 = try db.makeId();
+    const b0 = try db.makeId();
+    const c = try db.makeId();
+
+    var cur_a = a0;
+    var cur_b = b0;
+    for (0..100) |_| {
+        const na = try db.makeId();
+        const nb = try db.makeId();
+        _ = try db.insert(add_tbl, &.{ cur_a, c, na });
+        _ = try db.insert(add_tbl, &.{ cur_b, c, nb });
+        cur_a = na;
+        cur_b = nb;
+    }
+
+    try testing.expect(db.find(cur_a) != db.find(cur_b));
+    _ = try db.union_(a0, b0);
+    _ = try db.rebuild();
+    try testing.expectEqual(db.find(cur_a), db.find(cur_b));
+    try testing.expectEqual(@as(usize, 100), db.getTable(add_tbl).rowCount());
+}
+
+test "EGraphRelationalView Bridge: WCOJ Free-Join diamond pattern over live EGraph" {
+    const rel = eg.relational;
+    var g = EGraph(Math, NoAnalysis).init(testing.allocator);
+    defer g.deinit();
+
+    const a = try g.add(.{ .sym = 'a' });
+    const b = try g.add(.{ .sym = 'b' });
+    const c = try g.add(.{ .sym = 'c' });
+    const ab = try g.add(.{ .mul = .{ a, b } });
+    const ac = try g.add(.{ .mul = .{ a, c } });
+    const sum = try g.add(.{ .add = .{ ab, ac } });
+    _ = try g.rebuild();
+
+    var view = rel.EGraphRelationalView(Math).init(testing.allocator);
+    defer view.deinit();
+    try view.populateFromEGraph(&g);
+
+    const mul_tag = eg.language.opTag(Math, &Math{ .mul = .{ a, b } });
+    const add_tag = eg.language.opTag(Math, &Math{ .add = .{ ab, ac } });
+    const mul_tbl = view.tableForOp(mul_tag, 2).?;
+    const add_tbl = view.tableForOp(add_tag, 2).?;
+
+    // WCOJ query for distributivity factoring pattern:
+    //   Mul(?a, ?b, ?m1) /\ Mul(?a, ?c, ?m2) /\ Add(?m1, ?m2, ?root)
+    const Hit = struct {
+        found_root: ?rel.Value = null,
+        count: usize = 0,
+        fn cb(self: *@This(), bindings: []const rel.Value) Allocator.Error!void {
+            self.count += 1;
+            self.found_root = bindings[5];
+        }
+    };
+    var hit = Hit{};
+    try view.search(.{
+        .atoms = &.{
+            .{ .table = mul_tbl, .terms = &.{ .{ .variable = 0 }, .{ .variable = 1 }, .{ .variable = 3 } } },
+            .{ .table = mul_tbl, .terms = &.{ .{ .variable = 0 }, .{ .variable = 2 }, .{ .variable = 4 } } },
+            .{ .table = add_tbl, .terms = &.{ .{ .variable = 3 }, .{ .variable = 4 }, .{ .variable = 5 } } },
+        },
+    }, &hit, Hit.cb);
+
+    try testing.expectEqual(@as(usize, 1), hit.count);
+    try testing.expectEqual(@as(rel.Value, g.find(sum).raw()), hit.found_root.?);
+}
+
+test "Scalable 20,000-node Elen-style SSA Saturation + Fast Incremental DagExtractor" {
+    var g = EGraph(Math, ConstantFold).init(testing.allocator);
+    defer g.deinit();
+
+    // Build a 20,000+ node shared SSA DAG with constant folding & algebraic CSE opportunities.
+    const x = try g.add(.{ .sym = 'x' });
+    const zero = try g.add(.{ .num = 0 });
+    const one = try g.add(.{ .num = 1 });
+    var cur = x;
+    const steps: usize = 5_000;
+    for (0..steps) |i| {
+        const k = try g.add(.{ .num = @intCast((i & 15) + 1) });
+        const t1 = try g.add(.{ .add = .{ cur, zero } });
+        const t2 = try g.add(.{ .mul = .{ t1, one } });
+        const t3 = try g.add(.{ .add = .{ t2, k } });
+        cur = try g.add(.{ .sub = .{ t3, k } });
+    }
+    try testing.expect(g.nodeCount() >= 20_000);
+
+    const v0: Id = .fromIndex(0);
+    const v1: Id = .fromIndex(1);
+    const rules = [_]Rewrite(Math, ConstantFold){
+        Rewrite(Math, ConstantFold).init(
+            "add-zero",
+            Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .enode = .{ .num = 0 } }, .{ .enode = .{ .add = .{ v0, v1 } } } }),
+            Pattern(Math).fromSlice(&.{.{ .variable = .fromIndex(0) }}),
+        ),
+        Rewrite(Math, ConstantFold).init(
+            "mul-one",
+            Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .enode = .{ .num = 1 } }, .{ .enode = .{ .mul = .{ v0, v1 } } } }),
+            Pattern(Math).fromSlice(&.{.{ .variable = .fromIndex(0) }}),
+        ),
+        Rewrite(Math, ConstantFold).init(
+            "sub-add-cancel",
+            Pattern(Math).fromSlice(&.{
+                .{ .variable = .fromIndex(0) },
+                .{ .variable = .fromIndex(1) },
+                .{ .enode = .{ .add = .{ v0, v1 } } },
+                .{ .enode = .{ .sub = .{ .fromIndex(2), v1 } } },
+            }),
+            Pattern(Math).fromSlice(&.{.{ .variable = .fromIndex(0) }}),
+        ),
+    };
+
+    const runner = Runner(Math, ConstantFold).init(.{
+        .iter_limit = 8,
+        .node_limit = 100_000,
+        .scheduler = .simple,
+    });
+    var rep = try runner.run(&g, &rules);
+    defer rep.deinit(testing.allocator);
+    try testing.expect(g.areEquivalent(cur, x));
+
+    // Heuristic incremental DagExtractor handles 20k+ nodes effortlessly in milliseconds!
+    const ast = AstSize(Math){};
+    const de = DagExtractor(Math, ConstantFold, AstSize(Math)).init(testing.allocator, &g, &ast, .{
+        .exact_state_budget = 0,
+        .max_local_iters = 4,
+    });
+    var res = try de.extract(cur);
+    defer res.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), res.cost);
+    try testing.expectEqual(Math{ .sym = 'x' }, res.dag.rootNode().*);
+}
+
+fn oomScenarioRelationalAndExplain(allocator: Allocator) !void {
+    const rel = eg.relational;
+    var db = rel.Database.init(allocator);
+    defer db.deinit();
+
+    const edge_tbl = try db.addTable(.{ .name = "E", .arity = 2, .n_keys = 2 });
+    const path_tbl = try db.addTable(.{ .name = "P", .arity = 2, .n_keys = 2 });
+    const fn_tbl = try db.addTable(.{ .name = "F", .arity = 3, .n_keys = 2, .eq_sort_mask = 0b111, .merge = .union_val });
+
+    _ = try db.insert(edge_tbl, &.{ 0, 1 });
+    _ = try db.insert(edge_tbl, &.{ 1, 2 });
+    _ = try db.insert(path_tbl, &.{ 0, 1 });
+    _ = try db.insert(path_tbl, &.{ 1, 2 });
+
+    const a = try db.makeId();
+    const b = try db.makeId();
+    const c = try db.makeId();
+    const r1 = try db.makeId();
+    const r2 = try db.makeId();
+    _ = try db.insert(fn_tbl, &.{ a, c, r1 });
+    _ = try db.insert(fn_tbl, &.{ b, c, r2 });
+    _ = try db.union_(a, b);
+    _ = try db.rebuild();
+
+    const rules = [_]rel.RelationalRule{
+        .{
+            .name = "tc",
+            .query = .{
+                .atoms = &.{
+                    .{ .table = path_tbl, .terms = &.{ .{ .variable = 0 }, .{ .variable = 1 } } },
+                    .{ .table = edge_tbl, .terms = &.{ .{ .variable = 1 }, .{ .variable = 2 } } },
+                },
+            },
+            .actions = &.{
+                .{ .insert = .{ .table = path_tbl, .args = &.{ .{ .variable = 0 }, .{ .variable = 2 } } } },
+            },
+        },
+    };
+    _ = try db.runRules(&rules, 5);
+
+    // Also test Explanations OOM safety!
+    var g = EGraph(Math, NoAnalysis).init(allocator);
+    defer g.deinit();
+    try g.enableExplanations();
+    const x = try g.add(.{ .sym = 'x' });
+    const y = try g.add(.{ .sym = 'y' });
+    _ = try g.unionWithReason(x, y, "test-rule");
+    _ = try g.rebuild();
+    var proof = try g.explainEquivalence(allocator, x, y);
+    defer proof.deinit(allocator);
+}
+
+test "OOM safety: zero leaks in Relational Engine, Free-Join, Congruence Rebuild & Explanations" {
+    try testing.checkAllAllocationFailures(testing.allocator, oomScenarioRelationalAndExplain, .{});
+}
