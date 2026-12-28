@@ -2560,3 +2560,255 @@ fn oomScenarioG4SchedulesSubsumptionAndShortestProof(allocator: Allocator) !void
 test "OOM safety: zero leaks in G4 Schedule combinators, Subsumption/Delete, and Shortest-Proof Compression" {
     try testing.checkAllAllocationFailures(testing.allocator, oomScenarioG4SchedulesSubsumptionAndShortestProof, .{});
 }
+
+// ============================================================================
+// Test 18: G5 SIMD @Vector(16, u8) Swiss-Tag FlatHashcons Wrap & Tombstone Stress
+// ============================================================================
+
+test "SIMD @Vector(16, u8) Swiss-Tag FlatHashcons: mirror-tail wrap, tombstones & rehash stress" {
+    const HC = @import("hashcons.zig").FlatHashcons(Math);
+    var hc: HC = .empty;
+    defer hc.deinit(testing.allocator);
+
+    // Insert 2,000 nodes across multiple rehashes (64 -> 256 -> 1024 -> 4096).
+    for (0..2_000) |i| {
+        const key = Math{ .num = @intCast(i) };
+        const pr = hc.probe(key);
+        try testing.expect(!pr.found);
+        const grew = try hc.ensureSpace(testing.allocator);
+        if (grew) {
+            hc.putAssumeCapacity(key, Id.fromIndex(i));
+        } else {
+            hc.insertAtSlot(pr.slot, pr.fp, key, Id.fromIndex(i));
+        }
+    }
+    try testing.expectEqual(@as(usize, 2_000), hc.count());
+
+    // Delete 1,200 nodes (creating dense tombstones including slots 0..15 & wrap tail).
+    for (0..1_200) |i| {
+        const key = Math{ .num = @intCast(i) };
+        const removed = hc.fetchRemove(key);
+        try testing.expect(removed != null);
+        try testing.expectEqual(Id.fromIndex(i), removed.?.value);
+        try testing.expect(hc.get(key) == null);
+    }
+    try testing.expectEqual(@as(usize, 800), hc.count());
+
+    // Verify all 800 survivors still hit via SIMD probing!
+    for (1_200..2_000) |i| {
+        const got = hc.get(.{ .num = @intCast(i) });
+        try testing.expectEqual(Id.fromIndex(i), got.?);
+    }
+
+    // Re-insert 2,000 new keys triggering tombstone reclamation & mirror-tail sync!
+    for (2_000..4_000) |i| {
+        try hc.put(testing.allocator, .{ .num = @intCast(i) }, Id.fromIndex(i));
+    }
+    try testing.expectEqual(@as(usize, 2_800), hc.count());
+    for (1_200..4_000) |i| {
+        try testing.expectEqual(Id.fromIndex(i), hc.get(.{ .num = @intCast(i) }).?);
+    }
+}
+
+// ============================================================================
+// Test 19: G5 Parallel E-Machine Saturation with Pre-Warmed ParallelPool
+// ============================================================================
+
+test "Parallel E-Machine Saturation: runWithPool 1T vs 4T vs 8T exact determinism" {
+    const v0: Id = .fromIndex(0);
+    const v1: Id = .fromIndex(1);
+    const v2: Id = .fromIndex(2);
+    const rules = [_]Rewrite(Math, ConstantFold){
+        Rewrite(Math, ConstantFold).init("add-comm", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .enode = .{ .add = .{ v0, v1 } } } }), Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .enode = .{ .add = .{ v1, v0 } } } })),
+        Rewrite(Math, ConstantFold).init("mul-comm", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .enode = .{ .mul = .{ v0, v1 } } } }), Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .enode = .{ .mul = .{ v1, v0 } } } })),
+        Rewrite(Math, ConstantFold).init("add-assoc", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .add = .{ v1, v2 } } }, .{ .enode = .{ .add = .{ v0, .fromIndex(3) } } } }), Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .add = .{ v0, v1 } } }, .{ .enode = .{ .add = .{ .fromIndex(3), v2 } } } })),
+        Rewrite(Math, ConstantFold).init("mul-one", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .enode = .{ .num = 1 } }, .{ .enode = .{ .mul = .{ v0, v1 } } } }), Pattern(Math).fromSlice(&.{.{ .variable = .fromIndex(0) }})),
+        Rewrite(Math, ConstantFold).init("add-zero", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .enode = .{ .num = 0 } }, .{ .enode = .{ .add = .{ v0, v1 } } } }), Pattern(Math).fromSlice(&.{.{ .variable = .fromIndex(0) }})),
+    };
+
+    const runCase = struct {
+        fn go(nt: usize, rw: []const Rewrite(Math, ConstantFold)) !struct {
+            nodes: usize,
+            classes: usize,
+            matches: usize,
+            apps: usize,
+        } {
+            var g = EGraph(Math, ConstantFold).init(testing.allocator);
+            defer g.deinit();
+            const x = try g.add(.{ .sym = 'x' });
+            const zero = try g.add(.{ .num = 0 });
+            const one = try g.add(.{ .num = 1 });
+            for (0..180) |i| {
+                const k = try g.add(.{ .num = @intCast(i + 2) });
+                const a = try g.add(.{ .add = .{ x, k } });
+                const b = try g.add(.{ .add = .{ a, zero } });
+                _ = try g.add(.{ .mul = .{ b, one } });
+            }
+
+            var pool: ?*eg.parallel.ParallelPool = null;
+            if (nt > 1) pool = try eg.parallel.ParallelPool.init(testing.allocator, nt);
+            defer if (pool) |p| p.deinit();
+
+            const runner = Runner(Math, ConstantFold).init(.{
+                .iter_limit = 5,
+                .node_limit = 10_000,
+                .scheduler = .{ .backoff = .{ .match_limit = 500, .ban_length = 2 } },
+                .num_threads = nt,
+            });
+            var rep = try runner.runWithPool(&g, rw, pool);
+            defer rep.deinit(testing.allocator);
+            try g.checkInvariants();
+
+            return .{
+                .nodes = rep.egraph_nodes,
+                .classes = rep.egraph_classes,
+                .matches = rep.total_matches,
+                .apps = rep.total_applications,
+            };
+        }
+    }.go;
+
+    const r1 = try runCase(1, &rules);
+    const r4 = try runCase(4, &rules);
+    const r8 = try runCase(8, &rules);
+
+    try testing.expectEqual(r1.nodes, r4.nodes);
+    try testing.expectEqual(r1.classes, r4.classes);
+    try testing.expectEqual(r1.matches, r4.matches);
+    try testing.expectEqual(r1.apps, r4.apps);
+    try testing.expectEqual(r1.nodes, r8.nodes);
+    try testing.expectEqual(r1.classes, r8.classes);
+    try testing.expectEqual(r1.matches, r8.matches);
+    try testing.expectEqual(r1.apps, r8.apps);
+}
+
+// ============================================================================
+// Test 20: G5 Exact Branch-and-Bound OptimalDagExtractor Beats Greedy on
+//          Adversarial Multi-Root & Diamond Shared-Subexpression Fixtures
+// ============================================================================
+
+test "OptimalDagExtractor: provably beats greedy extraction on adversarial diamond & multi-root DAGs" {
+    const DagLang = union(enum) {
+        cheap_leaf: u8, // cost = 5 (locally cheaper than shared!)
+        shared_heavy: void, // cost = 6 (expensive alone, optimal when shared!)
+        use_shared_a: [1]Id, // cost = 1 (total local tree cost = 1 + 6 = 7 > 5!)
+        use_shared_b: [1]Id, // cost = 1 (total local tree cost = 1 + 6 = 7 > 5!)
+        use_shared_dom: [1]Id, // cost = 9 (strictly dominated by use_shared_a!)
+        combine: [2]Id, // cost = 1
+
+        pub fn children(self: *const @This()) []const Id {
+            return switch (self.*) {
+                .cheap_leaf, .shared_heavy => &.{},
+                .use_shared_a => |*c| c,
+                .use_shared_b => |*c| c,
+                .use_shared_dom => |*c| c,
+                .combine => |*c| c,
+            };
+        }
+
+        pub fn childrenMut(self: *@This()) []Id {
+            return switch (self.*) {
+                .cheap_leaf, .shared_heavy => &.{},
+                .use_shared_a => |*c| c,
+                .use_shared_b => |*c| c,
+                .use_shared_dom => |*c| c,
+                .combine => |*c| c,
+            };
+        }
+    };
+
+    const AdvCost = struct {
+        pub const Cost = usize;
+        pub fn nodeCost(_: *const @This(), n: *const DagLang) usize {
+            return switch (n.*) {
+                .cheap_leaf => 5,
+                .shared_heavy => 6,
+                .use_shared_a, .use_shared_b, .combine => 1,
+                .use_shared_dom => 9,
+            };
+        }
+    };
+
+    var g = EGraph(DagLang, NoAnalysis).init(testing.allocator);
+    defer g.deinit();
+
+    const s = try g.add(.{ .shared_heavy = {} });
+
+    // Branch A: cheap_leaf(1) [cost 5] == use_shared_a(S) [local tree cost 7] == use_shared_dom(S) [dominated, cost 9]
+    const a_local = try g.add(.{ .cheap_leaf = 1 });
+    const a_shared = try g.add(.{ .use_shared_a = .{s} });
+    const a_dom = try g.add(.{ .use_shared_dom = .{s} });
+    _ = try g.union_(a_local, a_shared);
+    _ = try g.union_(a_local, a_dom);
+
+    // Branch B: cheap_leaf(2) [cost 5] == use_shared_b(S) [local tree cost 7]
+    const b_local = try g.add(.{ .cheap_leaf = 2 });
+    const b_shared = try g.add(.{ .use_shared_b = .{s} });
+    _ = try g.union_(b_local, b_shared);
+
+    // Diamond root combining A and B:
+    // - Greedy TreeExtractor picks cheap_leaf(1) [5] + cheap_leaf(2) [5] + combine [1] = 11!
+    // - True global optimal DAG shares S ONCE: S [6] + use_shared_a [1] + use_shared_b [1] + combine [1] = 9!
+    const diamond_root = try g.add(.{ .combine = .{ a_local, b_local } });
+    _ = try g.rebuild();
+    try g.checkInvariants();
+
+    const cost_fn = AdvCost{};
+
+    // 1. Confirm greedy TreeExtractor is strictly suboptimal (cost = 11 > 9)!
+    var tree_ext = try TreeExtractor(DagLang, NoAnalysis, AdvCost).init(testing.allocator, &g, &cost_fn);
+    defer tree_ext.deinit();
+    var tree_res = try tree_ext.extractBest(diamond_root);
+    defer tree_res.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 11), tree_res.cost);
+
+    // 2. Single-root diamond: OptimalDagExtractor provably finds true global minimum cost = 9 & prunes dominated node!
+    const opt_ext = eg.OptimalDagExtractor(DagLang, NoAnalysis, AdvCost).init(testing.allocator, &g, &cost_fn, .{});
+    var diamond_res = try opt_ext.extract(diamond_root);
+    defer diamond_res.deinit(testing.allocator);
+    try testing.expect(diamond_res.is_exact);
+    try testing.expectEqual(@as(usize, 9), diamond_res.cost);
+    try testing.expect(diamond_res.nodes_pruned >= 1); // `use_shared_dom` pruned by dominance!
+    try testing.expectEqual(@as(usize, 4), diamond_res.dag.len()); // S, use_shared_a, use_shared_b, combine
+
+    // 3. Multi-root shared extraction: {A, B} -> greedy = 5 + 5 = 10, OptimalDagExtractor = 6 + 1 + 1 = 8!
+    const roots = [_]Id{ a_local, b_local };
+    var multi_res = try opt_ext.extractMany(&roots);
+    defer multi_res.deinit(testing.allocator);
+    try testing.expect(multi_res.is_exact);
+    try testing.expectEqual(@as(usize, 8), multi_res.cost);
+    try testing.expectEqual(@as(usize, 2), multi_res.dag.rootSlice().len);
+
+    // 4. Configurable state_budget = 0 graceful fallback still produces valid acyclic DAG!
+    const budget_ext = eg.OptimalDagExtractor(DagLang, NoAnalysis, AdvCost).init(testing.allocator, &g, &cost_fn, .{
+        .state_budget = 0,
+    });
+    var fb_res = try budget_ext.extract(diamond_root);
+    defer fb_res.deinit(testing.allocator);
+    try testing.expect(!fb_res.is_exact);
+    try testing.expect(fb_res.cost <= 11);
+}
+
+fn oomScenarioG5OptimalDagAndSimdHashcons(allocator: Allocator) !void {
+    var g = EGraph(Math, NoAnalysis).init(allocator);
+    defer g.deinit();
+
+    const a = try g.add(.{ .sym = 'a' });
+    const b = try g.add(.{ .sym = 'b' });
+    const ab = try g.add(.{ .mul = .{ a, b } });
+    const ab2 = try g.add(.{ .mul = .{ b, a } });
+    _ = try g.union_(ab, ab2);
+    const r1 = try g.add(.{ .add = .{ ab, a } });
+    const r2 = try g.add(.{ .add = .{ ab2, b } });
+    _ = try g.rebuild();
+
+    const ast = AstSize(Math){};
+    const opt = eg.OptimalDagExtractor(Math, NoAnalysis, AstSize(Math)).init(allocator, &g, &ast, .{});
+    const roots = [_]Id{ r1, r2 };
+    var res = try opt.extractMany(&roots);
+    defer res.deinit(allocator);
+}
+
+test "OOM safety: zero leaks in G5 SIMD FlatHashcons & Exact OptimalDagExtractor" {
+    try testing.checkAllAllocationFailures(testing.allocator, oomScenarioG5OptimalDagAndSimdHashcons, .{});
+}

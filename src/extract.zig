@@ -1429,3 +1429,1212 @@ pub fn DagExtractor(comptime Language: type, comptime Analysis: type, comptime C
         }
     };
 }
+
+/// Configuration for the zero-dependency exact ILP-free `OptimalDagExtractor`.
+pub const OptimalDagExtractorConfig = struct {
+    /// Maximum Branch-and-Bound states explored before gracefully returning the
+    /// best provably acyclic DAG found so far (`is_exact == false`).
+    state_budget: usize = 250_000,
+    /// Prunes any e-node `a` in class `u` dominated by another e-node `b` in `u`
+    /// with `unique_children(b) ⊆ unique_children(a)` and `nodeCost(b) <= nodeCost(a)`.
+    enable_dominance_pruning: bool = true,
+    /// Local-search + coordinated shared-subexpression passes used to seed a tight
+    /// initial upper bound (and as fallback if `state_budget` is exhausted).
+    init_local_iters: usize = 32,
+};
+
+/// Exact ILP-free Optimal DAG Extractor via Dominance-Pruned Branch-and-Bound.
+///
+/// Provably finds the true globally minimum total DAG cost across shared
+/// subexpressions and multiple output roots (solving diamond/multi-root sharing
+/// problems where bottom-up greedy extraction is strictly suboptimal!) without
+/// requiring any external COIN-OR/CBC/HiGHS ILP solver:
+///   1. Dense O(1) BFS reachability + unique child-set deduplication + self-loop removal,
+///   2. Pairwise candidate dominance pruning (`children(b) ⊆ children(a)` and `cost(b) <= cost(a)`),
+///   3. Tight initial upper bound via heuristic `DagExtractor` (bottom-up + local + CSR swaps),
+///   4. Active-frontier MRV + unit-propagation + sharing-first Branch-and-Bound with
+///      provably admissible open-frontier lower bounds and O(local) stamped cycle checks,
+///   5. Configurable `state_budget` with guaranteed acyclic fallback (`is_exact: bool`).
+pub fn OptimalDagExtractor(comptime Language: type, comptime Analysis: type, comptime CostFn: type) type {
+    const EG = egraph_mod.EGraph(Language, Analysis);
+    const Cost = CostFn.Cost;
+    const Ops = CostOps(Cost);
+
+    return struct {
+        const Self = @This();
+
+        pub const Result = struct {
+            dag: lang_mod.DagExpr(Language),
+            cost: Cost,
+            /// `true` iff Branch-and-Bound completed within `state_budget` (provably
+            /// globally minimum shared-subexpression DAG cost across all roots).
+            is_exact: bool,
+            /// Number of Branch-and-Bound search states explored.
+            states_explored: usize,
+            /// Number of dominated / self-loop e-nodes pruned before Branch-and-Bound.
+            nodes_pruned: usize,
+
+            pub fn deinit(self: *Result, allocator: Allocator) void {
+                self.dag.deinit(allocator);
+            }
+        };
+
+        allocator: Allocator,
+        egraph: *const EG,
+        cost_fn: *const CostFn,
+        config: OptimalDagExtractorConfig,
+
+        pub fn init(
+            allocator: Allocator,
+            egraph: *const EG,
+            cost_fn: *const CostFn,
+            config: OptimalDagExtractorConfig,
+        ) Self {
+            return .{
+                .allocator = allocator,
+                .egraph = egraph,
+                .cost_fn = cost_fn,
+                .config = config,
+            };
+        }
+
+        /// Extracts the provably minimum-cost shared-node DAG for a single root e-class.
+        pub fn extract(self: *const Self, root: Id) ExtractError!Result {
+            const roots = [_]Id{root};
+            return self.extractMany(&roots);
+        }
+
+        /// Alias matching `DagExtractor.extractMulti`.
+        pub fn extractMulti(self: *const Self, roots: []const Id) ExtractError!Result {
+            return self.extractMany(roots);
+        }
+
+        /// Extracts the provably minimum-cost shared-node DAG serving all `roots` simultaneously.
+        pub fn extractMany(self: *const Self, roots: []const Id) ExtractError!Result {
+            if (!self.egraph.clean) return error.EGraphNotClean;
+            std.debug.assert(roots.len > 0);
+
+            const allocator = self.allocator;
+            const total_graph_classes = self.egraph.classCount();
+            const class_values = self.egraph.classValues();
+            const class_ids = self.egraph.classIds();
+
+            // Step 1: Dense BFS reachability from `roots`.
+            const slot_to_local = try allocator.alloc(u32, total_graph_classes);
+            defer allocator.free(slot_to_local);
+            @memset(slot_to_local, invalid_local);
+
+            var local_to_slot: std.ArrayList(usize) = .empty;
+            defer local_to_slot.deinit(allocator);
+
+            for (roots) |r| {
+                const slot = self.egraph.classSlot(r) orelse return error.NoAcyclicExtraction;
+                if (slot_to_local[slot] == invalid_local) {
+                    slot_to_local[slot] = @intCast(local_to_slot.items.len);
+                    try local_to_slot.append(allocator, slot);
+                }
+            }
+
+            var bfs_idx: usize = 0;
+            while (bfs_idx < local_to_slot.items.len) : (bfs_idx += 1) {
+                const slot = local_to_slot.items[bfs_idx];
+                const eclass = &class_values[slot];
+                for (eclass.nodes.items) |*node| {
+                    for (node.children()) |ch| {
+                        const ch_slot = self.egraph.classSlot(ch) orelse continue;
+                        if (slot_to_local[ch_slot] == invalid_local) {
+                            slot_to_local[ch_slot] = @intCast(local_to_slot.items.len);
+                            try local_to_slot.append(allocator, ch_slot);
+                        }
+                    }
+                }
+            }
+
+            const num_classes = local_to_slot.items.len;
+            const local_roots = try allocator.alloc(usize, roots.len);
+            defer allocator.free(local_roots);
+            for (roots, 0..) |r, i| {
+                local_roots[i] = @intCast(slot_to_local[self.egraph.classSlot(r).?]);
+            }
+
+            // Step 2: Deduplicate unique child sets, drop self-loops, and run pairwise dominance pruning!
+            const Cand = struct {
+                node_idx: usize,
+                self_cost: Cost,
+                tree_cost: Cost,
+                ch_start: usize,
+                ch_len: usize,
+            };
+
+            var uniq_children: std.ArrayList(usize) = .empty;
+            defer uniq_children.deinit(allocator);
+
+            var raw_cands = try allocator.alloc(std.ArrayList(Cand), num_classes);
+            for (raw_cands) |*l| l.* = .empty;
+            defer {
+                for (raw_cands) |*l| l.deinit(allocator);
+                allocator.free(raw_cands);
+            }
+
+            var nodes_pruned: usize = 0;
+
+            for (local_to_slot.items, 0..) |slot, u| {
+                const eclass = &class_values[slot];
+                for (eclass.nodes.items, 0..) |*node, ni| {
+                    const ch_start = uniq_children.items.len;
+                    var self_loop = false;
+                    for (node.children()) |ch| {
+                        const ch_local: usize = @intCast(slot_to_local[self.egraph.classSlot(ch).?]);
+                        if (ch_local == u) {
+                            self_loop = true;
+                            break;
+                        }
+                        var dup = false;
+                        for (uniq_children.items[ch_start..]) |prev_c| {
+                            if (prev_c == ch_local) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (!dup) try uniq_children.append(allocator, ch_local);
+                    }
+                    if (self_loop) {
+                        uniq_children.shrinkRetainingCapacity(ch_start);
+                        nodes_pruned += 1;
+                        continue;
+                    }
+                    const ch_slice = uniq_children.items[ch_start..];
+                    // Sort unique children so subset check `B ⊆ A` is an O(|A| + |B|) merge!
+                    if (ch_slice.len > 1) {
+                        std.mem.sort(usize, ch_slice, {}, std.sort.asc(usize));
+                    }
+                    const sc = callNodeCost(Language, CostFn, self.cost_fn, node);
+                    try raw_cands[u].append(allocator, .{
+                        .node_idx = ni,
+                        .self_cost = sc,
+                        .tree_cost = Ops.infinity(),
+                        .ch_start = ch_start,
+                        .ch_len = ch_slice.len,
+                    });
+                }
+
+                // Pairwise dominance pruning within class `u`:
+                // Discard `a` if another candidate `b` satisfies `children(b) ⊆ children(a)` and
+                // `self_cost(b) <= self_cost(a)` (with strict tie-break on `node_idx`).
+                if (self.config.enable_dominance_pruning and raw_cands[u].items.len > 1) {
+                    const items = raw_cands[u].items;
+                    var write_i: usize = 0;
+                    for (items, 0..) |a, ai| {
+                        const a_ch = uniq_children.items[a.ch_start .. a.ch_start + a.ch_len];
+                        var dominated = false;
+                        for (items, 0..) |b, bi| {
+                            if (ai == bi) continue;
+                            if (Ops.lessThan(a.self_cost, b.self_cost)) continue;
+                            if (!Ops.lessThan(b.self_cost, a.self_cost) and b.ch_len == a.ch_len and b.node_idx > a.node_idx) {
+                                continue;
+                            }
+                            if (b.ch_len > a.ch_len) continue;
+                            const b_ch = uniq_children.items[b.ch_start .. b.ch_start + b.ch_len];
+                            if (isSortedSubset(b_ch, a_ch)) {
+                                dominated = true;
+                                break;
+                            }
+                        }
+                        if (dominated) {
+                            nodes_pruned += 1;
+                        } else {
+                            items[write_i] = a;
+                            write_i += 1;
+                        }
+                    }
+                    raw_cands[u].shrinkRetainingCapacity(write_i);
+                }
+            }
+
+            // Step 3: Compute bottom-up acyclic reachability, `min_node_cost[u]`, and `tree_cost`.
+            const min_node_cost = try allocator.alloc(Cost, num_classes);
+            defer allocator.free(min_node_cost);
+            const tree_best = try allocator.alloc(Cost, num_classes);
+            defer allocator.free(tree_best);
+            const tree_choice = try allocator.alloc(?usize, num_classes);
+            defer allocator.free(tree_choice);
+            @memset(tree_best, Ops.infinity());
+            @memset(tree_choice, null);
+
+            for (0..num_classes) |u| {
+                var mc = Ops.infinity();
+                for (raw_cands[u].items) |cand| {
+                    if (Ops.lessThan(cand.self_cost, mc)) mc = cand.self_cost;
+                }
+                min_node_cost[u] = mc;
+            }
+
+            // Bottom-up fixed-point to establish acyclic feasibility + tree upper bound.
+            var tree_changed = true;
+            while (tree_changed) {
+                tree_changed = false;
+                for (0..num_classes) |u| {
+                    for (raw_cands[u].items) |*cand| {
+                        var tc = cand.self_cost;
+                        var ok = Ops.isFinite(tc);
+                        const chs = uniq_children.items[cand.ch_start .. cand.ch_start + cand.ch_len];
+                        for (chs) |v| {
+                            if (!Ops.isFinite(tree_best[v])) {
+                                ok = false;
+                                break;
+                            }
+                            tc = Ops.add(tc, tree_best[v]);
+                        }
+                        if (!ok) continue;
+                        cand.tree_cost = tc;
+                        if (Ops.lessThan(tc, tree_best[u])) {
+                            tree_best[u] = tc;
+                            tree_choice[u] = cand.node_idx;
+                            tree_changed = true;
+                        }
+                    }
+                }
+            }
+
+            for (local_roots) |r| {
+                if (tree_choice[r] == null) return error.NoAcyclicExtraction;
+            }
+
+            // Drop any candidate whose children cannot form an acyclic graph at all.
+            for (0..num_classes) |u| {
+                const items = raw_cands[u].items;
+                var w: usize = 0;
+                for (items) |cand| {
+                    if (Ops.isFinite(cand.tree_cost)) {
+                        items[w] = cand;
+                        w += 1;
+                    } else {
+                        nodes_pruned += 1;
+                    }
+                }
+                raw_cands[u].shrinkRetainingCapacity(w);
+
+                // Sort surviving candidates by ascending (tree_cost, self_cost, node_idx).
+                const Cmp = struct {
+                    fn lt(_: void, a: Cand, b: Cand) bool {
+                        if (Ops.lessThan(a.tree_cost, b.tree_cost)) return true;
+                        if (Ops.lessThan(b.tree_cost, a.tree_cost)) return false;
+                        if (Ops.lessThan(a.self_cost, b.self_cost)) return true;
+                        if (Ops.lessThan(b.self_cost, a.self_cost)) return false;
+                        return a.node_idx < b.node_idx;
+                    }
+                };
+                std.mem.sort(Cand, raw_cands[u].items, {}, Cmp.lt);
+            }
+
+            // Step 3b: Exact Private-Subtree Collapsing & Cascading Dominance Pruning!
+            // Any non-root class referenced by at most 1 parent class whose descendants are
+            // also private or zero-cost leaves cannot benefit from sharing across the DAG;
+            // its exact optimum is `tree_choice[u]`, and any parent candidate whose collapsed
+            // private cost is >= another candidate with a subset of external children is
+            // 100% strictly dominated and pruned!
+            const is_root_local = try allocator.alloc(bool, num_classes);
+            defer allocator.free(is_root_local);
+            @memset(is_root_local, false);
+            for (local_roots) |r| is_root_local[r] = true;
+
+            const is_zero_leaf = try allocator.alloc(bool, num_classes);
+            defer allocator.free(is_zero_leaf);
+            for (0..num_classes) |u| {
+                const c0 = raw_cands[u].items[0];
+                is_zero_leaf[u] = (c0.ch_len == 0 and !Ops.lessThan(Ops.zero(), c0.self_cost));
+            }
+
+            const parent_cnt = try allocator.alloc(u32, num_classes);
+            defer allocator.free(parent_cnt);
+            const seen_parent_stamp = try allocator.alloc(u32, num_classes);
+            defer allocator.free(seen_parent_stamp);
+            @memset(seen_parent_stamp, 0);
+            var parent_gen: u32 = 0;
+
+            const is_private = try allocator.alloc(bool, num_classes);
+            defer allocator.free(is_private);
+
+            var prune_round: usize = 0;
+            while (prune_round < 8) : (prune_round += 1) {
+                @memset(parent_cnt, 0);
+                for (0..num_classes) |u| {
+                    parent_gen +|= 1;
+                    for (raw_cands[u].items) |cand| {
+                        const chs = uniq_children.items[cand.ch_start .. cand.ch_start + cand.ch_len];
+                        for (chs) |v| {
+                            if (v == u) continue;
+                            if (seen_parent_stamp[v] != parent_gen) {
+                                seen_parent_stamp[v] = parent_gen;
+                                parent_cnt[v] +|= 1;
+                            }
+                        }
+                    }
+                }
+
+                for (0..num_classes) |u| {
+                    is_private[u] = (!is_root_local[u]) and (!is_zero_leaf[u]) and (parent_cnt[u] <= 1);
+                }
+                var priv_changed = true;
+                while (priv_changed) {
+                    priv_changed = false;
+                    for (0..num_classes) |u| {
+                        if (!is_private[u]) continue;
+                        // Check if every child of every candidate of `u` is private or zero-cost leaf.
+                        var ok = true;
+                        for (raw_cands[u].items) |cand| {
+                            const chs = uniq_children.items[cand.ch_start .. cand.ch_start + cand.ch_len];
+                            for (chs) |v| {
+                                if (!is_private[v] and !is_zero_leaf[v]) {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if (!ok) break;
+                        }
+                        if (!ok) {
+                            is_private[u] = false;
+                            priv_changed = true;
+                        }
+                    }
+                }
+
+                var round_pruned: usize = 0;
+                // 1) For every strictly private or zero-cost-leaf class, keep ONLY its unique tree-optimal node!
+                for (0..num_classes) |u| {
+                    if ((is_private[u] or is_zero_leaf[u]) and raw_cands[u].items.len > 1) {
+                        round_pruned += raw_cands[u].items.len - 1;
+                        raw_cands[u].shrinkRetainingCapacity(1);
+                    }
+                }
+
+                // 2) Collapsed-private dominance pruning across all classes!
+                for (0..num_classes) |u| {
+                    const items = raw_cands[u].items;
+                    if (items.len <= 1) continue;
+                    var w: usize = 0;
+                    for (items, 0..) |ci, i| {
+                        var ci_eff = ci.self_cost;
+                        const ci_chs = uniq_children.items[ci.ch_start .. ci.ch_start + ci.ch_len];
+                        for (ci_chs) |v| {
+                            if (is_private[v]) ci_eff = Ops.add(ci_eff, tree_best[v]);
+                        }
+
+                        var dominated = false;
+                        for (items, 0..) |cj, j| {
+                            if (i == j) continue;
+                            var cj_eff = cj.self_cost;
+                            const cj_chs = uniq_children.items[cj.ch_start .. cj.ch_start + cj.ch_len];
+                            for (cj_chs) |v| {
+                                if (is_private[v]) cj_eff = Ops.add(cj_eff, tree_best[v]);
+                            }
+                            if (Ops.lessThan(ci_eff, cj_eff)) continue;
+                            if (!Ops.lessThan(cj_eff, ci_eff) and cj.node_idx > ci.node_idx) continue;
+
+                            // Check ext(cj) subseteq ext(ci), where ext ignores private & zero-cost-leaf children!
+                            var sub = true;
+                            for (cj_chs) |cv| {
+                                if (is_private[cv] or is_zero_leaf[cv]) continue;
+                                var found = false;
+                                for (ci_chs) |iv| {
+                                    if (iv == cv) {
+                                        found = true;
+                                        break;
+                                    }
+                                }
+                                if (!found) {
+                                    sub = false;
+                                    break;
+                                }
+                            }
+                            if (sub) {
+                                dominated = true;
+                                break;
+                            }
+                        }
+                        if (!dominated) {
+                            items[w] = ci;
+                            w += 1;
+                        } else {
+                            round_pruned += 1;
+                        }
+                    }
+                    raw_cands[u].shrinkRetainingCapacity(w);
+                }
+
+                nodes_pruned += round_pruned;
+                if (round_pruned == 0) break;
+            }
+
+            // Recompute tight `min_node_cost[u]` from surviving candidates after dominance pruning!
+            for (0..num_classes) |u| {
+                var mc = Ops.infinity();
+                for (raw_cands[u].items) |cand| {
+                    if (Ops.lessThan(cand.self_cost, mc)) mc = cand.self_cost;
+                }
+                min_node_cost[u] = mc;
+            }
+
+            // Step 3c: Compute Exact Mandatory Classes (`is_mandatory[u]`) via Hypergraph
+            //          Feasibility Dominators!
+            // A class `d` is mandatory iff forbidding `d` makes it impossible to derive
+            // an acyclic extraction for `local_roots` (catches multi-hop layer bridges like
+            // `h_{l-1}` across fused vs unfused paths, not just 1-hop direct intersections!).
+            const is_mandatory = try allocator.alloc(bool, num_classes);
+            defer allocator.free(is_mandatory);
+            @memset(is_mandatory, false);
+            for (local_roots) |r| is_mandatory[r] = true;
+
+            if (num_classes <= 1024) {
+                const feas = try allocator.alloc(bool, num_classes);
+                defer allocator.free(feas);
+                for (0..num_classes) |d| {
+                    if (is_mandatory[d]) continue;
+                    @memset(feas, false);
+                    var f_changed = true;
+                    while (f_changed) {
+                        f_changed = false;
+                        // Traverse in reverse BFS order (leaves -> roots) so DAGs converge in 1 pass!
+                        var rev_i: usize = num_classes;
+                        while (rev_i > 0) {
+                            rev_i -= 1;
+                            const u = rev_i;
+                            if (u == d or feas[u]) continue;
+                            for (raw_cands[u].items) |cand| {
+                                const chs = uniq_children.items[cand.ch_start .. cand.ch_start + cand.ch_len];
+                                var ok = true;
+                                for (chs) |v| {
+                                    if (!feas[v]) {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                                if (ok) {
+                                    feas[u] = true;
+                                    f_changed = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    for (local_roots) |r| {
+                        if (!feas[r]) {
+                            is_mandatory[d] = true;
+                            break;
+                        }
+                    }
+                }
+            } else {
+                var mand_changed = true;
+                while (mand_changed) {
+                    mand_changed = false;
+                    for (0..num_classes) |u| {
+                        if (!is_mandatory[u]) continue;
+                        const items = raw_cands[u].items;
+                        if (items.len == 0) continue;
+                        const first_chs = uniq_children.items[items[0].ch_start .. items[0].ch_start + items[0].ch_len];
+                        for (first_chs) |v| {
+                            if (is_mandatory[v]) continue;
+                            var in_all = true;
+                            for (items[1..]) |other| {
+                                const ochs = uniq_children.items[other.ch_start .. other.ch_start + other.ch_len];
+                                var present = false;
+                                for (ochs) |ov| {
+                                    if (ov == v) {
+                                        present = true;
+                                        break;
+                                    }
+                                }
+                                if (!present) {
+                                    in_all = false;
+                                    break;
+                                }
+                            }
+                            if (in_all) {
+                                is_mandatory[v] = true;
+                                mand_changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Step 4: Seed a tight initial upper bound via heuristic DagExtractor (fast local + shared swaps)!
+            const best_choice = try allocator.alloc(?usize, num_classes);
+            defer allocator.free(best_choice);
+            @memcpy(best_choice, tree_choice);
+
+            const heur_ext = DagExtractor(Language, Analysis, CostFn).init(allocator, self.egraph, self.cost_fn, .{
+                .exact_state_budget = 0,
+                .max_local_iters = self.config.init_local_iters,
+            });
+            var heur_res = try heur_ext.extractMulti(roots);
+            defer heur_res.deinit(allocator);
+
+            var best_cost = heur_res.cost;
+            _ = &best_cost;
+            // Map heuristic DAG choices back into `best_choice` if valid (fallback to tree_choice otherwise).
+            var heur_mapped = true;
+            const heur_choice = try allocator.alloc(?usize, num_classes);
+            defer allocator.free(heur_choice);
+            @memset(heur_choice, null);
+            for (heur_res.dag.nodes.items, heur_res.dag.eclass_ids.items) |*dn, cid| {
+                const slot = self.egraph.classSlot(cid) orelse {
+                    heur_mapped = false;
+                    break;
+                };
+                const u: usize = @intCast(slot_to_local[slot]);
+                const eclass = &class_values[slot];
+                var found_ni: ?usize = null;
+                for (eclass.nodes.items, 0..) |*en, ni| {
+                    if (lang_mod.opTag(Language, en) != lang_mod.opTag(Language, dn)) continue;
+                    if (!lang_mod.matchesNode(Language, en.*, dn.*)) continue;
+                    const ech = en.children();
+                    const dch = dn.children();
+                    if (ech.len != dch.len) continue;
+                    var ch_ok = true;
+                    for (ech, dch) |ec, dc| {
+                        if (self.egraph.find(ec) != heur_res.dag.eclass_ids.items[dc.index()]) {
+                            ch_ok = false;
+                            break;
+                        }
+                    }
+                    if (ch_ok) {
+                        found_ni = ni;
+                        break;
+                    }
+                }
+                if (found_ni) |ni| {
+                    heur_choice[u] = ni;
+                } else {
+                    heur_mapped = false;
+                    break;
+                }
+            }
+            if (heur_mapped) {
+                @memcpy(best_choice, heur_choice);
+            } else {
+                // Compute exact tree DAG cost directly as fallback upper bound.
+                const visit_tmp = try allocator.alloc(u8, num_classes);
+                defer allocator.free(visit_tmp);
+                @memset(visit_tmp, 0);
+                var tc = Ops.zero();
+                for (local_roots) |r| {
+                    collectTreeDagCost(r, best_choice, raw_cands, uniq_children.items, visit_tmp, &tc);
+                }
+                best_cost = tc;
+            }
+
+            // Step 5: Exact Mandatory-Cut Decomposition + Active-Frontier Branch-and-Bound!
+            // Any mandatory class `m` whose unfrozen reachable subgraph `Sub(m)` has:
+            //   (1) no external incoming edge to any `u in Sub(m) \ {m}`, and
+            //   (2) no cycle back to `m` from `Sub(m)`
+            // is 100% independent of the rest of the DAG (already-frozen mandatory sinks
+            // have 0 marginal cost). Solving isolated cuts bottom-up turns exponential
+            // O(k^L) multi-layer ML/physics DAGs into linear O(L * k) exact solves!
+            const chosen = try allocator.alloc(?usize, num_classes);
+            defer allocator.free(chosen);
+            @memset(chosen, null);
+
+            const chosen_cand_idx = try allocator.alloc(u32, num_classes);
+            defer allocator.free(chosen_cand_idx);
+            @memset(chosen_cand_idx, invalid_local);
+
+            const required = try allocator.alloc(bool, num_classes);
+            defer allocator.free(required);
+            @memset(required, false);
+
+            const frozen = try allocator.alloc(bool, num_classes);
+            defer allocator.free(frozen);
+            @memset(frozen, false);
+
+            var open_list: std.ArrayList(usize) = .empty;
+            defer open_list.deinit(allocator);
+
+            const cycle_stamp = try allocator.alloc(u32, num_classes);
+            defer allocator.free(cycle_stamp);
+            @memset(cycle_stamp, 0);
+
+            const BnB = struct {
+                allocator: Allocator,
+                cands: []const std.ArrayList(Cand),
+                children_pool: []const usize,
+                min_node_cost: []const Cost,
+                frozen: []const bool,
+                chosen: []?usize,
+                chosen_cand_idx: []u32,
+                required: []bool,
+                open_list: *std.ArrayList(usize),
+                best_choice: []?usize,
+                best_cost: *Cost,
+                cycle_stamp: []u32,
+                cycle_gen: u32 = 0,
+                states: usize = 0,
+                budget: usize,
+                exhausted: bool = false,
+
+                fn createsCycle(s: *@This(), u: usize, chs: []const usize) bool {
+                    if (chs.len == 0) return false;
+                    if (s.cycle_gen == std.math.maxInt(u32)) {
+                        @memset(s.cycle_stamp, 0);
+                        s.cycle_gen = 1;
+                    } else {
+                        s.cycle_gen += 1;
+                    }
+                    const g = s.cycle_gen;
+                    for (chs) |v| {
+                        if (s.frozen[v]) continue;
+                        if (s.canReach(v, u, g)) return true;
+                    }
+                    return false;
+                }
+
+                fn canReach(s: *@This(), cur: usize, target: usize, g: u32) bool {
+                    if (cur == target) return true;
+                    if (s.frozen[cur]) return false;
+                    if (s.cycle_stamp[cur] == g) return false;
+                    s.cycle_stamp[cur] = g;
+                    const ci = s.chosen_cand_idx[cur];
+                    if (ci == invalid_local) return false;
+                    const cand = s.cands[cur].items[ci];
+                    const chs = s.children_pool[cand.ch_start .. cand.ch_start + cand.ch_len];
+                    for (chs) |nxt| {
+                        if (s.canReach(nxt, target, g)) return true;
+                    }
+                    return false;
+                }
+
+                fn search(s: *@This(), cur_cost: Cost, open_lb: Cost) Allocator.Error!void {
+                    if (s.exhausted) return;
+
+                    if (!Ops.lessThan(Ops.add(cur_cost, open_lb), s.best_cost.*)) return;
+
+                    s.states += 1;
+                    if (s.states > s.budget) {
+                        s.exhausted = true;
+                        return;
+                    }
+
+                    var pick_pos: ?usize = null;
+                    var pick_u: usize = 0;
+                    var pick_valid: usize = std.math.maxInt(usize);
+                    var pick_min_cost = Ops.zero();
+
+                    for (s.open_list.items, 0..) |u, pos| {
+                        if (s.chosen[u] != null or s.frozen[u]) continue;
+                        var valid_cnt: usize = 0;
+                        for (s.cands[u].items) |cand| {
+                            const chs = s.children_pool[cand.ch_start .. cand.ch_start + cand.ch_len];
+                            if (!s.createsCycle(u, chs)) valid_cnt += 1;
+                        }
+                        if (valid_cnt == 0) return;
+                        if (pick_pos == null or
+                            valid_cnt < pick_valid or
+                            (valid_cnt == pick_valid and Ops.lessThan(pick_min_cost, s.min_node_cost[u])))
+                        {
+                            pick_pos = pos;
+                            pick_u = u;
+                            pick_valid = valid_cnt;
+                            pick_min_cost = s.min_node_cost[u];
+                            if (valid_cnt == 1) break;
+                        }
+                    }
+
+                    if (pick_pos == null) {
+                        if (Ops.lessThan(cur_cost, s.best_cost.*)) {
+                            s.best_cost.* = cur_cost;
+                            for (s.open_list.items) |u| {
+                                if (!s.frozen[u]) s.best_choice[u] = s.chosen[u];
+                            }
+                        }
+                        return;
+                    }
+
+                    const u = pick_u;
+                    const rem_lb = Ops.sub(open_lb, s.min_node_cost[u]);
+                    const u_cands = s.cands[u].items;
+
+                    var stack_ord: [32]usize = undefined;
+                    var heap_ord: ?[]usize = null;
+                    defer if (heap_ord) |h| s.allocator.free(h);
+                    const ord: []usize = if (u_cands.len <= 32)
+                        stack_ord[0..u_cands.len]
+                    else blk: {
+                        const h = try s.allocator.alloc(usize, u_cands.len);
+                        heap_ord = h;
+                        break :blk h;
+                    };
+                    for (0..u_cands.len) |i| ord[i] = i;
+
+                    if (u_cands.len > 1) {
+                        var stack_scores: [32]Cost = undefined;
+                        var heap_scores: ?[]Cost = null;
+                        defer if (heap_scores) |h| s.allocator.free(h);
+                        const scores: []Cost = if (u_cands.len <= 32)
+                            stack_scores[0..u_cands.len]
+                        else blk: {
+                            const h = try s.allocator.alloc(Cost, u_cands.len);
+                            heap_scores = h;
+                            break :blk h;
+                        };
+                        for (u_cands, 0..) |cand, i| {
+                            var sc = cand.self_cost;
+                            const chs = s.children_pool[cand.ch_start .. cand.ch_start + cand.ch_len];
+                            for (chs) |v| {
+                                if (!s.frozen[v] and !s.required[v]) sc = Ops.add(sc, s.min_node_cost[v]);
+                            }
+                            scores[i] = sc;
+                        }
+                        for (1..u_cands.len) |i| {
+                            const ki = ord[i];
+                            const ks = scores[ki];
+                            var j = i;
+                            while (j > 0 and Ops.lessThan(ks, scores[ord[j - 1]])) : (j -= 1) {
+                                ord[j] = ord[j - 1];
+                            }
+                            ord[j] = ki;
+                        }
+                    }
+
+                    for (ord) |ci| {
+                        const cand = u_cands[ci];
+                        const next_cost = Ops.add(cur_cost, cand.self_cost);
+                        if (!Ops.lessThan(Ops.add(next_cost, rem_lb), s.best_cost.*)) continue;
+
+                        const chs = s.children_pool[cand.ch_start .. cand.ch_start + cand.ch_len];
+                        if (s.createsCycle(u, chs)) continue;
+
+                        const prev_open_len = s.open_list.items.len;
+                        var next_lb = rem_lb;
+                        for (chs) |v| {
+                            if (!s.frozen[v] and !s.required[v]) {
+                                s.required[v] = true;
+                                try s.open_list.append(s.allocator, v);
+                                next_lb = Ops.add(next_lb, s.min_node_cost[v]);
+                            }
+                        }
+
+                        if (Ops.lessThan(Ops.add(next_cost, next_lb), s.best_cost.*)) {
+                            s.chosen[u] = cand.node_idx;
+                            s.chosen_cand_idx[u] = @intCast(ci);
+                            try s.search(next_cost, next_lb);
+                            s.chosen[u] = null;
+                            s.chosen_cand_idx[u] = invalid_local;
+                        }
+
+                        for (s.open_list.items[prev_open_len..]) |v| {
+                            s.required[v] = false;
+                        }
+                        s.open_list.shrinkRetainingCapacity(prev_open_len);
+
+                        if (s.exhausted) return;
+                    }
+                }
+            };
+
+            var total_states: usize = 0;
+            var any_exhausted = (self.config.state_budget == 0);
+
+            if (self.config.state_budget > 0) {
+                const in_sub = try allocator.alloc(u32, num_classes);
+                defer allocator.free(in_sub);
+                @memset(in_sub, 0);
+                var sub_gen: u32 = 0;
+
+                var sub_nodes: std.ArrayList(usize) = .empty;
+                defer sub_nodes.deinit(allocator);
+
+                const sub_ext_stamp = try allocator.alloc(u32, num_classes);
+                defer allocator.free(sub_ext_stamp);
+                @memset(sub_ext_stamp, 0);
+
+                var cut_progressed = true;
+                while (cut_progressed and !any_exhausted) {
+                    cut_progressed = false;
+
+                    var pick_m: ?usize = null;
+                    var pick_size: usize = std.math.maxInt(usize);
+
+                    for (0..num_classes) |m| {
+                        if (!is_mandatory[m] or frozen[m]) continue;
+
+                        sub_gen +|= 1;
+                        if (sub_gen == 0) {
+                            @memset(in_sub, 0);
+                            sub_gen = 1;
+                        }
+                        sub_nodes.clearRetainingCapacity();
+                        in_sub[m] = sub_gen;
+                        try sub_nodes.append(allocator, m);
+                        var q_head: usize = 0;
+                        var has_cycle_to_m = false;
+                        while (q_head < sub_nodes.items.len) : (q_head += 1) {
+                            const u = sub_nodes.items[q_head];
+                            for (raw_cands[u].items) |cand| {
+                                const chs = uniq_children.items[cand.ch_start .. cand.ch_start + cand.ch_len];
+                                for (chs) |v| {
+                                    if (v == m) {
+                                        has_cycle_to_m = true;
+                                        break;
+                                    }
+                                    if (frozen[v]) continue;
+                                    if (in_sub[v] != sub_gen) {
+                                        in_sub[v] = sub_gen;
+                                        try sub_nodes.append(allocator, v);
+                                    }
+                                }
+                                if (has_cycle_to_m) break;
+                            }
+                            if (has_cycle_to_m) break;
+                        }
+                        if (has_cycle_to_m) continue;
+                        if (sub_nodes.items.len >= pick_size) continue;
+
+                        var isolated = true;
+                        for (0..num_classes) |p| {
+                            if (frozen[p] or in_sub[p] == sub_gen) continue;
+                            for (raw_cands[p].items) |cand| {
+                                const chs = uniq_children.items[cand.ch_start .. cand.ch_start + cand.ch_len];
+                                for (chs) |v| {
+                                    if (v != m and in_sub[v] == sub_gen) {
+                                        isolated = false;
+                                        break;
+                                    }
+                                }
+                                if (!isolated) break;
+                            }
+                            if (!isolated) break;
+                        }
+                        if (!isolated) continue;
+
+                        for (local_roots) |r| {
+                            if (r != m and in_sub[r] == sub_gen) {
+                                isolated = false;
+                                break;
+                            }
+                        }
+                        if (!isolated) continue;
+
+                        pick_m = m;
+                        pick_size = sub_nodes.items.len;
+                        if (pick_size <= 2) break;
+                    }
+
+                    if (pick_m) |m| {
+                        sub_gen +|= 1;
+                        if (sub_gen == 0) {
+                            @memset(in_sub, 0);
+                            sub_gen = 1;
+                        }
+                        sub_nodes.clearRetainingCapacity();
+                        in_sub[m] = sub_gen;
+                        try sub_nodes.append(allocator, m);
+                        var q_head: usize = 0;
+                        while (q_head < sub_nodes.items.len) : (q_head += 1) {
+                            const u = sub_nodes.items[q_head];
+                            for (raw_cands[u].items) |cand| {
+                                const chs = uniq_children.items[cand.ch_start .. cand.ch_start + cand.ch_len];
+                                for (chs) |v| {
+                                    if (!frozen[v] and in_sub[v] != sub_gen) {
+                                        in_sub[v] = sub_gen;
+                                        try sub_nodes.append(allocator, v);
+                                    }
+                                }
+                            }
+                        }
+
+                        var sub_best_cost = Ops.infinity();
+                        {
+                            var valid_seed = true;
+                            var sc = Ops.zero();
+                            var sub_q: std.ArrayList(usize) = .empty;
+                            defer sub_q.deinit(allocator);
+                            sub_ext_stamp[m] = sub_gen;
+                            try sub_q.append(allocator, m);
+                            var qi: usize = 0;
+                            while (qi < sub_q.items.len) : (qi += 1) {
+                                const u = sub_q.items[qi];
+                                const ni = best_choice[u] orelse {
+                                    valid_seed = false;
+                                    break;
+                                };
+                                var found_c: ?Cand = null;
+                                for (raw_cands[u].items) |cand| {
+                                    if (cand.node_idx == ni) {
+                                        found_c = cand;
+                                        break;
+                                    }
+                                }
+                                const cand = found_c orelse {
+                                    valid_seed = false;
+                                    break;
+                                };
+                                sc = Ops.add(sc, cand.self_cost);
+                                const chs = uniq_children.items[cand.ch_start .. cand.ch_start + cand.ch_len];
+                                for (chs) |v| {
+                                    if (!frozen[v] and sub_ext_stamp[v] != sub_gen) {
+                                        sub_ext_stamp[v] = sub_gen;
+                                        try sub_q.append(allocator, v);
+                                    }
+                                }
+                            }
+                            if (valid_seed) sub_best_cost = sc;
+                        }
+
+                        open_list.clearRetainingCapacity();
+                        var sub_lb = Ops.zero();
+                        for (sub_nodes.items) |u| {
+                            if (is_mandatory[u]) {
+                                required[u] = true;
+                                try open_list.append(allocator, u);
+                                sub_lb = Ops.add(sub_lb, min_node_cost[u]);
+                            }
+                        }
+
+                        var sub_bnb = BnB{
+                            .allocator = allocator,
+                            .cands = raw_cands,
+                            .children_pool = uniq_children.items,
+                            .min_node_cost = min_node_cost,
+                            .frozen = frozen,
+                            .chosen = chosen,
+                            .chosen_cand_idx = chosen_cand_idx,
+                            .required = required,
+                            .open_list = &open_list,
+                            .best_choice = best_choice,
+                            .best_cost = &sub_best_cost,
+                            .cycle_stamp = cycle_stamp,
+                            .budget = self.config.state_budget -| total_states,
+                        };
+                        try sub_bnb.search(Ops.zero(), sub_lb);
+                        total_states += sub_bnb.states;
+                        for (open_list.items) |u| required[u] = false;
+                        open_list.clearRetainingCapacity();
+
+                        if (sub_bnb.exhausted) {
+                            any_exhausted = true;
+                            break;
+                        }
+
+                        for (sub_nodes.items) |u| frozen[u] = true;
+                        cut_progressed = true;
+                    }
+                }
+
+                if (!any_exhausted) {
+                    open_list.clearRetainingCapacity();
+                    var rem_lb = Ops.zero();
+                    for (0..num_classes) |u| {
+                        if (!frozen[u] and is_mandatory[u]) {
+                            required[u] = true;
+                            try open_list.append(allocator, u);
+                            rem_lb = Ops.add(rem_lb, min_node_cost[u]);
+                        }
+                    }
+
+                    if (open_list.items.len > 0) {
+                        var rem_best_cost = Ops.infinity();
+                        {
+                            var valid_seed = true;
+                            var sc = Ops.zero();
+                            sub_gen +|= 1;
+                            if (sub_gen == 0) {
+                                @memset(sub_ext_stamp, 0);
+                                sub_gen = 1;
+                            }
+                            var rem_q: std.ArrayList(usize) = .empty;
+                            defer rem_q.deinit(allocator);
+                            for (local_roots) |r| {
+                                if (!frozen[r] and sub_ext_stamp[r] != sub_gen) {
+                                    sub_ext_stamp[r] = sub_gen;
+                                    try rem_q.append(allocator, r);
+                                }
+                            }
+                            var qi: usize = 0;
+                            while (qi < rem_q.items.len) : (qi += 1) {
+                                const u = rem_q.items[qi];
+                                const ni = best_choice[u] orelse {
+                                    valid_seed = false;
+                                    break;
+                                };
+                                var found_c: ?Cand = null;
+                                for (raw_cands[u].items) |cand| {
+                                    if (cand.node_idx == ni) {
+                                        found_c = cand;
+                                        break;
+                                    }
+                                }
+                                const cand = found_c orelse {
+                                    valid_seed = false;
+                                    break;
+                                };
+                                sc = Ops.add(sc, cand.self_cost);
+                                const chs = uniq_children.items[cand.ch_start .. cand.ch_start + cand.ch_len];
+                                for (chs) |v| {
+                                    if (!frozen[v] and sub_ext_stamp[v] != sub_gen) {
+                                        sub_ext_stamp[v] = sub_gen;
+                                        try rem_q.append(allocator, v);
+                                    }
+                                }
+                            }
+                            if (valid_seed) rem_best_cost = sc;
+                        }
+
+                        var bnb = BnB{
+                            .allocator = allocator,
+                            .cands = raw_cands,
+                            .children_pool = uniq_children.items,
+                            .min_node_cost = min_node_cost,
+                            .frozen = frozen,
+                            .chosen = chosen,
+                            .chosen_cand_idx = chosen_cand_idx,
+                            .required = required,
+                            .open_list = &open_list,
+                            .best_choice = best_choice,
+                            .best_cost = &rem_best_cost,
+                            .cycle_stamp = cycle_stamp,
+                            .budget = self.config.state_budget -| total_states,
+                        };
+                        try bnb.search(Ops.zero(), rem_lb);
+                        total_states += bnb.states;
+                        if (bnb.exhausted) any_exhausted = true;
+                    }
+                }
+            }
+
+            // Step 6: Emit compact topological `DagExpr(Language)` from `best_choice`.
+            var dag = lang_mod.DagExpr(Language){};
+            errdefer dag.deinit(allocator);
+
+            const emitted = try allocator.alloc(?Id, num_classes);
+            defer allocator.free(emitted);
+            @memset(emitted, null);
+
+            const visiting = try allocator.alloc(u8, num_classes);
+            defer allocator.free(visiting);
+            @memset(visiting, 0);
+
+            const Emitter = struct {
+                allocator: Allocator,
+                egraph: *const EG,
+                class_ids: []const Id,
+                class_values: []const EG.EClass,
+                local_to_slot: []const usize,
+                slot_to_local: []const u32,
+                best_choice: []const ?usize,
+                emitted: []?Id,
+                visiting: []u8,
+                dag: *lang_mod.DagExpr(Language),
+
+                fn emit(em: *@This(), u: usize) ExtractError!Id {
+                    if (em.emitted[u]) |existing| return existing;
+                    if (em.visiting[u] == 1) return error.CycleDetected;
+                    em.visiting[u] = 1;
+
+                    const slot = em.local_to_slot[u];
+                    const cid = em.class_ids[slot];
+                    const node_idx = em.best_choice[u] orelse return error.NoAcyclicExtraction;
+                    const src_node = em.class_values[slot].nodes.items[node_idx];
+
+                    var copy = try lang_mod.cloneNode(Language, src_node, em.allocator);
+                    errdefer lang_mod.deinitNode(Language, &copy, em.allocator);
+
+                    for (copy.childrenMut()) |*c| {
+                        const ch_slot = em.egraph.classSlot(c.*).?;
+                        const child_local: usize = @intCast(em.slot_to_local[ch_slot]);
+                        c.* = try em.emit(child_local);
+                    }
+
+                    const out_id = Id.fromIndex(em.dag.nodes.items.len);
+                    try em.dag.nodes.append(em.allocator, copy);
+                    errdefer {
+                        if (em.dag.nodes.pop()) |popped| {
+                            var tmp = popped;
+                            lang_mod.deinitNode(Language, &tmp, em.allocator);
+                        }
+                    }
+                    try em.dag.eclass_ids.append(em.allocator, cid);
+                    em.visiting[u] = 2;
+                    em.emitted[u] = out_id;
+                    return out_id;
+                }
+            };
+
+            var emitter = Emitter{
+                .allocator = allocator,
+                .egraph = self.egraph,
+                .class_ids = class_ids,
+                .class_values = class_values,
+                .local_to_slot = local_to_slot.items,
+                .slot_to_local = slot_to_local,
+                .best_choice = best_choice,
+                .emitted = emitted,
+                .visiting = visiting,
+                .dag = &dag,
+            };
+
+            try dag.roots.ensureTotalCapacity(allocator, local_roots.len);
+            for (local_roots) |r| {
+                const emitted_root = try emitter.emit(r);
+                dag.roots.appendAssumeCapacity(emitted_root);
+            }
+
+            // Recompute exact verified DAG cost directly from emitted unique nodes.
+            var verified_cost = Ops.zero();
+            for (dag.eclass_ids.items) |cid| {
+                const slot = self.egraph.classSlot(cid).?;
+                const u: usize = @intCast(slot_to_local[slot]);
+                const ni = best_choice[u].?;
+                const sc = callNodeCost(Language, CostFn, self.cost_fn, &class_values[slot].nodes.items[ni]);
+                verified_cost = Ops.add(verified_cost, sc);
+            }
+
+            return .{
+                .dag = dag,
+                .cost = verified_cost,
+                .is_exact = !any_exhausted,
+                .states_explored = total_states,
+                .nodes_pruned = nodes_pruned,
+            };
+        }
+
+        fn isSortedSubset(sub: []const usize, sup: []const usize) bool {
+            var i: usize = 0;
+            var j: usize = 0;
+            while (i < sub.len and j < sup.len) {
+                if (sub[i] == sup[j]) {
+                    i += 1;
+                    j += 1;
+                } else if (sub[i] > sup[j]) {
+                    j += 1;
+                } else {
+                    return false;
+                }
+            }
+            return i == sub.len;
+        }
+
+        fn collectTreeDagCost(
+            u: usize,
+            choices: []const ?usize,
+            cands: anytype,
+            children_pool: []const usize,
+            visited: []u8,
+            total: *Cost,
+        ) void {
+            if (visited[u] != 0) return;
+            visited[u] = 1;
+            const ni = choices[u] orelse return;
+            for (cands[u].items) |cand| {
+                if (cand.node_idx == ni) {
+                    const chs = children_pool[cand.ch_start .. cand.ch_start + cand.ch_len];
+                    for (chs) |v| {
+                        collectTreeDagCost(v, choices, cands, children_pool, visited, total);
+                    }
+                    total.* = Ops.add(total.*, cand.self_cost);
+                    return;
+                }
+            }
+        }
+    };
+}

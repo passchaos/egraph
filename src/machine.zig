@@ -609,6 +609,8 @@ pub fn CompiledProgram(comptime Language: type) type {
                 return;
             }
 
+            const is_clean = egraph.clean;
+
             // Fast path 1: Single `bind` (e.g., `(+ ?a ?b)`, `(* ?a ?b)`).
             if (self.instructions.len == 1 and self.instructions[0] == .bind) {
                 const b = &self.instructions[0].bind;
@@ -620,8 +622,10 @@ pub fn CompiledProgram(comptime Language: type) type {
                     if (lang_mod.opTag(Language, enode) != b.op_tag) continue;
                     if (!lang_mod.matchesNode(Language, b.node, enode.*)) continue;
                     const ch = enode.children();
-                    for (ch, 0..) |c, ci| {
-                        regs[b.out_reg + ci] = egraph.find(c);
+                    if (is_clean) {
+                        for (ch, 0..) |c, ci| regs[b.out_reg + ci] = c;
+                    } else {
+                        for (ch, 0..) |c, ci| regs[b.out_reg + ci] = egraph.find(c);
                     }
                     var subst = try self.materializeSubst(allocator, regs);
                     errdefer subst.deinit(allocator);
@@ -641,6 +645,7 @@ pub fn CompiledProgram(comptime Language: type) type {
                 const lk = self.instructions[1].lookup;
                 const expected_id = const_cache[1];
                 const eclass = egraph.getClass(canon);
+                const check_idx = lk.target_reg - b.out_reg;
                 for (eclass.nodes.items) |*enode| {
                     if (limit) |lim| {
                         if (out_matches.items.len >= lim) return;
@@ -648,10 +653,12 @@ pub fn CompiledProgram(comptime Language: type) type {
                     if (lang_mod.opTag(Language, enode) != b.op_tag) continue;
                     if (!lang_mod.matchesNode(Language, b.node, enode.*)) continue;
                     const ch = enode.children();
-                    const check_idx = lk.target_reg - b.out_reg;
-                    if (egraph.find(ch[check_idx]) != expected_id) continue;
-                    for (ch, 0..) |c, ci| {
-                        regs[b.out_reg + ci] = egraph.find(c);
+                    const check_val = if (is_clean) ch[check_idx] else egraph.find(ch[check_idx]);
+                    if (check_val != expected_id) continue;
+                    if (is_clean) {
+                        for (ch, 0..) |c, ci| regs[b.out_reg + ci] = c;
+                    } else {
+                        for (ch, 0..) |c, ci| regs[b.out_reg + ci] = egraph.find(c);
                     }
                     var subst = try self.materializeSubst(allocator, regs);
                     errdefer subst.deinit(allocator);
@@ -675,8 +682,10 @@ pub fn CompiledProgram(comptime Language: type) type {
                     if (lang_mod.opTag(Language, en0) != b0.op_tag) continue;
                     if (!lang_mod.matchesNode(Language, b0.node, en0.*)) continue;
                     const ch0 = en0.children();
-                    for (ch0, 0..) |c, ci| {
-                        regs[b0.out_reg + ci] = egraph.find(c);
+                    if (is_clean) {
+                        for (ch0, 0..) |c, ci| regs[b0.out_reg + ci] = c;
+                    } else {
+                        for (ch0, 0..) |c, ci| regs[b0.out_reg + ci] = egraph.find(c);
                     }
                     const eclass1 = egraph.getClass(regs[b1.src_reg]);
                     for (eclass1.nodes.items) |*en1| {
@@ -686,8 +695,10 @@ pub fn CompiledProgram(comptime Language: type) type {
                         if (lang_mod.opTag(Language, en1) != b1.op_tag) continue;
                         if (!lang_mod.matchesNode(Language, b1.node, en1.*)) continue;
                         const ch1 = en1.children();
-                        for (ch1, 0..) |c, ci| {
-                            regs[b1.out_reg + ci] = egraph.find(c);
+                        if (is_clean) {
+                            for (ch1, 0..) |c, ci| regs[b1.out_reg + ci] = c;
+                        } else {
+                            for (ch1, 0..) |c, ci| regs[b1.out_reg + ci] = egraph.find(c);
                         }
                         var subst = try self.materializeSubst(allocator, regs);
                         errdefer subst.deinit(allocator);

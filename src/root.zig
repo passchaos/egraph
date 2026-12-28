@@ -66,6 +66,8 @@ pub const MeasuredCost = extract.MeasuredCost;
 pub const TreeExtractor = extract.TreeExtractor;
 pub const DagExtractorConfig = extract.DagExtractorConfig;
 pub const DagExtractor = extract.DagExtractor;
+pub const OptimalDagExtractorConfig = extract.OptimalDagExtractorConfig;
+pub const OptimalDagExtractor = extract.OptimalDagExtractor;
 
 test {
     _ = @import("tests.zig");

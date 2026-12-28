@@ -119,6 +119,17 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
             egraph: *EG,
             rules: []const RW,
         ) Allocator.Error!RunReport {
+            return self.runWithPool(egraph, rules, null);
+        }
+
+        /// Runs bounded equality saturation using an optional pre-warmed `ParallelPool`
+        /// (avoiding per-run thread creation latency in multi-pass compiler pipelines).
+        pub fn runWithPool(
+            self: Self,
+            egraph: *EG,
+            rules: []const RW,
+            external_pool: ?*ParallelPool,
+        ) Allocator.Error!RunReport {
             const allocator = egraph.allocator;
             const start_ts: ?std.Io.Timestamp = if (self.config.io) |io|
                 std.Io.Clock.awake.now(io)
@@ -196,12 +207,27 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
             defer delta_stamp.deinit(allocator);
             var delta_gen: u32 = 0;
 
-            // Opt-in reusable worker pool when `num_threads != 1` (0 = auto CPU count).
-            var pool: ?*ParallelPool = null;
-            if (self.config.num_threads != 1) {
-                pool = ParallelPool.init(allocator, self.config.num_threads) catch null;
+            // Opt-in reusable worker pool (`external_pool` avoids thread spawn cost completely!).
+            var owned_pool: ?*ParallelPool = null;
+            if (external_pool == null and self.config.num_threads != 1) {
+                owned_pool = ParallelPool.init(allocator, self.config.num_threads) catch null;
             }
-            defer if (pool) |p| p.deinit();
+            defer if (owned_pool) |p| p.deinit();
+            const pool: ?*ParallelPool = external_pool orelse owned_pool;
+
+            // Dedicated zero-contention thread-local ArenaAllocator per worker thread!
+            // Eliminates cross-thread allocator contention and steady-state mallocs during parallel search.
+            var worker_arenas: []std.heap.ArenaAllocator = &.{};
+            if (pool) |p| {
+                if (p.num_workers > 1) {
+                    worker_arenas = try allocator.alloc(std.heap.ArenaAllocator, p.num_workers);
+                    for (worker_arenas) |*wa| wa.* = std.heap.ArenaAllocator.init(allocator);
+                }
+            }
+            defer {
+                for (worker_arenas) |*wa| wa.deinit();
+                if (worker_arenas.len > 0) allocator.free(worker_arenas);
+            }
 
             const SearchTask = struct {
                 batch_idx: usize,
@@ -212,13 +238,17 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
                 err: ?Allocator.Error = null,
             };
             var search_tasks: std.ArrayList(SearchTask) = .empty;
-            defer {
-                for (search_tasks.items) |*t| {
-                    for (t.matches.items) |*m| m.deinit(allocator);
-                    t.matches.deinit(allocator);
-                }
-                search_tasks.deinit(allocator);
-            }
+            defer search_tasks.deinit(allocator);
+
+            const BatchSpan = struct {
+                rule_idx: usize = 0,
+                task_start: usize = 0,
+                task_end: usize = 0,
+                skipped: bool = false,
+            };
+            const par_spans = try allocator.alloc(BatchSpan, rules.len);
+            defer allocator.free(par_spans);
+
             var delta_pool: std.ArrayList(Id) = .empty;
             defer delta_pool.deinit(allocator);
             const DeltaSpan = struct { start: usize, len: usize };
@@ -286,17 +316,19 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
                 var rules_banned: usize = 0;
                 var iter_matches: usize = 0;
                 var batch_count: usize = 0;
+                var used_parallel_search = false;
 
                 // Phase 1: Compiled E-Machine Semi-Naive Search (read-only over current e-graph).
                 if (pool != null and pool.?.num_workers > 1 and rules.len > 0) {
+                    used_parallel_search = true;
                     const p = pool.?;
-                    for (search_tasks.items) |*t| {
-                        for (t.matches.items) |*m| m.deinit(allocator);
-                        t.matches.deinit(allocator);
-                    }
+                    // Reset thread-local arenas retaining capacity (0 frees, 0 mallocs after warmup!).
+                    for (worker_arenas) |*wa| _ = wa.reset(.retain_capacity);
                     search_tasks.clearRetainingCapacity();
                     delta_pool.clearRetainingCapacity();
                     task_delta_spans.clearRetainingCapacity();
+
+                    var total_cand_work: usize = 0;
 
                     for (rules, 0..) |*rule, r_idx| {
                         var search_limit: ?usize = null;
@@ -314,15 +346,11 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
 
                         rules_searched += 1;
                         const b_idx = batch_count;
-                        var batch = &batches[b_idx];
-                        for (batch.matches.items) |*m| m.deinit(allocator);
-                        batch.matches.clearRetainingCapacity();
-                        batch.rule_idx = r_idx;
-                        batch.hit_limit = false;
+                        const t_start = search_tasks.items.len;
                         batch_count += 1;
 
                         if (compiled[r_idx]) |*prog| {
-                            var op_slice: []const Id = if (prog.root_op_tag) |tag|
+                            const op_slice: []const Id = if (prog.root_op_tag) |tag|
                                 egraph.classesForOp(tag) orelse egraph.classIds()
                             else
                                 egraph.classIds();
@@ -331,7 +359,10 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
 
                             if (rule_states[r_idx].last_complete_epoch) |last_ep| {
                                 const raw_mod = egraph.modifiedSinceEpoch(last_ep);
-                                if (raw_mod.len == 0) continue;
+                                if (raw_mod.len == 0) {
+                                    par_spans[b_idx] = .{ .rule_idx = r_idx, .task_start = t_start, .task_end = t_start };
+                                    continue;
+                                }
                                 if (op_slice.len > 32) {
                                     const hops: u16 = if (rule.condition != null) prog.total_depth else prog.non_var_depth;
                                     const use_d = try collectDeltaCandidates(
@@ -355,11 +386,15 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
                             }
 
                             const cand_len = if (used_delta) d_span.len else op_slice.len;
-                            if (cand_len == 0) continue;
+                            if (cand_len == 0) {
+                                par_spans[b_idx] = .{ .rule_idx = r_idx, .task_start = t_start, .task_end = t_start };
+                                continue;
+                            }
+                            total_cand_work += cand_len;
 
-                            // Sub-partition large candidate class slices across workers for linear scaling!
-                            const num_chunks: usize = if (cand_len >= 512)
-                                @min(p.num_workers * 2, (cand_len + 255) / 256)
+                            // Shard candidate e-classes across workers for balanced multi-core E-Machine scaling!
+                            const num_chunks: usize = if (cand_len >= 128)
+                                @min(p.num_workers * 2, (cand_len + 63) / 64)
                             else
                                 1;
 
@@ -386,6 +421,7 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
                                 }
                             }
                         } else {
+                            total_cand_work += egraph.classCount();
                             try search_tasks.append(allocator, .{
                                 .batch_idx = b_idx,
                                 .rule_idx = r_idx,
@@ -394,6 +430,7 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
                             });
                             try task_delta_spans.append(allocator, null);
                         }
+                        par_spans[b_idx] = .{ .rule_idx = r_idx, .task_start = t_start, .task_end = search_tasks.items.len };
                     }
 
                     // Bind delta slices now that `delta_pool` will not reallocate.
@@ -405,25 +442,26 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
 
                     if (search_tasks.items.len > 0) {
                         const ParSearchCtx = struct {
-                            alloc: Allocator,
+                            arenas: []std.heap.ArenaAllocator,
                             eg: *const EG,
                             rules: []const RW,
                             compiled: []const ?Program,
                             tasks: []SearchTask,
                             next_task: std.atomic.Value(usize),
 
-                            fn runWorker(raw: *anyopaque, _: usize, _: usize) void {
+                            fn runWorker(raw: *anyopaque, worker_idx: usize, _: usize) void {
                                 const sc: *@This() = @ptrCast(@alignCast(raw));
+                                const local_alloc = sc.arenas[worker_idx].allocator();
                                 while (true) {
                                     const tid = sc.next_task.fetchAdd(1, .monotonic);
                                     if (tid >= sc.tasks.len) break;
                                     const task = &sc.tasks[tid];
                                     if (sc.compiled[task.rule_idx]) |*prog| {
-                                        prog.runOnClasses(sc.alloc, sc.eg, task.classes.?, &task.matches, task.limit) catch |e| {
+                                        prog.runOnClasses(local_alloc, sc.eg, task.classes.?, &task.matches, task.limit) catch |e| {
                                             task.err = e;
                                         };
                                     } else {
-                                        sc.rules[task.rule_idx].search(sc.alloc, sc.eg, &task.matches, task.limit) catch |e| {
+                                        sc.rules[task.rule_idx].search(local_alloc, sc.eg, &task.matches, task.limit) catch |e| {
                                             task.err = e;
                                         };
                                     }
@@ -432,47 +470,45 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
                         };
 
                         var pctx = ParSearchCtx{
-                            .alloc = allocator,
+                            .arenas = worker_arenas,
                             .eg = egraph,
                             .rules = rules,
                             .compiled = compiled,
                             .tasks = search_tasks.items,
                             .next_task = std.atomic.Value(usize).init(0),
                         };
-                        p.dispatch(&pctx, ParSearchCtx.runWorker);
 
-                        // Check errors and merge deterministically in exact task order!
+                        if (search_tasks.items.len >= 2 and total_cand_work >= 128) {
+                            p.dispatch(&pctx, ParSearchCtx.runWorker);
+                        } else {
+                            ParSearchCtx.runWorker(&pctx, 0, 1);
+                        }
+
                         for (search_tasks.items) |*t| {
                             if (t.err) |e| return e;
                         }
-                        for (search_tasks.items) |*t| {
-                            if (t.matches.items.len == 0) continue;
-                            var batch = &batches[t.batch_idx];
-                            if (batch.matches.items.len == 0) {
-                                std.mem.swap(std.ArrayList(Match), &batch.matches, &t.matches);
-                            } else {
-                                try batch.matches.appendSlice(allocator, t.matches.items);
-                                t.matches.clearRetainingCapacity();
-                            }
-                        }
                     }
 
-                    // Enforce scheduler limits deterministically across batches!
-                    for (batches[0..batch_count]) |*batch| {
-                        const r_idx = batch.rule_idx;
+                    // Enforce scheduler limits deterministically across rule spans (zero copy!).
+                    for (par_spans[0..batch_count]) |*sp| {
+                        const r_idx = sp.rule_idx;
+                        var rule_match_total: usize = 0;
+                        for (search_tasks.items[sp.task_start..sp.task_end]) |*t| {
+                            rule_match_total += t.matches.items.len;
+                        }
+
                         var truncated = false;
                         switch (self.config.scheduler) {
                             .simple => {},
                             .backoff => |cfg| {
                                 const lim = rule_states[r_idx].effectiveMatchLimit(cfg);
-                                if (batch.matches.items.len > lim) {
-                                    batch.hit_limit = true;
+                                if (rule_match_total > lim) {
+                                    sp.skipped = true;
                                     truncated = true;
                                     const ban_len = rule_states[r_idx].nextBanLength(cfg);
                                     rule_states[r_idx].banned_until = iter + ban_len;
                                     rule_states[r_idx].times_banned +|= 1;
-                                    for (batch.matches.items) |*m| m.deinit(allocator);
-                                    batch.matches.clearRetainingCapacity();
+                                    rule_match_total = 0;
                                 }
                             },
                         }
@@ -481,7 +517,7 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
                         } else {
                             rule_states[r_idx].last_complete_epoch = null;
                         }
-                        iter_matches += batch.matches.items.len;
+                        iter_matches += rule_match_total;
                     }
                 } else {
                     for (rules, 0..) |*rule, r_idx| {
@@ -575,21 +611,41 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
                     }
                 }
 
-                // Phase 2: Apply all matched rewrites.
+                // Phase 2: Deterministic single-threaded canonical Apply (zero copy on parallel path!).
                 var iter_merges: usize = 0;
                 var hit_node_limit = false;
-                for (batches[0..batch_count]) |*batch| {
-                    const rule = &rules[batch.rule_idx];
-                    for (batch.matches.items) |*m| {
-                        if (egraph.nodeCount() >= self.config.node_limit) {
-                            hit_node_limit = true;
-                            break;
+                if (used_parallel_search) {
+                    for (par_spans[0..batch_count]) |sp| {
+                        if (sp.skipped) continue;
+                        const rule = &rules[sp.rule_idx];
+                        for (search_tasks.items[sp.task_start..sp.task_end]) |*t| {
+                            for (t.matches.items) |*m| {
+                                if (egraph.nodeCount() >= self.config.node_limit) {
+                                    hit_node_limit = true;
+                                    break;
+                                }
+                                if (try rule.applyMatch(egraph, m)) {
+                                    iter_merges += 1;
+                                }
+                            }
+                            if (hit_node_limit) break;
                         }
-                        if (try rule.applyMatch(egraph, m)) {
-                            iter_merges += 1;
-                        }
+                        if (hit_node_limit) break;
                     }
-                    if (hit_node_limit) break;
+                } else {
+                    for (batches[0..batch_count]) |*batch| {
+                        const rule = &rules[batch.rule_idx];
+                        for (batch.matches.items) |*m| {
+                            if (egraph.nodeCount() >= self.config.node_limit) {
+                                hit_node_limit = true;
+                                break;
+                            }
+                            if (try rule.applyMatch(egraph, m)) {
+                                iter_merges += 1;
+                            }
+                        }
+                        if (hit_node_limit) break;
+                    }
                 }
 
                 // Phase 3: Rebuild congruence closure and analysis fixpoint.

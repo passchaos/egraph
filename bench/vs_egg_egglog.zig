@@ -382,9 +382,13 @@ pub fn main(init: std.process.Init) !void {
         const runs: usize = 50;
         var tree_ns: u64 = 0;
         var dag_ns: u64 = 0;
+        var opt_ns: u64 = 0;
         var last_nodes: usize = 0;
         var tree_cost: f64 = 0;
         var dag_cost: f64 = 0;
+        var opt_cost: f64 = 0;
+        var opt_exact: bool = false;
+        var opt_pruned: usize = 0;
 
         for (0..runs) |_| {
             const t0 = Io.Clock.awake.now(io);
@@ -439,16 +443,27 @@ pub fn main(init: std.process.Init) !void {
             defer dr.deinit(gpa);
             const t2 = Io.Clock.awake.now(io);
 
+            const oe = eg.OptimalDagExtractor(TensorNode, NoAnalysis, MeasuredCost(TensorNode)).init(gpa, &g, &measured, .{});
+            var or_res = try oe.extract(h);
+            defer or_res.deinit(gpa);
+            const t3 = Io.Clock.awake.now(io);
+
             tree_ns += elapsedNs(t0, t1);
             dag_ns += elapsedNs(t0, t1) + elapsedNs(t1, t2);
+            opt_ns += elapsedNs(t0, t1) + elapsedNs(t2, t3);
             last_nodes = rep.egraph_nodes;
             tree_cost = tr.cost;
             dag_cost = dr.cost;
+            opt_cost = or_res.cost;
+            opt_exact = or_res.is_exact;
+            opt_pruned = or_res.nodes_pruned;
         }
         const tree_ms = @as(f64, @floatFromInt(tree_ns)) / @as(f64, @floatFromInt(runs)) / 1e6;
         const dag_ms = @as(f64, @floatFromInt(dag_ns)) / @as(f64, @floatFromInt(runs)) / 1e6;
+        const opt_ms = @as(f64, @floatFromInt(opt_ns)) / @as(f64, @floatFromInt(runs)) / 1e6;
         try out.print("W2. 12-Layer ML Fusion + TreeExtract:    {d:8.3} ms  (nodes={}, tree_cost={d:.1})\n", .{ tree_ms, last_nodes, tree_cost });
         try out.print("W2b.12-Layer ML Fusion + DagExtract:     {d:8.3} ms  (nodes={}, dag_cost={d:.1})\n", .{ dag_ms, last_nodes, dag_cost });
+        try out.print("W2c.12-Layer ML + OptimalDagExtractor:   {d:8.3} ms  (cost={d:.1}, exact={}, pruned={})\n", .{ opt_ms, opt_cost, opt_exact, opt_pruned });
     }
 
     // -------------------------------------------------------------------------
@@ -757,6 +772,10 @@ pub fn main(init: std.process.Init) !void {
         };
 
         for ([_]usize{ 1, 4, 8 }) |nt| {
+            var pool: ?*eg.parallel.ParallelPool = null;
+            if (nt > 1) pool = try eg.parallel.ParallelPool.init(gpa, nt);
+            defer if (pool) |p| p.deinit();
+
             const runs: usize = 3;
             var total_ns: u64 = 0;
             var last_nodes: usize = 0;
@@ -782,7 +801,7 @@ pub fn main(init: std.process.Init) !void {
                     .scheduler = .simple,
                     .num_threads = nt,
                 });
-                var rep = try runner.run(&g, &rules);
+                var rep = try runner.runWithPool(&g, &rules, pool);
                 defer rep.deinit(gpa);
                 total_ns += elapsedNs(t0, Io.Clock.awake.now(io));
                 last_nodes = rep.egraph_nodes;
@@ -792,25 +811,43 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    // P1b: Multi-Rule Search-Heavy Algebra Forest (10 rules, 2,400+ classes, 1T vs 4T vs 8T)
+    // P1b: Deep Multi-Rule E-Machine Search + Saturation (10 rules on rich saturated e-graph, 1T vs 4T vs 8T)
     {
         const v0: Id = .fromIndex(0);
         const v1: Id = .fromIndex(1);
         const v2: Id = .fromIndex(2);
-        const rules = [_]Rewrite(Math, ConstantFold){
+        const v3: Id = .fromIndex(3);
+        const seed_rules = [_]Rewrite(Math, ConstantFold){
             Rewrite(Math, ConstantFold).init("add-comm", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .enode = .{ .add = .{ v0, v1 } } } }), Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .enode = .{ .add = .{ v1, v0 } } } })),
             Rewrite(Math, ConstantFold).init("mul-comm", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .enode = .{ .mul = .{ v0, v1 } } } }), Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .enode = .{ .mul = .{ v1, v0 } } } })),
             Rewrite(Math, ConstantFold).init("add-assoc", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .add = .{ v1, v2 } } }, .{ .enode = .{ .add = .{ v0, .fromIndex(3) } } } }), Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .add = .{ v0, v1 } } }, .{ .enode = .{ .add = .{ .fromIndex(3), v2 } } } })),
             Rewrite(Math, ConstantFold).init("mul-assoc", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .mul = .{ v1, v2 } } }, .{ .enode = .{ .mul = .{ v0, .fromIndex(3) } } } }), Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .mul = .{ v0, v1 } } }, .{ .enode = .{ .mul = .{ .fromIndex(3), v2 } } } })),
-            Rewrite(Math, ConstantFold).init("dist-mul-add", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .add = .{ v1, v2 } } }, .{ .enode = .{ .mul = .{ v0, .fromIndex(3) } } } }), Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .mul = .{ v0, v1 } } }, .{ .enode = .{ .mul = .{ v0, v2 } } }, .{ .enode = .{ .add = .{ .fromIndex(3), .fromIndex(4) } } } })),
-            Rewrite(Math, ConstantFold).init("factor-mul-add", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .mul = .{ v0, v1 } } }, .{ .enode = .{ .mul = .{ v0, v2 } } }, .{ .enode = .{ .add = .{ .fromIndex(3), .fromIndex(4) } } } }), Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .add = .{ v1, v2 } } }, .{ .enode = .{ .mul = .{ v0, .fromIndex(3) } } } })),
-            Rewrite(Math, ConstantFold).init("mul-div-assoc", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .mul = .{ v0, v1 } } }, .{ .enode = .{ .div = .{ .fromIndex(3), v2 } } } }), Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .div = .{ v1, v2 } } }, .{ .enode = .{ .mul = .{ v0, .fromIndex(3) } } } })),
-            Rewrite(Math, ConstantFold).init("mul-two-shl", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .enode = .{ .num = 2 } }, .{ .enode = .{ .mul = .{ v0, v1 } } } }), Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .enode = .{ .num = 1 } }, .{ .enode = .{ .shl = .{ v0, v1 } } } })),
-            Rewrite(Math, ConstantFold).init("mul-one", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .enode = .{ .num = 1 } }, .{ .enode = .{ .mul = .{ v0, v1 } } } }), Pattern(Math).fromSlice(&.{.{ .variable = .fromIndex(0) }})),
-            Rewrite(Math, ConstantFold).init("add-zero", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .enode = .{ .num = 0 } }, .{ .enode = .{ .add = .{ v0, v1 } } } }), Pattern(Math).fromSlice(&.{.{ .variable = .fromIndex(0) }})),
+        };
+        // Deep 3-level & non-linear patterns (search-dominated, realistic compiler fusion/CSE ruleset!)
+        const deep_rules = [_]Rewrite(Math, ConstantFold){
+            // ((?a + ?b) * ?c) + ((?a + ?b) * ?d) -> (?a + ?b) * (?c + ?d)
+            Rewrite(Math, ConstantFold).init("deep-factor-1", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .variable = .fromIndex(3) }, .{ .enode = .{ .add = .{ v0, v1 } } }, .{ .enode = .{ .mul = .{ .fromIndex(4), v2 } } }, .{ .enode = .{ .mul = .{ .fromIndex(4), v3 } } }, .{ .enode = .{ .add = .{ .fromIndex(5), .fromIndex(6) } } } }), Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .variable = .fromIndex(3) }, .{ .enode = .{ .add = .{ v0, v1 } } }, .{ .enode = .{ .add = .{ v2, v3 } } }, .{ .enode = .{ .mul = .{ .fromIndex(4), .fromIndex(5) } } } })),
+            // ((?a * ?b) + ?c) * ?d -> ((?a * ?b) * ?d) + (?c * ?d) (guarded by non-linear var ?a == ?d)
+            Rewrite(Math, ConstantFold).init("deep-dist-nl", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .mul = .{ v0, v1 } } }, .{ .enode = .{ .add = .{ .fromIndex(3), v2 } } }, .{ .enode = .{ .mul = .{ .fromIndex(4), v0 } } } }), Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .mul = .{ v0, v1 } } }, .{ .enode = .{ .mul = .{ .fromIndex(3), v0 } } }, .{ .enode = .{ .mul = .{ v2, v0 } } }, .{ .enode = .{ .add = .{ .fromIndex(4), .fromIndex(5) } } } })),
+            // ((?a + ?b) + ?c) - ?c -> ?a + ?b
+            Rewrite(Math, ConstantFold).init("deep-sub-cancel", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .add = .{ v0, v1 } } }, .{ .enode = .{ .add = .{ .fromIndex(3), v2 } } }, .{ .enode = .{ .sub = .{ .fromIndex(4), v2 } } } }), Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .enode = .{ .add = .{ v0, v1 } } } })),
+            // ((?a * ?b) * ?c) / ?c -> ?a * ?b
+            Rewrite(Math, ConstantFold).init("deep-div-cancel", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .mul = .{ v0, v1 } } }, .{ .enode = .{ .mul = .{ .fromIndex(3), v2 } } }, .{ .enode = .{ .div = .{ .fromIndex(4), v2 } } } }), Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .enode = .{ .mul = .{ v0, v1 } } } })),
+            // (?a * ?b) + (?a * ?b) -> (?a * ?b) << 1
+            Rewrite(Math, ConstantFold).init("deep-double-mul", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .enode = .{ .mul = .{ v0, v1 } } }, .{ .enode = .{ .add = .{ .fromIndex(2), .fromIndex(2) } } } }), Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .enode = .{ .num = 1 } }, .{ .enode = .{ .mul = .{ v0, v1 } } }, .{ .enode = .{ .shl = .{ .fromIndex(3), .fromIndex(2) } } } })),
+            // (?a + ?b) * (?c + ?d) where ?a == ?c
+            Rewrite(Math, ConstantFold).init("deep-poly-1", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .add = .{ v0, v1 } } }, .{ .enode = .{ .add = .{ v0, v2 } } }, .{ .enode = .{ .mul = .{ .fromIndex(3), .fromIndex(4) } } } }), Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .add = .{ v0, v1 } } }, .{ .enode = .{ .add = .{ v0, v2 } } }, .{ .enode = .{ .mul = .{ .fromIndex(4), .fromIndex(3) } } } })),
+            // ((?a + ?b) + (?b + ?c)) -> (?a + ?c) + (?b << 1)
+            Rewrite(Math, ConstantFold).init("deep-mid-dbl", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .add = .{ v0, v1 } } }, .{ .enode = .{ .add = .{ v1, v2 } } }, .{ .enode = .{ .add = .{ .fromIndex(3), .fromIndex(4) } } } }), Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .num = 1 } }, .{ .enode = .{ .add = .{ v0, v2 } } }, .{ .enode = .{ .shl = .{ v1, .fromIndex(3) } } }, .{ .enode = .{ .add = .{ .fromIndex(4), .fromIndex(5) } } } })),
+            // ((?a * ?b) + (?c * ?d)) where ?b == ?d
+            Rewrite(Math, ConstantFold).init("deep-factor-r", Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .mul = .{ v0, v1 } } }, .{ .enode = .{ .mul = .{ v2, v1 } } }, .{ .enode = .{ .add = .{ .fromIndex(3), .fromIndex(4) } } } }), Pattern(Math).fromSlice(&.{ .{ .variable = .fromIndex(0) }, .{ .variable = .fromIndex(1) }, .{ .variable = .fromIndex(2) }, .{ .enode = .{ .add = .{ v0, v2 } } }, .{ .enode = .{ .mul = .{ .fromIndex(3), v1 } } } })),
         };
 
         for ([_]usize{ 1, 4, 8 }) |nt| {
+            var pool: ?*eg.parallel.ParallelPool = null;
+            if (nt > 1) pool = try eg.parallel.ParallelPool.init(gpa, nt);
+            defer if (pool) |p| p.deinit();
+
             const runs: usize = 3;
             var total_ns: u64 = 0;
             var last_nodes: usize = 0;
@@ -821,33 +858,37 @@ pub fn main(init: std.process.Init) !void {
                 const x = try g.add(.{ .sym = 'x' });
                 const y = try g.add(.{ .sym = 'y' });
                 const z = try g.add(.{ .sym = 'z' });
-                const one = try g.add(.{ .num = 1 });
-                const two = try g.add(.{ .num = 2 });
-                for (0..400) |i| {
+                for (0..180) |i| {
                     const k = try g.add(.{ .num = @intCast(i + 3) });
                     const a = try g.add(.{ .add = .{ x, k } });
-                    const b = try g.add(.{ .mul = .{ a, y } });
-                    const c = try g.add(.{ .add = .{ b, z } });
-                    const d = try g.add(.{ .mul = .{ c, two } });
-                    const e = try g.add(.{ .div = .{ d, two } });
-                    _ = try g.add(.{ .mul = .{ e, one } });
+                    const b = try g.add(.{ .add = .{ a, y } });
+                    const c = try g.add(.{ .mul = .{ b, z } });
+                    const d = try g.add(.{ .mul = .{ c, x } });
+                    _ = try g.add(.{ .add = .{ d, c } });
                 }
+                // Pre-saturate with AC rules to create a rich multi-node e-graph (realistic compiler state!)
+                var seed_rep = try Runner(Math, ConstantFold).init(.{
+                    .iter_limit = 3,
+                    .node_limit = 40_000,
+                    .scheduler = .simple,
+                }).run(&g, &seed_rules);
+                seed_rep.deinit(gpa);
+
                 const t0 = Io.Clock.awake.now(io);
-                // Pre-saturate 2 iterations to build a rich e-graph, then benchmark deep multi-rule search+saturate!
                 const runner = Runner(Math, ConstantFold).init(.{
-                    .iter_limit = 5,
-                    .node_limit = 25_000,
-                    .scheduler = .{ .backoff = .{ .match_limit = 2_000, .ban_length = 4 } },
+                    .iter_limit = 1,
+                    .node_limit = 100_000,
+                    .scheduler = .simple,
                     .num_threads = nt,
                 });
-                var rep = try runner.run(&g, &rules);
+                var rep = try runner.runWithPool(&g, &deep_rules, pool);
                 defer rep.deinit(gpa);
                 total_ns += elapsedNs(t0, Io.Clock.awake.now(io));
                 last_nodes = rep.egraph_nodes;
                 last_matches = rep.total_matches;
             }
             const avg_ms = @as(f64, @floatFromInt(total_ns)) / @as(f64, @floatFromInt(runs)) / 1e6;
-            try out.print("P1b.Multi-Rule Forest Saturate ({}T):     {d:8.3} ms  (nodes={}, matches={})\n", .{ nt, avg_ms, last_nodes, last_matches });
+            try out.print("P1b.Deep 8-Rule E-Machine Sat ({}T):      {d:8.3} ms  (nodes={}, matches={})\n", .{ nt, avg_ms, last_nodes, last_matches });
         }
     }
 

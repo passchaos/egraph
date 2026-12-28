@@ -238,7 +238,7 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
 
         pub fn deinit(self: *Self) void {
             if (comptime lang_mod.hasCustomDeinit(Language)) {
-                for (self.hashcons.meta, 0..) |m, idx| {
+                for (self.hashcons.meta[0..self.hashcons.cap], 0..) |m, idx| {
                     if (m >= 0x80) {
                         lang_mod.deinitNode(Language, &self.hashcons.keys[idx], self.allocator);
                     }
@@ -686,14 +686,13 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
                 },
             };
 
-            const hc_cap = self.hashcons.meta.len;
             const need_grow = self.class_ids.items.len == self.class_ids.capacity or
                 self.class_values.items.len == self.class_values.capacity or
                 (self.has_unions and (self.class_slots.items.len == self.class_slots.capacity or
                     self.unionfind.parents.items.len == self.unionfind.parents.capacity)) or
                 self.parent_pool.items.len + unique_children_count > self.parent_pool.capacity or
                 (self.slab_len >> slab_shift) >= self.node_slabs.items.len or
-                hc_cap == 0 or (self.hashcons.len + self.hashcons.tombstones + 1) * 10 >= hc_cap * 7;
+                self.hashcons.needsGrow();
 
             const grew_hc: bool = if (need_grow)
                 try self.reserveAddBuffers(unique_children_count)

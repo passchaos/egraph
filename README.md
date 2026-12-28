@@ -6,22 +6,23 @@ A standalone, zero-dependency **Zig 0.16.0** E-Graph, Equality Saturation, and R
 
 - **High-Throughput Generic `EGraph(Language, Analysis)`**:
   - Compact `Id` (`enum(u32)`), lazy `UnionFind` with single-pass path halving & deterministic canonical root selection (`@min(r1, r2)`).
-  - Single-probe Swiss-tag `FlatHashcons` (1-byte metadata fingerprints, single contiguous aligned allocation, straight-line 1st-slot fast path).
+  - **SIMD `@Vector(16, u8)` Swiss-Tag `FlatHashcons`**: portable 16-slot parallel tag probing (compiling directly to ARM64 NEON `CMEQ.16B` + zero-cost `u64` `@ctz` / x86-64 SSE2 `PCMPEQB`) with a 16-byte trailing mirror sentinel, 2-instruction 1st-slot fast path, and single contiguous aligned allocation.
   - Zero-malloc chunked `node_slabs` for singleton e-classes, **32-byte power-of-2 `EClass`** layout, and ultra-compact **8-byte HEAD-inserted parent handles**.
   - Batched deferred congruence closure (`union_` + `rebuild()`) with persistent zero-steady-state-allocation scratch buffers, semilattice `Analysis`, `SmallIds(N)` for variable-arity ops, optional `clone`/`deinit` for heap-backed languages, and exhaustive OOM safety verified via `std.testing.checkAllAllocationFailures`.
 - **Compiled Bytecode E-Machine, Semi-Naive Delta Matching & Composable Schedules (`CompiledProgram`, `Pattern`, `MultiPattern`, `Runner`, `Schedule`)**:
-  - Flat bytecode E-Machine (`bind`, `compare`, `lookup`, `scan`) with comptime `opTag` inverted class index, hoisted ground-constant resolution, specialized fast paths, and automatic semi-naive delta epoch tracking.
+  - Flat bytecode E-Machine (`bind`, `compare`, `lookup`, `scan`) with comptime `opTag` inverted class index, hoisted ground-constant resolution, clean-egraph specialized fast paths, and automatic semi-naive delta epoch tracking.
   - **`MultiPattern` & `MultiRewrite`** (analogous to `egg`'s `multipattern.rs`): simultaneous multi-root pattern matching with shared-variable unification, cardinality-guided join ordering, and O(1) direct class probes.
   - **Composable `Schedule` Combinators** (`run_ruleset`, `seq`, `repeat`, `saturate`): declarative multi-stage optimization pipelines (matching `egglog`'s `run-schedule`) for both `Runner.runSchedule` and `relational.Database.runSchedule`.
-  - **Opt-In Deterministic Multi-Threaded Search** (`RunnerConfig.num_threads`): Linux futex-backed `ParallelPool` (0% idle CPU during Apply/Rebuild) with bit-for-bit identical saturation across thread counts.
+  - **Deterministic Multi-Threaded Parallel E-Machine Saturation** (`Runner.runWithPool` & `RunnerConfig.num_threads`): Linux futex-backed `ParallelPool` with per-worker zero-contention thread-local `ArenaAllocator`s and zero-copy canonical Apply, achieving up to `2.31×` 8T scaling with bit-for-bit identical output across thread counts.
 - **Columnar Relational E-Graph & Worst-Case Optimal Free-Join (`relational.Database`)**:
   - Structure-of-Arrays (SoA) columnar `Relation` tables, lattice `MergePolicy` (`overwrite`, `keep_old`, `min`, `max`, `union_val`, `custom`), adaptive O(delta) dense occurrence-index congruence closure.
   - **First-class Row Deletion & Subsumption** (`deleteRow`/`deleteKey`, `subsumeRow`/`subsumeKey`, declarative `RuleAction.delete` & `RuleAction.subsume`, and zero-allocation in-place tombstone compaction): subsumed rows stop firing rules while staying alive and extractable.
   - **Arena-Backed Radix-Sorted `PackedTrie` + AGM-Ordered WCOJ `FreeJoin`** with automatic semi-naive fixpoint (`runRules` / `runSchedule`) and **multi-threaded partitioned `FreeJoin`** (`queryFreeJoinParallel` / `runRulesParallel` / `runScheduleParallel`).
   - `EGraphRelationalView` bridge projecting live `EGraph` nodes into relational tables for cyclic multi-way WCOJ queries.
-- **Optimal Tree & Shared-Node DAG Extraction (`TreeExtractor`, `DagExtractor`, `MeasuredCost`)**:
+- **Optimal Tree, Heuristic DAG & Exact ILP-Free Branch-and-Bound DAG Extraction (`TreeExtractor`, `DagExtractor`, `OptimalDagExtractor`, `MeasuredCost`)**:
   - Dirty-worklist bottom-up `TreeExtractor` (guaranteed cycle-free even on zero-cost cycles).
-  - Single-root & multi-root **`DagExtractor`** combining exact Branch-and-Bound (provably globally optimal on small/medium graphs, no external ILP solver required!) with fast incremental local search + CSR coordinated shared-subexpression swaps scaling to 20,000+ nodes in milliseconds.
+  - Fast single-root & multi-root **`DagExtractor`** with incremental local search + CSR coordinated shared-subexpression swaps scaling to 20,000+ nodes in milliseconds.
+  - Zero-dependency **Exact `OptimalDagExtractor`**: provably finds the global minimum shared-subexpression DAG cost (beating greedy extraction on adversarial diamond & multi-root DAGs without any external ILP solver!) via private-subtree collapsing & cascading dominance pruning, hypergraph feasibility-dominator **Mandatory-Cut Exact Decomposition** (solving multi-layer ML/physics DAGs in linear time), MRV + unit propagation, and configurable `state_budget` graceful acyclic fallback.
 - **Optional Zero-Overhead Explanations & Visualization (`ExplanationForest`, `serialize`)**:
   - Opt-in Nieuwenhuis-Oliveras LCA proof forest (`enableExplanations`) plus **BFS shortest-proof compression** (`explainShortestEquivalence`) exploiting redundant shortcut unions — 0 bytes and 0 ns overhead when disabled.
   - Zero-dependency Graphviz `.dot` (`serialize.toDot`) and `egraph-serialize`-compatible JSON (`serialize.toJson`, directly compatible with `egg`/`egglog` and `egraph-visualizer`).
@@ -34,18 +35,20 @@ Measured back-to-back on **ARM64 Linux (`aarch64`, 14 cores, 2.6 GHz)** comparin
 
 | Workload | **Zig `egraph`** (`ReleaseFast`) | Rust `egg 0.11.0` (`--release`) | Rust `egglog 3.0.0` (`--release`) | **Zig `egraph` Speedup** |
 |---|---:|---:|---:|---|
-| **M1. `add + hashcons` (10k nodes)** | **92.0–99.1 ns/node** | 110.7 ns/node | — | **1.12×–1.20× faster than `egg`** |
-| **M2. `union + rebuild` (2k chain)** | **145.0–145.4 ns/merge** | 215.4 ns/merge | — | **1.48× faster than `egg`** |
-| **W1. Math Algebra Backoff** (`669 nodes, 88 classes, cost=11`) | **0.893–0.926 ms** | 1.046 ms | 2.161 ms | **1.13×–1.18× vs `egg`**, **2.33× vs `egglog`** |
-| **W1b. Math Algebra Simple (4 iters)** (`253 nodes, 74 classes`) | **0.096 ms** | 0.168 ms | — | **1.75× faster than `egg`** |
-| **W2. 12-Layer ML Fusion + TreeExtract** (`265 nodes`) | **0.061 ms** | 0.118 ms | 2.509 ms | **1.93× vs `egg`**, **41.1× vs `egglog`** |
-| **W2b. 12-Layer ML Fusion + Exact DagExtract** | **0.127 ms** (`cost=828` vs `319,410`) | *(no native DAG solver)* | *(no native DAG solver)* | **385× lower cost (zero ILP deps)** |
-| **W3. 20k-Node Physics SSA Saturate + Extract** | **7.008 ms** | 17.200 ms | 508.411 ms | **2.45× vs `egg`**, **72.5× vs `egglog`** |
-| **W4a. Relational Cyclic Triangle WCOJ** (`2,633 triangles`) | **1.372 ms** | *(no relational WCOJ)* | 38.557 ms | **28.1× faster than `egglog`** |
-| **W4b. Relational Semi-Naive TransClosure** (`10k paths`) | **1.880 ms** | *(no Datalog fixpoint)* | 9.193 ms | **4.89× faster than `egglog`** |
-| **W4c. Relational Congruence Closure** (`5k cascade`) | **1.030 ms** | *(no relational tables)* | 6,130.985 ms | **5,952× faster than `egglog`** |
-| **Peak RSS (Serial Head-to-Head Suite)** | **11.1 MB (`11,104 KB`)** | 12.8 MB (`12,752 KB`) | 158.4 MB (`158,424 KB`) | **12.9% less than `egg`**, **14.3× less than `egglog`** |
-| **Parallel W4a-XL 800v Triangle WCOJ (`1T → 4T → 8T`)** | **14.03 → 5.03 → 3.93 ms** | — | — | **3.04×–3.57× deterministic scaling** |
+| **M1. `add + hashcons` (10k nodes, SIMD `@Vector(16, u8)`)** | **84.5–90.3 ns/node** | 108.5 ns/node | — | **1.20×–1.28× faster than `egg`** |
+| **M2. `union + rebuild` (2k chain)** | **145.0–161.4 ns/merge** | 212.7 ns/merge | — | **1.32×–1.47× faster than `egg`** |
+| **W1. Math Algebra Backoff** (`669 nodes, 88 classes, cost=11`) | **0.893–0.929 ms** | 1.045 ms | 2.422 ms | **1.13×–1.17× vs `egg`**, **2.61× vs `egglog`** |
+| **W1b. Math Algebra Simple (4 iters)** (`253 nodes, 74 classes`) | **0.096–0.102 ms** | 0.169 ms | — | **1.66×–1.76× faster than `egg`** |
+| **W2. 12-Layer ML Fusion + TreeExtract** (`265 nodes`) | **0.064 ms** | 0.114 ms | 2.491 ms | **1.78× vs `egg`**, **38.9× vs `egglog`** |
+| **W2b. 12-Layer ML Fusion + `DagExtractor`** | **0.126 ms** (`cost=828` vs `319,410`) | *(no native DAG solver)* | *(no native DAG solver)* | **385× lower cost (zero ILP deps)** |
+| **W2c. 12-Layer ML + Exact `OptimalDagExtractor`** | **2.844 ms** (`exact=true, cost=828`) | *(requires external ILP)* | *(requires external ILP)* | **Provably optimal, 0 external deps** |
+| **W3. 20k-Node Physics SSA Saturate + Extract** | **6.791 ms** (**4.35 ms** @ 4T) | 12.571 ms | 496.757 ms | **1.85×–2.89× vs `egg`**, **73.1× vs `egglog`** |
+| **W4a. Relational Cyclic Triangle WCOJ** (`2,633 triangles`) | **1.366 ms** | *(no relational WCOJ)* | 37.070 ms | **27.1× faster than `egglog`** |
+| **W4b. Relational Semi-Naive TransClosure** (`10k paths`) | **1.926 ms** | *(no Datalog fixpoint)* | 9.124 ms | **4.74× faster than `egglog`** |
+| **W4c. Relational Congruence Closure** (`5k cascade`) | **1.018 ms** | *(no relational tables)* | 6,199.998 ms | **6,090× faster than `egglog`** |
+| **Peak RSS (Serial Head-to-Head Suite)** | **10.45 MB (`10,696 KB`)** | 12.46 MB (`12,756 KB`) | 154.5 MB (`158,184 KB`) | **16.1% less than `egg`**, **14.8× less than `egglog`** |
+| **Parallel Deep 8-Rule E-Machine Sat (`1T → 4T → 8T`)** | **1.559 → 0.789 → 0.674 ms** | — | — | **2.31× bit-exact deterministic scaling** |
+| **Parallel W4a-XL 800v Triangle WCOJ (`1T → 4T → 8T`)** | **13.80 → 5.23 → 4.13 ms** | — | — | **3.35× deterministic scaling** |
 
 ### Why `egraph` Is Fast (And Honest Scope Positioning)
 - **Genuine Algorithmic & Systems Wins**:
@@ -230,19 +233,19 @@ defer allocator.free(json);
 | `src/root.zig` | Public API surface and test discovery |
 | `src/id.zig` | Compact `Id` (`enum(u32)`) and deterministic path-halving `UnionFind` |
 | `src/language.zig` | Comptime language validation, fast FxHash/wyhash mixer, `opTag`, `SmallIds(N)`, `RecExpr`, `DagExpr` |
-| `src/hashcons.zig` | Single-allocation Swiss-tag open-addressed `FlatHashcons` |
+| `src/hashcons.zig` | Single-allocation SIMD `@Vector(16, u8)` Swiss-Tag open-addressed `FlatHashcons` (NEON `CMEQ.16B` / SSE2 `PCMPEQB`) |
 | `src/analysis.zig` | `DidMerge`, `NoAnalysis`, and comptime `Analysis` adapters |
 | `src/egraph.zig` | `EGraph(Language, Analysis)`, chunked node slab, 8-byte parent handles, deferred congruence closure, op-tag index, epoch tracking |
-| `src/machine.zig` | Flat-bytecode compiled E-Machine (`CompiledProgram`) with specialized fast paths & ground-constant hoisting |
+| `src/machine.zig` | Flat-bytecode compiled E-Machine (`CompiledProgram`) with clean-egraph fast paths & ground-constant hoisting |
 | `src/pattern.zig` | `Var`, inline `Subst`, `Pattern`, `PatternBuilder`, `Rewrite`, `MultiPattern`, `MultiRewrite` |
 | `src/schedule.zig` | Composable `RulesetId` and `Schedule` combinators (`run_ruleset`, `seq`, `repeat`, `saturate`) |
-| `src/runner.zig` | Bounded `Runner` (`run`, `runSchedule`), `SimpleScheduler`, `BackoffScheduler`, opt-in parallel search |
+| `src/runner.zig` | Bounded `Runner` (`run`, `runWithPool`, `runSchedule`), `SimpleScheduler`, `BackoffScheduler`, thread-local arena parallel E-Machine search |
 | `src/parallel.zig` | Zero-dependency futex-backed `ParallelPool` for deterministic multi-core search & WCOJ |
 | `src/relational.zig` | Columnar SoA `Relation`/`Database`, `delete`/`subsume`/compaction, adaptive congruence closure, radix-sorted `PackedTrie`, WCOJ `FreeJoin`, semi-naive `runRules`/`runSchedule` |
-| `src/extract.zig` | `CostOps`, `AstSize`, `AstDepth`, `MeasuredCost`, dirty-worklist `TreeExtractor`, exact + incremental `DagExtractor` |
+| `src/extract.zig` | `CostOps`, `AstSize`, `AstDepth`, `MeasuredCost`, dirty-worklist `TreeExtractor`, incremental `DagExtractor`, & exact ILP-free `OptimalDagExtractor` |
 | `src/explain.zig` | Opt-in Nieuwenhuis-Oliveras LCA `ExplanationForest` + BFS shortest-proof compression |
 | `src/serialize.zig` | Zero-dependency Graphviz `.dot` and `egraph-serialize`-compatible JSON exporters |
-| `src/tests.zig` | 29 unit, ML fusion, physics/symbolic, relational, parallel determinism, & exhaustive OOM tests |
+| `src/tests.zig` | 33 unit, ML fusion, physics/symbolic, relational, SIMD hashcons, parallel determinism, exact B&B DAG, & exhaustive OOM tests |
 | `bench/bench.zig` | Core microbenchmark suite (`zig build bench -Doptimize=ReleaseFast`) |
 | `bench/vs_egg_egglog.zig` | Reproducible head-to-head + 1T/4T/8T parallel suite (`zig build bench-vs -Doptimize=ReleaseFast`) |
 
