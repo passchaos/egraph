@@ -57,6 +57,10 @@ pub const buildDagProofCert = proof_cert.buildDagProofCert;
 pub const saveProofCert = proof_cert.saveProofCert;
 pub const loadProofCert = proof_cert.loadProofCert;
 pub const formatProofSExpr = proof_cert.formatProofSExpr;
+pub const ProofDagBuilder = proof_cert.ProofDagBuilder;
+pub const ExprTermNode = proof_cert.ExprTermNode;
+pub const buildAcCanonProofCert = proof_cert.buildAcCanonProofCert;
+pub const buildAlphaEquivProofCert = proof_cert.buildAlphaEquivProofCert;
 pub const VerifierRuleSpec = proof_verifier.VerifierRuleSpec;
 pub const verifyCert = proof_verifier.verifyCert;
 pub const verifyProofBytes = proof_verifier.verifyProofBytes;
@@ -71,6 +75,8 @@ pub const intersectSortedSimd = free_join.intersectSortedSimd;
 pub const intersectSortedSimdAlloc = free_join.intersectSortedSimdAlloc;
 pub const intersectPairSimd = free_join.intersectPairSimd;
 pub const sortedFindSimd = free_join.sortedFindSimd;
+pub const PlanSummary = free_join.PlanSummary;
+pub const planQueryOrder = free_join.planQueryOrder;
 pub const slotted_relational = @import("slotted_relational.zig");
 pub const SlottedRelationalView = slotted_relational.SlottedRelationalView;
 pub const dsl = @import("cli_dsl.zig");
@@ -213,4 +219,5 @@ test {
     _ = @import("tests_ac.zig");
     _ = @import("tests_g16.zig");
     _ = @import("tests_g17.zig");
+    _ = @import("tests_g18.zig");
 }

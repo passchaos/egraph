@@ -18,7 +18,9 @@ const explain_mod = @import("explain.zig");
 const DynNode = @import("cli_dsl.zig").DynNode;
 
 pub const magic: [8]u8 = "EGPRF01\x00".*;
+pub const magic_v2: [8]u8 = "EGPRF02\x00".*;
 pub const format_version: u32 = 1;
+pub const format_version_v2: u32 = 2;
 
 pub const CertError = error{
     NotEquivalent,
@@ -45,6 +47,12 @@ pub const CertStepKind = enum(u8) {
     symm = 3,
     trans = 4,
     cong = 5,
+    /// EGPRF02: Associative-Commutative flattening/permutation (+ optional identity strip).
+    /// `arg0` = AC op id, `arg1` = identity term idx (or `maxInt(u32)` if none).
+    ac_canon = 6,
+    /// EGPRF02: Capture-avoiding alpha-equivalence over bound slot/variable names.
+    /// `arg0` = binder op id, `arg1` = variable-reference op id.
+    alpha_eq = 7,
 };
 
 pub const CertStep = struct {
@@ -69,6 +77,8 @@ pub const DagProofCert = struct {
     root_step: u32,
     lhs_term: u32,
     rhs_term: u32,
+    /// `1` for `EGPRF01`, `2` for `EGPRF02` (AC + alpha-equiv steps).
+    version: u32 = format_version,
     /// Count of deduplicated sub-proof cache hits during congruence DAG construction.
     reused_subproofs: usize = 0,
 
@@ -453,8 +463,15 @@ pub fn saveProofCert(allocator: Allocator, cert: *const DagProofCert) Allocator.
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
 
-    try buf.appendSlice(allocator, &magic);
-    try appendInt(u32, &buf, allocator, format_version);
+    var ver = cert.version;
+    for (cert.steps) |s| {
+        if (s.kind == .ac_canon or s.kind == .alpha_eq) {
+            ver = format_version_v2;
+            break;
+        }
+    }
+    try buf.appendSlice(allocator, if (ver >= format_version_v2) &magic_v2 else &magic);
+    try appendInt(u32, &buf, allocator, ver);
     try appendInt(u32, &buf, allocator, @intCast(cert.rule_names.len));
     try appendInt(u32, &buf, allocator, @intCast(cert.terms.len));
     try appendInt(u32, &buf, allocator, @intCast(cert.term_children.len));
@@ -492,7 +509,9 @@ pub fn saveProofCert(allocator: Allocator, cert: *const DagProofCert) Allocator.
 
 pub fn loadProofCert(allocator: Allocator, bytes: []const u8) CertError!DagProofCert {
     if (bytes.len < 8 + 36 + Sha256.digest_length) return error.Truncated;
-    if (!std.mem.eql(u8, bytes[0..8], &magic)) return error.InvalidMagic;
+    const is_v1 = std.mem.eql(u8, bytes[0..8], &magic);
+    const is_v2 = std.mem.eql(u8, bytes[0..8], &magic_v2);
+    if (!is_v1 and !is_v2) return error.InvalidMagic;
 
     const payload_len = bytes.len - Sha256.digest_length;
     var expected: [Sha256.digest_length]u8 = undefined;
@@ -504,7 +523,7 @@ pub fn loadProofCert(allocator: Allocator, bytes: []const u8) CertError!DagProof
     const body = bytes[0..payload_len];
     var pos: usize = 8;
     const ver = try readInt(u32, body, &pos);
-    if (ver != format_version) return error.UnsupportedVersion;
+    if ((is_v1 and ver != format_version) or (is_v2 and ver != format_version_v2)) return error.UnsupportedVersion;
     const n_rules = try readInt(u32, body, &pos);
     const n_terms = try readInt(u32, body, &pos);
     const n_tc = try readInt(u32, body, &pos);
@@ -552,7 +571,8 @@ pub fn loadProofCert(allocator: Allocator, bytes: []const u8) CertError!DagProof
         if (pos + 1 > body.len) return error.Truncated;
         const raw_kind = body[pos];
         pos += 1;
-        if (raw_kind > @intFromEnum(CertStepKind.cong)) return error.MalformedCertificate;
+        const max_kind: u8 = if (ver >= format_version_v2) @intFromEnum(CertStepKind.alpha_eq) else @intFromEnum(CertStepKind.cong);
+        if (raw_kind > max_kind) return error.MalformedCertificate;
         const lhs = try readInt(u32, body, &pos);
         const rhs = try readInt(u32, body, &pos);
         const arg0 = try readInt(u32, body, &pos);
@@ -575,6 +595,7 @@ pub fn loadProofCert(allocator: Allocator, bytes: []const u8) CertError!DagProof
         .root_step = root_step,
         .lhs_term = lhs_term,
         .rhs_term = rhs_term,
+        .version = ver,
     };
 }
 
@@ -589,7 +610,7 @@ pub fn formatProofSExpr(
 ) Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    try out.appendSlice(allocator, "(proof ; EGPRF01\n");
+    try out.appendSlice(allocator, if (cert.version >= format_version_v2) "(proof ; EGPRF02\n" else "(proof ; EGPRF01\n");
     for (cert.terms, 0..) |t, ti| {
         try out.print(allocator, "  (term t{} (", .{ti});
         if (t.op < op_names.len) {
@@ -626,9 +647,288 @@ pub fn formatProofSExpr(
                 }
                 try out.append(allocator, ')');
             },
+            .ac_canon => {
+                if (s.arg1 == std.math.maxInt(u32)) {
+                    try out.print(allocator, ":rule ac-canon :args (op{})", .{s.arg0});
+                } else {
+                    try out.print(allocator, ":rule ac-canon :args (op{} :id t{})", .{ s.arg0, s.arg1 });
+                }
+            },
+            .alpha_eq => try out.print(allocator, ":rule alpha-eq :args (op{} op{})", .{ s.arg0, s.arg1 }),
         }
         try out.appendSlice(allocator, ")\n");
     }
     try out.print(allocator, "  (qed s{} (= t{} t{}))\n)\n", .{ cert.root_step, cert.lhs_term, cert.rhs_term });
     return out.toOwnedSlice(allocator);
+}
+
+// ============================================================================
+// G18: Reusable EGPRF01/EGPRF02 Proof DAG Builder (AcEGraph & SlottedEGraph)
+// ============================================================================
+
+/// Generic OOM-safe builder for congruence-compressed `EGPRF01`/`EGPRF02` DAG proof
+/// certificates, including `.ac_canon` (AC flattening/permutation + identity strip)
+/// and `.alpha_eq` (capture-avoiding alpha-equivalence) steps.
+pub const ProofDagBuilder = struct {
+    allocator: Allocator,
+    rule_names: std.ArrayList([]u8) = .empty,
+    rule_map: std.StringHashMapUnmanaged(u32) = .empty,
+    terms: std.ArrayList(CertTerm) = .empty,
+    term_children: std.ArrayList(u32) = .empty,
+    term_dedup: std.HashMapUnmanaged(TKey, u32, TKeyCtx, 80) = .empty,
+    steps: std.ArrayList(CertStep) = .empty,
+    step_children: std.ArrayList(u32) = .empty,
+    uses_v2: bool = false,
+
+    const TKey = struct { op: u16, payload: i64, child_start: u32, child_len: u16 };
+    const TKeyCtx = struct {
+        pool: *const std.ArrayList(u32),
+        pub fn hash(ctx: @This(), k: TKey) u64 {
+            var h = std.hash.Wyhash.init(0x9e3779b97f4a7c15);
+            h.update(std.mem.asBytes(&k.op));
+            h.update(std.mem.asBytes(&k.payload));
+            h.update(std.mem.sliceAsBytes(ctx.pool.items[k.child_start .. k.child_start + k.child_len]));
+            return h.final();
+        }
+        pub fn eql(ctx: @This(), a: TKey, b: TKey) bool {
+            if (a.op != b.op or a.payload != b.payload or a.child_len != b.child_len) return false;
+            return std.mem.eql(u32, ctx.pool.items[a.child_start .. a.child_start + a.child_len], ctx.pool.items[b.child_start .. b.child_start + b.child_len]);
+        }
+    };
+
+    pub fn init(allocator: Allocator) ProofDagBuilder {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *ProofDagBuilder) void {
+        for (self.rule_names.items) |rn| self.allocator.free(rn);
+        self.rule_names.deinit(self.allocator);
+        self.rule_map.deinit(self.allocator);
+        self.terms.deinit(self.allocator);
+        self.term_children.deinit(self.allocator);
+        self.term_dedup.deinit(self.allocator);
+        self.steps.deinit(self.allocator);
+        self.step_children.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    pub fn internRule(self: *ProofDagBuilder, name: []const u8) Allocator.Error!u32 {
+        if (self.rule_map.get(name)) |idx| return idx;
+        const dup = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(dup);
+        const idx: u32 = @intCast(self.rule_names.items.len);
+        try self.rule_names.append(self.allocator, dup);
+        errdefer _ = self.rule_names.pop();
+        try self.rule_map.put(self.allocator, dup, idx);
+        return idx;
+    }
+
+    pub fn addTerm(self: *ProofDagBuilder, op: u16, payload: i64, children: []const u32) Allocator.Error!u32 {
+        const c_start: u32 = @intCast(self.term_children.items.len);
+        try self.term_children.appendSlice(self.allocator, children);
+        const key = TKey{ .op = op, .payload = payload, .child_start = c_start, .child_len = @intCast(children.len) };
+        const ctx = TKeyCtx{ .pool = &self.term_children };
+        if (self.term_dedup.getContext(key, ctx)) |existing| {
+            self.term_children.shrinkRetainingCapacity(c_start);
+            return existing;
+        }
+        const tid: u32 = @intCast(self.terms.items.len);
+        try self.terms.append(self.allocator, .{
+            .op = op,
+            .payload = payload,
+            .child_start = c_start,
+            .child_len = @intCast(children.len),
+        });
+        try self.term_dedup.putContext(self.allocator, key, tid, ctx);
+        return tid;
+    }
+
+    fn emitStep(self: *ProofDagBuilder, s: CertStep) Allocator.Error!u32 {
+        const idx: u32 = @intCast(self.steps.items.len);
+        try self.steps.append(self.allocator, s);
+        return idx;
+    }
+
+    pub fn addRefl(self: *ProofDagBuilder, term: u32) Allocator.Error!u32 {
+        return self.emitStep(.{ .kind = .refl, .lhs = term, .rhs = term });
+    }
+
+    pub fn addRule(self: *ProofDagBuilder, name: []const u8, lhs: u32, rhs: u32, reversed: bool) Allocator.Error!u32 {
+        const rid = try self.internRule(name);
+        return self.emitStep(.{ .kind = .rule, .lhs = lhs, .rhs = rhs, .arg0 = rid, .arg1 = if (reversed) 1 else 0 });
+    }
+
+    pub fn addExternal(self: *ProofDagBuilder, lhs: u32, rhs: u32) Allocator.Error!u32 {
+        return self.emitStep(.{ .kind = .external, .lhs = lhs, .rhs = rhs });
+    }
+
+    pub fn addSymm(self: *ProofDagBuilder, step_idx: u32) Allocator.Error!u32 {
+        const sub = self.steps.items[step_idx];
+        return self.emitStep(.{ .kind = .symm, .lhs = sub.rhs, .rhs = sub.lhs, .arg0 = step_idx });
+    }
+
+    pub fn addTrans(self: *ProofDagBuilder, s0: u32, s1: u32) Allocator.Error!u32 {
+        return self.emitStep(.{
+            .kind = .trans,
+            .lhs = self.steps.items[s0].lhs,
+            .rhs = self.steps.items[s1].rhs,
+            .arg0 = s0,
+            .arg1 = s1,
+        });
+    }
+
+    pub fn addCong(self: *ProofDagBuilder, lhs: u32, rhs: u32, child_steps: []const u32) Allocator.Error!u32 {
+        const start: u32 = @intCast(self.step_children.items.len);
+        try self.step_children.appendSlice(self.allocator, child_steps);
+        return self.emitStep(.{
+            .kind = .cong,
+            .lhs = lhs,
+            .rhs = rhs,
+            .arg0 = start,
+            .arg1 = @intCast(child_steps.len),
+        });
+    }
+
+    pub fn addAcCanon(self: *ProofDagBuilder, lhs: u32, rhs: u32, ac_op: u16, identity_term: ?u32) Allocator.Error!u32 {
+        self.uses_v2 = true;
+        return self.emitStep(.{
+            .kind = .ac_canon,
+            .lhs = lhs,
+            .rhs = rhs,
+            .arg0 = ac_op,
+            .arg1 = identity_term orelse std.math.maxInt(u32),
+        });
+    }
+
+    pub fn addAlphaEq(self: *ProofDagBuilder, lhs: u32, rhs: u32, binder_op: u16, var_op: u16) Allocator.Error!u32 {
+        self.uses_v2 = true;
+        return self.emitStep(.{
+            .kind = .alpha_eq,
+            .lhs = lhs,
+            .rhs = rhs,
+            .arg0 = binder_op,
+            .arg1 = var_op,
+        });
+    }
+
+    /// Transfers ownership of all buffers into a self-contained `DagProofCert`.
+    /// Call `deinit()` on `self` after `finish()` (it frees only temporary hash maps).
+    pub fn finish(self: *ProofDagBuilder, root_step: u32, lhs_term: u32, rhs_term: u32) Allocator.Error!DagProofCert {
+        const owned_rules = try self.rule_names.toOwnedSlice(self.allocator);
+        errdefer {
+            for (owned_rules) |rn| self.allocator.free(rn);
+            self.allocator.free(owned_rules);
+        }
+        const owned_terms = try self.terms.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(owned_terms);
+        const owned_tc = try self.term_children.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(owned_tc);
+        const owned_steps = try self.steps.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(owned_steps);
+        const owned_sc = try self.step_children.toOwnedSlice(self.allocator);
+        self.rule_map.clearRetainingCapacity();
+        self.term_dedup.clearRetainingCapacity();
+        return .{
+            .rule_names = owned_rules,
+            .terms = owned_terms,
+            .term_children = owned_tc,
+            .steps = owned_steps,
+            .step_children = owned_sc,
+            .root_step = root_step,
+            .lhs_term = lhs_term,
+            .rhs_term = rhs_term,
+            .version = if (self.uses_v2) format_version_v2 else format_version,
+        };
+    }
+};
+
+/// Optional identity leaf descriptor for `ac_canon` proofs.
+pub const IdentityLeaf = struct {
+    op: u16,
+    payload: i64 = 0,
+};
+
+/// Ground expression node used for `AcEGraph` and `SlottedEGraph` `EGPRF02` proof export.
+pub const ExprTermNode = struct {
+    op: u16,
+    payload: i64 = 0,
+    children: []const u32 = &.{},
+};
+
+fn internExprTree(b: *ProofDagBuilder, nodes: []const ExprTermNode, idx: u32, memo: []?u32) CertError!u32 {
+    if (idx >= nodes.len) return error.MalformedCertificate;
+    if (memo[idx]) |t| return t;
+    const n = nodes[idx];
+    var stack_c: [32]u32 = undefined;
+    var heap_c: ?[]u32 = null;
+    defer if (heap_c) |hc| b.allocator.free(hc);
+    const c_buf: []u32 = if (n.children.len <= stack_c.len)
+        stack_c[0..n.children.len]
+    else blk: {
+        const hc = try b.allocator.alloc(u32, n.children.len);
+        heap_c = hc;
+        break :blk hc;
+    };
+    for (n.children, 0..) |ci, i| {
+        if (ci >= idx) return error.MalformedCertificate;
+        c_buf[i] = try internExprTree(b, nodes, ci, memo);
+    }
+    const tid = try b.addTerm(n.op, n.payload, c_buf);
+    memo[idx] = tid;
+    return tid;
+}
+
+/// Builds an `EGPRF02` certificate proving `lhs == rhs` under AC flattening/permutation
+/// (+ optional identity stripping) on `ac_op`, optionally bridged by an explicit rewrite step.
+pub fn buildAcCanonProofCert(
+    allocator: Allocator,
+    lhs_nodes: []const ExprTermNode,
+    lhs_root: u32,
+    rhs_nodes: []const ExprTermNode,
+    rhs_root: u32,
+    ac_op: u16,
+    identity_leaf: ?IdentityLeaf,
+) CertError!DagProofCert {
+    var b = ProofDagBuilder.init(allocator);
+    defer b.deinit();
+
+    const ml = try allocator.alloc(?u32, lhs_nodes.len);
+    defer allocator.free(ml);
+    @memset(ml, null);
+    const mr = try allocator.alloc(?u32, rhs_nodes.len);
+    defer allocator.free(mr);
+    @memset(mr, null);
+
+    const tl = try internExprTree(&b, lhs_nodes, lhs_root, ml);
+    const tr = try internExprTree(&b, rhs_nodes, rhs_root, mr);
+    const id_term: ?u32 = if (identity_leaf) |il| try b.addTerm(il.op, il.payload, &.{}) else null;
+    const step = try b.addAcCanon(tl, tr, ac_op, id_term);
+    return b.finish(step, tl, tr);
+}
+
+/// Builds an `EGPRF02` certificate proving `lhs == rhs` under capture-avoiding
+/// alpha-equivalence (`binder_op` binds slot `payload`, `var_op` references slot `payload`).
+pub fn buildAlphaEquivProofCert(
+    allocator: Allocator,
+    lhs_nodes: []const ExprTermNode,
+    lhs_root: u32,
+    rhs_nodes: []const ExprTermNode,
+    rhs_root: u32,
+    binder_op: u16,
+    var_op: u16,
+) CertError!DagProofCert {
+    var b = ProofDagBuilder.init(allocator);
+    defer b.deinit();
+
+    const ml = try allocator.alloc(?u32, lhs_nodes.len);
+    defer allocator.free(ml);
+    @memset(ml, null);
+    const mr = try allocator.alloc(?u32, rhs_nodes.len);
+    defer allocator.free(mr);
+    @memset(mr, null);
+
+    const tl = try internExprTree(&b, lhs_nodes, lhs_root, ml);
+    const tr = try internExprTree(&b, rhs_nodes, rhs_root, mr);
+    const step = try b.addAlphaEq(tl, tr, binder_op, var_op);
+    return b.finish(step, tl, tr);
 }

@@ -24,6 +24,7 @@ const KnownSign = analysis_mod.KnownSign;
 const I64Interval = analysis_mod.I64Interval;
 const F64FiniteRange = analysis_mod.F64FiniteRange;
 const DynNode = @import("cli_dsl.zig").DynNode;
+const proof_cert_mod = @import("proof_cert.zig");
 
 const invalid_u32 = std.math.maxInt(u32);
 
@@ -203,6 +204,74 @@ pub const AcEGraph = struct {
 
     pub fn initWithDomain(allocator: Allocator, hooks: AcDomainHooks) AcEGraph {
         return .{ .allocator = allocator, .domain_hooks = hooks };
+    }
+
+    /// Evaluates two expression trees in `self`, verifies they inhabit the same
+    /// canonical AC equivalence class, and exports a self-contained `EGPRF02` DAG
+    /// proof certificate (verifiable by `proof_verifier.verifyCert`).
+    pub fn exportAcProofCert(
+        self: *AcEGraph,
+        allocator: Allocator,
+        lhs_nodes: []const proof_cert_mod.ExprTermNode,
+        lhs_root: u32,
+        rhs_nodes: []const proof_cert_mod.ExprTermNode,
+        rhs_root: u32,
+        ac_op: u16,
+    ) (AcError || proof_cert_mod.CertError)!proof_cert_mod.DagProofCert {
+        const evalTree = struct {
+            fn go(g: *AcEGraph, alloc: Allocator, nodes: []const proof_cert_mod.ExprTermNode, idx: u32, memo: []?Id) (AcError || proof_cert_mod.CertError)!Id {
+                if (idx >= nodes.len) return error.MalformedCertificate;
+                if (memo[idx]) |id| return id;
+                const n = nodes[idx];
+                var stack_c: [32]Id = undefined;
+                var heap_c: ?[]Id = null;
+                defer if (heap_c) |hc| alloc.free(hc);
+                const c_buf: []Id = if (n.children.len <= stack_c.len)
+                    stack_c[0..n.children.len]
+                else blk: {
+                    const hc = try alloc.alloc(Id, n.children.len);
+                    heap_c = hc;
+                    break :blk hc;
+                };
+                for (n.children, 0..) |ci, i| {
+                    if (ci >= idx) return error.MalformedCertificate;
+                    c_buf[i] = try go(g, alloc, nodes, ci, memo);
+                }
+                const id = if (g.registry.isAc(n.op) and n.payload == 0 and c_buf.len > 0)
+                    try g.addAc(n.op, c_buf)
+                else
+                    try g.add(n.op, n.payload, c_buf);
+                memo[idx] = id;
+                return id;
+            }
+        }.go;
+
+        const ml = try allocator.alloc(?Id, lhs_nodes.len);
+        defer allocator.free(ml);
+        @memset(ml, null);
+        const mr = try allocator.alloc(?Id, rhs_nodes.len);
+        defer allocator.free(mr);
+        @memset(mr, null);
+
+        const lid = try evalTree(self, allocator, lhs_nodes, lhs_root, ml);
+        const rid = try evalTree(self, allocator, rhs_nodes, rhs_root, mr);
+        if (!self.clean) _ = try self.rebuild();
+        if (self.find(lid) != self.find(rid)) return error.NotEquivalent;
+
+        var id_leaf: ?proof_cert_mod.IdentityLeaf = null;
+        if (self.registry.get(ac_op)) |spec| {
+            if (spec.identity) |ident_id| {
+                const fc = self.find(ident_id);
+                for (self.classes.items[fc.index()].nodes.items) |ni| {
+                    const sn = self.nodes.items[ni];
+                    if (sn.alive and sn.node.child_len == 0) {
+                        id_leaf = .{ .op = sn.node.op, .payload = sn.node.payload };
+                        break;
+                    }
+                }
+            }
+        }
+        return proof_cert_mod.buildAcCanonProofCert(allocator, lhs_nodes, lhs_root, rhs_nodes, rhs_root, ac_op, id_leaf);
     }
 
     pub fn classDomain(self: *const AcEGraph, id: Id) AcDomainData {

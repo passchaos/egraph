@@ -1,9 +1,9 @@
-//! Independent Zero-Trust `EGPRF01` Proof Certificate Verifier (< 200 lines).
+//! Independent Zero-Trust `EGPRF01`/`EGPRF02` Proof Certificate Verifier (< 250 lines).
 //!
-//! Deliberately imports ZERO `EGraph` or `UnionFind` code: verifies SHA-256
-//! integrity, topological acyclicity of every term & proof step, reflexivity,
-//! symmetry, transitivity endpoint equality, exact structural congruence over
-//! every child sub-proof, and optional ground rewrite-pattern soundness from scratch.
+//! Deliberately imports ZERO `EGraph`, `AcEGraph`, `SlottedEGraph`, or `UnionFind` code:
+//! verifies SHA-256 integrity, term/step acyclicity, reflexivity, symmetry, transitivity,
+//! structural congruence, `EGPRF02` AC flattening/permutation (`ac_canon`), capture-avoiding
+//! alpha-equivalence (`alpha_eq`), and optional ground rewrite-pattern soundness from scratch.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -24,11 +24,12 @@ pub const VerifyError = error{
     CongOpMismatch,
     CongArityMismatch,
     CongChildMismatch,
+    AcCanonMismatch,
+    AlphaEqMismatch,
     RootMismatch,
     RulePatternMismatch,
 } || cert_mod.CertError;
 
-/// Optional ground rewrite-pattern specification for zero-trust `.rule` step checking.
 pub const PatternNode = union(enum) {
     variable: u8,
     app: struct { op: u16, payload: i64 = 0, children: []const u32 = &.{} },
@@ -43,21 +44,18 @@ pub const VerifierRuleSpec = struct {
 };
 
 pub const VerifyReport = struct {
+    version: u32,
     terms_checked: usize,
     steps_checked: usize,
     cong_steps_checked: usize,
     rule_steps_checked: usize,
+    ac_steps_checked: usize,
+    alpha_steps_checked: usize,
     lhs_term: u32,
     rhs_term: u32,
 };
 
-fn matchPattern(
-    cert: *const DagProofCert,
-    nodes: []const PatternNode,
-    pat_idx: u32,
-    term_idx: u32,
-    env: *[32]?u32,
-) bool {
+fn matchPattern(cert: *const DagProofCert, nodes: []const PatternNode, pat_idx: u32, term_idx: u32, env: *[32]?u32) bool {
     if (pat_idx >= nodes.len or term_idx >= cert.terms.len) return false;
     switch (nodes[pat_idx]) {
         .variable => |v| {
@@ -69,8 +67,7 @@ fn matchPattern(
         .app => |app| {
             const t = cert.terms[term_idx];
             if (t.op != app.op or t.payload != app.payload or t.child_len != app.children.len) return false;
-            const ch = cert.term_children[t.child_start .. t.child_start + t.child_len];
-            for (app.children, ch) |pc, tc| {
+            for (app.children, cert.termChildren(term_idx)) |pc, tc| {
                 if (!matchPattern(cert, nodes, pc, tc, env)) return false;
             }
             return true;
@@ -82,53 +79,95 @@ fn checkRuleSpec(cert: *const DagProofCert, rule_name: []const u8, lhs: u32, rhs
     for (specs) |sp| {
         if (!std.mem.eql(u8, sp.name, rule_name)) continue;
         var env: [32]?u32 = .{null} ** 32;
-        const first_t = if (reversed) rhs else lhs;
-        const second_t = if (reversed) lhs else rhs;
-        if (matchPattern(cert, sp.lhs, sp.lhs_root, first_t, &env) and
-            matchPattern(cert, sp.rhs, sp.rhs_root, second_t, &env))
-        {
-            return true;
-        }
+        const a = if (reversed) rhs else lhs;
+        const b = if (reversed) lhs else rhs;
+        if (matchPattern(cert, sp.lhs, sp.lhs_root, a, &env) and matchPattern(cert, sp.rhs, sp.rhs_root, b, &env)) return true;
     }
     return false;
 }
 
-/// Independently verifies a decoded `DagProofCert` without trusting `EGraph` or `UnionFind`.
-/// When `rule_specs` is non-empty, every `.rule` step is also verified against the
-/// declared rewrite pattern specification (rejecting forged rewrite steps).
+fn flattenAc(cert: *const DagProofCert, tid: u32, ac_op: u16, id_term: u32, buf: *[256]u32, len: *usize) bool {
+    if (tid == id_term) return true;
+    const t = cert.terms[tid];
+    if (t.op == ac_op and t.payload == 0 and t.child_len > 0) {
+        for (cert.termChildren(tid)) |c| if (!flattenAc(cert, c, ac_op, id_term, buf, len)) return false;
+        return true;
+    }
+    if (len.* >= buf.len) return false;
+    buf[len.*] = tid;
+    len.* += 1;
+    return true;
+}
+
+fn checkAcCanon(cert: *const DagProofCert, lhs: u32, rhs: u32, ac_op: u16, id_term: u32) bool {
+    var bl: [256]u32 = undefined;
+    var br: [256]u32 = undefined;
+    var nl: usize = 0;
+    var nr: usize = 0;
+    if (!flattenAc(cert, lhs, ac_op, id_term, &bl, &nl)) return false;
+    if (!flattenAc(cert, rhs, ac_op, id_term, &br, &nr)) return false;
+    if (nl != nr) return false;
+    std.mem.sort(u32, bl[0..nl], {}, std.sort.asc(u32));
+    std.mem.sort(u32, br[0..nr], {}, std.sort.asc(u32));
+    return std.mem.eql(u32, bl[0..nl], br[0..nr]);
+}
+
+fn alphaEquiv(cert: *const DagProofCert, l: u32, r: u32, el: *[64]i64, er: *[64]i64, depth: usize, bind_op: u16, var_op: u16) bool {
+    const tl = cert.terms[l];
+    const tr = cert.terms[r];
+    if (tl.op == var_op and tr.op == var_op and tl.child_len == 0 and tr.child_len == 0) {
+        var i = depth;
+        while (i > 0) {
+            i -= 1;
+            const ml = (el[i] == tl.payload);
+            const mr = (er[i] == tr.payload);
+            if (ml or mr) return ml and mr;
+        }
+        return tl.payload == tr.payload;
+    }
+    if (tl.op == bind_op and tr.op == bind_op) {
+        if (tl.child_len != tr.child_len or depth >= el.len) return false;
+        el[depth] = tl.payload;
+        er[depth] = tr.payload;
+        for (cert.termChildren(l), cert.termChildren(r)) |cl, cr| {
+            if (!alphaEquiv(cert, cl, cr, el, er, depth + 1, bind_op, var_op)) return false;
+        }
+        return true;
+    }
+    if (tl.op != tr.op or tl.payload != tr.payload or tl.child_len != tr.child_len) return false;
+    for (cert.termChildren(l), cert.termChildren(r)) |cl, cr| {
+        if (!alphaEquiv(cert, cl, cr, el, er, depth, bind_op, var_op)) return false;
+    }
+    return true;
+}
+
+/// Independently verifies a decoded `EGPRF01`/`EGPRF02` certificate without trusting any E-Graph.
 pub fn verifyCert(cert: *const DagProofCert, rule_specs: []const VerifierRuleSpec) VerifyError!VerifyReport {
     if (cert.terms.len == 0 or cert.steps.len == 0) return error.EmptyCertificate;
     if (cert.lhs_term >= cert.terms.len or cert.rhs_term >= cert.terms.len) return error.InvalidTermIndex;
     if (cert.root_step >= cert.steps.len) return error.InvalidStepIndex;
 
-    // 1. Verify topological acyclicity and child bounds of every ground term.
     for (cert.terms, 0..) |t, ti| {
         const end = @as(usize, t.child_start) + @as(usize, t.child_len);
         if (end > cert.term_children.len) return error.InvalidTermIndex;
-        for (cert.term_children[t.child_start..end]) |cid| {
-            if (cid >= ti) return error.CyclicTerm;
-        }
+        for (cert.term_children[t.child_start..end]) |cid| if (cid >= ti) return error.CyclicTerm;
     }
 
-    // 2. Independently audit every proof step in topological DAG order.
-    var cong_checked: usize = 0;
-    var rule_checked: usize = 0;
+    var cong_c: usize = 0;
+    var rule_c: usize = 0;
+    var ac_c: usize = 0;
+    var alpha_c: usize = 0;
     for (cert.steps, 0..) |s, si| {
         if (s.lhs >= cert.terms.len or s.rhs >= cert.terms.len) return error.InvalidTermIndex;
         switch (s.kind) {
-            .refl => {
-                if (s.lhs != s.rhs) return error.ReflMismatch;
-            },
+            .refl => if (s.lhs != s.rhs) return error.ReflMismatch,
             .external => {},
             .rule => {
                 if (s.arg0 >= cert.rule_names.len) return error.InvalidRuleIndex;
-                if (rule_specs.len > 0) {
-                    const rname = cert.rule_names[s.arg0];
-                    if (!checkRuleSpec(cert, rname, s.lhs, s.rhs, s.arg1 != 0, rule_specs)) {
-                        return error.RulePatternMismatch;
-                    }
+                if (rule_specs.len > 0 and !checkRuleSpec(cert, cert.rule_names[s.arg0], s.lhs, s.rhs, s.arg1 != 0, rule_specs)) {
+                    return error.RulePatternMismatch;
                 }
-                rule_checked += 1;
+                rule_c += 1;
             },
             .symm => {
                 if (s.arg0 >= si) return error.CyclicStep;
@@ -148,34 +187,46 @@ pub fn verifyCert(cert: *const DagProofCert, rule_specs: []const VerifierRuleSpe
                 if (tl.child_len != tr.child_len or tl.child_len != s.arg1) return error.CongArityMismatch;
                 const sc_end = @as(usize, s.arg0) + @as(usize, s.arg1);
                 if (sc_end > cert.step_children.len) return error.InvalidStepIndex;
-                const lc = cert.term_children[tl.child_start .. tl.child_start + tl.child_len];
-                const rc = cert.term_children[tr.child_start .. tr.child_start + tr.child_len];
-                const sc = cert.step_children[s.arg0..sc_end];
-                for (lc, rc, sc) |l_child, r_child, cstep_idx| {
-                    if (cstep_idx >= si) return error.CyclicStep;
-                    const cs = cert.steps[cstep_idx];
-                    if (cs.lhs != l_child or cs.rhs != r_child) return error.CongChildMismatch;
+                for (cert.termChildren(s.lhs), cert.termChildren(s.rhs), cert.step_children[s.arg0..sc_end]) |lc, rc, csi| {
+                    if (csi >= si) return error.CyclicStep;
+                    const cs = cert.steps[csi];
+                    if (cs.lhs != lc or cs.rhs != rc) return error.CongChildMismatch;
                 }
-                cong_checked += 1;
+                cong_c += 1;
+            },
+            .ac_canon => {
+                if (s.arg0 > std.math.maxInt(u16)) return error.MalformedCertificate;
+                if (s.arg1 != std.math.maxInt(u32) and s.arg1 >= cert.terms.len) return error.InvalidTermIndex;
+                if (!checkAcCanon(cert, s.lhs, s.rhs, @intCast(s.arg0), s.arg1)) return error.AcCanonMismatch;
+                ac_c += 1;
+            },
+            .alpha_eq => {
+                if (s.arg0 > std.math.maxInt(u16) or s.arg1 > std.math.maxInt(u16)) return error.MalformedCertificate;
+                var el: [64]i64 = undefined;
+                var er: [64]i64 = undefined;
+                if (!alphaEquiv(cert, s.lhs, s.rhs, &el, &er, 0, @intCast(s.arg0), @intCast(s.arg1))) return error.AlphaEqMismatch;
+                alpha_c += 1;
             },
         }
     }
 
-    // 3. Verify root proof step proves the declared goal `lhs_term == rhs_term`.
     const root = cert.steps[cert.root_step];
     if (root.lhs != cert.lhs_term or root.rhs != cert.rhs_term) return error.RootMismatch;
 
     return .{
+        .version = cert.version,
         .terms_checked = cert.terms.len,
         .steps_checked = cert.steps.len,
-        .cong_steps_checked = cong_checked,
-        .rule_steps_checked = rule_checked,
+        .cong_steps_checked = cong_c,
+        .rule_steps_checked = rule_c,
+        .ac_steps_checked = ac_c,
+        .alpha_steps_checked = alpha_c,
         .lhs_term = cert.lhs_term,
         .rhs_term = cert.rhs_term,
     };
 }
 
-/// Decodes raw `EGPRF01` bytes (verifying SHA-256) and runs full zero-trust verification.
+/// Decodes raw `EGPRF01`/`EGPRF02` bytes (verifying SHA-256) and runs full zero-trust verification.
 pub fn verifyProofBytes(allocator: Allocator, bytes: []const u8, rule_specs: []const VerifierRuleSpec) VerifyError!VerifyReport {
     var cert = try cert_mod.loadProofCert(allocator, bytes);
     defer cert.deinit(allocator);

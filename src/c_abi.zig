@@ -24,6 +24,7 @@ const runner_mod = @import("runner.zig");
 const schedule_mod = @import("schedule.zig");
 const slotted_mod = @import("slotted.zig");
 const ac_mod = @import("ac.zig");
+const proof_verifier_mod = @import("proof_verifier.zig");
 const optimal_mod = @import("optimal_extract.zig");
 const stream_mod = @import("stream_extract.zig");
 const parallel_mod = @import("parallel.zig");
@@ -36,6 +37,7 @@ pub const EGRAPH_ERR_INFEASIBLE_BUDGET: c_int = -3;
 pub const EGRAPH_ERR_TREEWIDTH_EXCEEDED: c_int = -4;
 pub const EGRAPH_ERR_INVALID_SNAPSHOT: c_int = -5;
 pub const EGRAPH_ERR_OUT_OF_MEMORY: c_int = -6;
+pub const EGRAPH_ERR_INVALID_PROOF: c_int = -8;
 pub const EGRAPH_ERR_SEARCH_LIMIT: c_int = -7;
 
 pub const EGraphNode = extern struct {
@@ -1462,4 +1464,51 @@ pub export fn egraph_ac_extract_optimal(
 pub export fn egraph_ac_extract_result_free(result: ?*EGraphAcExtractResult) callconv(.c) void {
     const r = result orelse return;
     freeAcExtractResultWithAllocator(defaultAllocator(), r);
+}
+
+// ============================================================================
+// G18: Zero-Trust EGPRF01/EGPRF02 Proof Certificate C99 Verification ABI
+// ============================================================================
+
+pub const EGraphProofVerifyReport = extern struct {
+    version: u32 = 0,
+    lhs_term: u32 = 0,
+    rhs_term: u32 = 0,
+    _pad: u32 = 0,
+    terms_checked: usize = 0,
+    steps_checked: usize = 0,
+    cong_steps: usize = 0,
+    rule_steps: usize = 0,
+    ac_steps: usize = 0,
+    alpha_steps: usize = 0,
+};
+
+pub fn verifyProofCertWithAllocator(allocator: Allocator, bytes: []const u8) proof_verifier_mod.VerifyError!EGraphProofVerifyReport {
+    const vr = try proof_verifier_mod.verifyProofBytes(allocator, bytes, &.{});
+    return .{
+        .version = vr.version,
+        .lhs_term = vr.lhs_term,
+        .rhs_term = vr.rhs_term,
+        .terms_checked = vr.terms_checked,
+        .steps_checked = vr.steps_checked,
+        .cong_steps = vr.cong_steps_checked,
+        .rule_steps = vr.rule_steps_checked,
+        .ac_steps = vr.ac_steps_checked,
+        .alpha_steps = vr.alpha_steps_checked,
+    };
+}
+
+pub export fn egraph_verify_proof_cert(
+    bytes: ?[*]const u8,
+    len: usize,
+    out_report: ?*EGraphProofVerifyReport,
+) callconv(.c) c_int {
+    if (bytes == null or len == 0) return EGRAPH_ERR_INVALID_ARGS;
+    if (out_report) |r| r.* = .{};
+    const rep = verifyProofCertWithAllocator(defaultAllocator(), bytes.?[0..len]) catch |err| return switch (err) {
+        error.OutOfMemory => EGRAPH_ERR_OUT_OF_MEMORY,
+        else => EGRAPH_ERR_INVALID_PROOF,
+    };
+    if (out_report) |r| r.* = rep;
+    return EGRAPH_OK;
 }

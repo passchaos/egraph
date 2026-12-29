@@ -29,6 +29,7 @@ typedef uint32_t EGraphId;
 #define EGRAPH_ERR_INVALID_SNAPSHOT (-5)
 #define EGRAPH_ERR_OUT_OF_MEMORY (-6)
 #define EGRAPH_ERR_SEARCH_LIMIT (-7)
+#define EGRAPH_ERR_INVALID_PROOF (-8)
 
 typedef struct EGraphNode {
     uint16_t op;
@@ -342,6 +343,25 @@ int egraph_ac_extract_optimal(
     size_t num_ops,
     EGraphAcExtractResult *out_result);
 void egraph_ac_extract_result_free(EGraphAcExtractResult *result);
+
+/* Zero-Trust EGPRF01/EGPRF02 Proof Certificate Verification (G18) */
+typedef struct EGraphProofVerifyReport {
+    uint32_t version;
+    uint32_t lhs_term;
+    uint32_t rhs_term;
+    uint32_t _pad;
+    size_t terms_checked;
+    size_t steps_checked;
+    size_t cong_steps;
+    size_t rule_steps;
+    size_t ac_steps;
+    size_t alpha_steps;
+} EGraphProofVerifyReport;
+
+int egraph_verify_proof_cert(
+    const uint8_t *bytes,
+    size_t len,
+    EGraphProofVerifyReport *out_report);
 
 /* Standalone S-Expression DSL Evaluator (returns 0 on success, non-zero on error) */
 int egraph_dsl_eval(

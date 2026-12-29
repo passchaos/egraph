@@ -1,0 +1,31 @@
+; G18 v1.2.0 Showcase: Adaptive Skewed Join + Congruence-Compressed Proof Verification
+(enable-explanations)
+(datatype IR (Sym i64) (Add IR IR) (Neg IR))
+
+(let x (Sym 10))
+(let y (Sym 20))
+(let lhs (Add (Neg x) (Neg x)))
+(let rhs (Add (Neg y) (Neg y)))
+(union x y)
+(run 1)
+(check (= lhs rhs))
+(explain lhs rhs)
+(save-proof lhs rhs "g18_showcase.egprf")
+(verify-proof "g18_showcase.egprf")
+
+; Skewed 4-way relational join solved via Adaptive Cardinality Planner
+(relation Big (i64 i64))
+(relation Link (i64 i64))
+(function Map (i64) i64)
+(relation Hot (i64 i64))
+(relation Out (i64 i64 i64))
+
+(Big 100 1001) (Big 200 1002) (Big 300 9999)
+(Link 501 1001) (Link 502 1002)
+(set (Map 1) 501) (set (Map 2) 502)
+(Hot 999 1) (Hot 999 2) (Hot 1 99)
+
+(rule ((Big x c) (Link b c) (Map a b) (Hot 999 a)) ((Out a b x)))
+(run 1)
+(check (Out 1 501 100))
+(check (Out 2 502 200))

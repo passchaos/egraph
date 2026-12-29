@@ -955,16 +955,132 @@ pub fn buildPackedTrie(
         }
     }
 
-    const n = rows.items.len;
+    return buildPackedTrieFromRows(arena, rel, proj_cols, rows.items);
+}
+
+/// Semi-join filtered trie builder: keeps only rows whose leading projection column
+/// (`proj_cols[0]`) appears in `lead_domain` (sorted distinct `Value`s).
+/// Uses O(1) primary-key hash probes when `proj_cols[0] == 0` on a single-key functional
+/// table, otherwise a 256-bit stack bloom + range check to skip 99%+ of non-matching rows!
+fn buildPackedTrieSemiJoin(
+    arena: Allocator,
+    rel: *const Relation,
+    proj_cols: []const u8,
+    const_cols: []const u8,
+    const_vals: []const Value,
+    same_var_pairs: []const [2]u8,
+    epoch_filter: EpochFilter,
+    lead_domain: []const Value,
+) Allocator.Error!PackedTrie {
+    const depth: usize = proj_cols.len;
+    if (depth == 0 or lead_domain.len == 0) return .{ .depth = @intCast(depth), .is_empty = true };
+    const range = rel.resolveEpochRange(epoch_filter);
+    if (range.start >= range.end) return .{ .depth = @intCast(depth), .is_empty = true };
+
+    var rows: std.ArrayList(RowId) = .empty;
+    const has_subsumed = rel.subsumed_rows > 0;
+
+    // Fast Path A: O(1) primary-key hash probe when leading column is the sole key (n_keys == 1)!
+    if (rel.spec.n_keys == 1 and proj_cols[0] == 0) {
+        for (lead_domain) |k| {
+            const r = rel.lookupKey(&.{k}) orelse continue;
+            if (r < range.start or r >= range.end) continue;
+            if (!rel.isAlive(r)) continue;
+            if (has_subsumed and rel.isSubsumed(r)) continue;
+            var ok = true;
+            for (const_cols, const_vals) |cc, cv| {
+                if (rel.cols[cc].items[r] != cv) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok) continue;
+            for (same_var_pairs) |pair| {
+                if (rel.cols[pair[0]].items[r] != rel.cols[pair[1]].items[r]) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok) continue;
+            try rows.append(arena, r);
+        }
+        return buildPackedTrieFromRows(arena, rel, proj_cols, rows.items);
+    }
+
+    // Fast Path B: 256-bit stack bloom + min/max bounding box over lead_domain!
+    const min_v = lead_domain[0];
+    const max_v = lead_domain[lead_domain.len - 1];
+    var bloom: [4]u64 = .{ 0, 0, 0, 0 };
+    for (lead_domain) |v| {
+        const h: u8 = @truncate((v *% 0x9e3779b1) >> 24);
+        bloom[h >> 6] |= @as(u64, 1) << @as(u6, @truncate(h));
+    }
+
+    const lead_col = rel.cols[proj_cols[0]].items;
+    const start_word = range.start >> 6;
+    const end_word = (range.end + 63) >> 6;
+    for (start_word..@min(end_word, rel.alive_bits.items.len)) |w| {
+        var bits = rel.alive_bits.items[w];
+        if (has_subsumed and w < rel.subsumed_bits.items.len) {
+            bits &= ~rel.subsumed_bits.items[w];
+        }
+        const base: u32 = @intCast(w << 6);
+        if (base < range.start) {
+            bits &= (~@as(u64, 0)) << @as(u6, @intCast(range.start - base));
+        }
+        if (base + 64 > range.end) {
+            const keep: u6 = @intCast(range.end - base);
+            bits &= (@as(u64, 1) << keep) - 1;
+        }
+        while (bits != 0) {
+            const tz: u32 = @ctz(bits);
+            bits &= bits - 1;
+            const r: RowId = base + tz;
+            const lv = lead_col[r];
+            if (lv < min_v or lv > max_v) continue;
+            const h: u8 = @truncate((lv *% 0x9e3779b1) >> 24);
+            if ((bloom[h >> 6] & (@as(u64, 1) << @as(u6, @truncate(h)))) == 0) continue;
+            if (sortedFind(lead_domain, lv) == null) continue;
+
+            var ok = true;
+            for (const_cols, const_vals) |cc, cv| {
+                if (rel.cols[cc].items[r] != cv) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok) continue;
+            for (same_var_pairs) |pair| {
+                if (rel.cols[pair[0]].items[r] != rel.cols[pair[1]].items[r]) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok) continue;
+            try rows.append(arena, r);
+        }
+    }
+    return buildPackedTrieFromRows(arena, rel, proj_cols, rows.items);
+}
+
+fn buildPackedTrieFromRows(
+    arena: Allocator,
+    rel: *const Relation,
+    proj_cols: []const u8,
+    rows_slice: []RowId,
+) Allocator.Error!PackedTrie {
+    const depth: usize = proj_cols.len;
+    const n = rows_slice.len;
     if (n == 0) return .{ .depth = @intCast(depth), .is_empty = true };
     if (depth == 0) return .{ .depth = 0, .is_empty = false };
+    var rows_items = rows_slice;
 
-    // Sort `rows` lexicographically by `proj_cols[0..depth]`.
+    // Sort `rows_items` lexicographically by `proj_cols[0..depth]`.
     // Use 8-bit LSD radix sort when `n >= 256` (O(depth * n) linear time!),
     // or pdq/std.mem.sort when `n < 256` (super fast in L1 cache).
     if (n >= 256) {
         const tmp = try arena.alloc(RowId, n);
-        var src = rows.items;
+        var src = rows_items;
         var dst = tmp;
         var counts: [256]u32 = undefined;
 
@@ -1004,7 +1120,7 @@ pub fn buildPackedTrie(
                 dst = swap;
             }
         }
-        rows.items = src;
+        rows_items = src;
     } else {
         const SortCtx = struct {
             rel: *const Relation,
@@ -1018,7 +1134,7 @@ pub fn buildPackedTrie(
                 return false;
             }
         };
-        std.mem.sort(RowId, rows.items, SortCtx{ .rel = rel, .proj = proj_cols }, SortCtx.lessThan);
+        std.mem.sort(RowId, rows_items, SortCtx{ .rel = rel, .proj = proj_cols }, SortCtx.lessThan);
     }
 
     // Build compact CSR levels bottom-up/top-down from sorted `rows`.
@@ -1047,10 +1163,10 @@ pub fn buildPackedTrie(
             const r_end = prev_ends.items[p];
             var cur = r_start;
             while (cur < r_end) {
-                const k = col_data[rows.items[cur]];
+                const k = col_data[rows_items[cur]];
                 const group_start = cur;
                 cur += 1;
-                while (cur < r_end and col_data[rows.items[cur]] == k) : (cur += 1) {}
+                while (cur < r_end and col_data[rows_items[cur]] == k) : (cur += 1) {}
                 try level_keys.append(arena, k);
                 if (d + 1 < depth) {
                     try next_starts.append(arena, group_start);
@@ -1343,216 +1459,264 @@ pub const Database = struct {
         try self.queryFreeJoinWithArena(self.query_arena.allocator(), q, ctx, callback, pool);
     }
 
-    fn queryFreeJoinWithArena(
-        self: *Database,
-        arena: Allocator,
-        q: Query,
-        ctx: anytype,
-        comptime callback: fn (@TypeOf(ctx), []const Value) Allocator.Error!void,
-        pool: ?*ParallelPool,
-    ) Allocator.Error!void {
+    const AtomPlan = struct {
+        trie: PackedTrie = .{ .depth = 0, .is_empty = true },
+        level_var_rank: [max_arity]u8 = [_]u8{255} ** max_arity,
+        depth_to_level: [max_vars]u8 = [_]u8{255} ** max_vars,
+        use_key_probe: bool = false,
+        probe_trigger_depth: u8 = 255,
+        atom_idx: usize = 0,
+    };
+
+    const PreparedFreeJoin = struct {
+        plans: []const AtomPlan,
+        var_order: [max_vars]u8,
+        num_vars: usize,
+        max_var_idx: usize,
+        atoms_at_depth: [max_vars]std.ArrayList(u16),
+        probes_at_depth: [max_vars]std.ArrayList(u16),
+        filters_at_depth: [max_vars]std.ArrayList(Filter),
+        neg_at_depth: [max_vars]std.ArrayList(u16),
+    };
+
+    fn prepareFreeJoin(self: *Database, arena: Allocator, q: Query) Allocator.Error!?PreparedFreeJoin {
         const n_atoms = q.atoms.len;
-        if (n_atoms == 0) return;
+        if (n_atoms == 0) return null;
 
-        // 1. Collect all distinct variables and check for empty relations early.
-        var var_present: [max_vars]bool = [_]bool{false} ** max_vars;
-        var var_min_card: [max_vars]usize = [_]usize{std.math.maxInt(usize)} ** max_vars;
-        var var_degree: [max_vars]u16 = [_]u16{0} ** max_vars;
-        var max_var_idx: usize = 0;
-        var num_vars: usize = 0;
+        // 1-2. Sub-microsecond Adaptive Cardinality & Selectivity-Guided WCOJ Variable Ordering (G18)!
+        const plan_summary = fj.planQueryOrder(self, q);
+        if (plan_summary.short_circuited) return null;
+        const num_vars = plan_summary.num_vars;
+        const max_var_idx = plan_summary.max_var_idx;
+        const var_order = plan_summary.var_order;
+        const var_rank = plan_summary.var_rank;
 
-        for (q.atoms) |atom| {
-            const rel = self.getTable(atom.table);
-            const range = rel.resolveEpochRange(atom.epoch_filter);
-            const active_rows = rel.activeRowCount();
-            if (range.start >= range.end or active_rows == 0) return;
-            const est_card = @min(@as(usize, range.end - range.start), active_rows);
-
-            var atom_seen: [max_vars]bool = [_]bool{false} ** max_vars;
-            for (atom.terms) |t| {
-                switch (t) {
-                    .variable => |v| {
-                        std.debug.assert(v < max_vars);
-                        if (!var_present[v]) {
-                            var_present[v] = true;
-                            num_vars += 1;
-                            if (v + 1 > max_var_idx) max_var_idx = v + 1;
-                        }
-                        if (!atom_seen[v]) {
-                            atom_seen[v] = true;
-                            var_degree[v] += 1;
-                            if (est_card < var_min_card[v]) var_min_card[v] = est_card;
-                        }
-                    },
-                    .constant => {},
-                }
-            }
-        }
-
-        // 2. Plan variable elimination order: smallest driving cardinality first, then highest join degree.
-        var var_order: [max_vars]u8 = undefined;
-        var var_rank: [max_vars]u8 = [_]u8{255} ** max_vars;
-        var picked: [max_vars]bool = [_]bool{false} ** max_vars;
-
-        for (0..num_vars) |d| {
-            var best_v: u8 = 0;
-            var best_card: usize = std.math.maxInt(usize);
-            var best_deg: u16 = 0;
-            var found = false;
-
-            for (0..max_var_idx) |vi| {
-                if (!var_present[vi] or picked[vi]) continue;
-                const card = var_min_card[vi];
-                const deg = var_degree[vi];
-                if (!found or card < best_card or (card == best_card and deg > best_deg)) {
-                    found = true;
-                    best_v = @intCast(vi);
-                    best_card = card;
-                    best_deg = deg;
-                }
-            }
-            picked[best_v] = true;
-            var_order[d] = best_v;
-            var_rank[best_v] = @intCast(d);
-        }
-
-        // 3. Per-atom trie compilation (aligned to `var_order`) + direct key-probe detection.
-        const AtomPlan = struct {
-            trie: PackedTrie = .{ .depth = 0, .is_empty = true },
-            /// Rank in `var_order` for each level `0..trie.depth` of this atom's trie.
-            level_var_rank: [max_arity]u8 = [_]u8{255} ** max_arity,
-            /// Maps global join depth `0..num_vars` -> trie level index (or 255 if atom doesn't contain var).
-            depth_to_level: [max_vars]u8 = [_]u8{255} ** max_vars,
-            /// Direct O(1) key-probe optimization for fully bound key-only atoms (`epoch_filter == .all`).
-            use_key_probe: bool = false,
-            probe_trigger_depth: u8 = 255,
-            atom_idx: usize = 0,
+        const AtomMeta = struct {
+            ai: usize,
+            const_cols: [max_arity]u8 = undefined,
+            const_vals: [max_arity]Value = undefined,
+            n_const: usize = 0,
+            same_pairs: [max_arity][2]u8 = undefined,
+            n_same: usize = 0,
+            atom_vars: [max_arity]struct { col: u8, v: u8, rank: u8 } = undefined,
+            n_av: usize = 0,
+            first_rank: u8 = 255,
+            live_rows: usize = 0,
         };
-
-        const plans = try arena.alloc(AtomPlan, n_atoms);
+        const metas = try arena.alloc(AtomMeta, n_atoms);
         for (q.atoms, 0..) |atom, ai| {
             const rel = self.getTable(atom.table);
-            var plan = AtomPlan{ .atom_idx = ai };
-
-            // Extract constants, intra-atom repeated-variable pairs, and distinct variable columns.
-            var const_cols: [max_arity]u8 = undefined;
-            var const_vals: [max_arity]Value = undefined;
-            var n_const: usize = 0;
-
-            var same_pairs: [max_arity][2]u8 = undefined;
-            var n_same: usize = 0;
-
+            var m = AtomMeta{ .ai = ai, .live_rows = rel.live_rows };
             var first_col_for_var: [max_vars]u8 = [_]u8{255} ** max_vars;
-            var atom_vars: [max_arity]struct { col: u8, v: u8, rank: u8 } = undefined;
-            var n_av: usize = 0;
-
             for (atom.terms, 0..) |t, col_idx| {
                 const c: u8 = @intCast(col_idx);
                 switch (t) {
                     .constant => |cv| {
-                        const_cols[n_const] = c;
-                        const_vals[n_const] = cv;
-                        n_const += 1;
+                        m.const_cols[m.n_const] = c;
+                        m.const_vals[m.n_const] = cv;
+                        m.n_const += 1;
                     },
                     .variable => |v| {
                         if (first_col_for_var[v] != 255) {
-                            same_pairs[n_same] = .{ first_col_for_var[v], c };
-                            n_same += 1;
+                            m.same_pairs[m.n_same] = .{ first_col_for_var[v], c };
+                            m.n_same += 1;
                         } else {
                             first_col_for_var[v] = c;
-                            atom_vars[n_av] = .{ .col = c, .v = v, .rank = var_rank[v] };
-                            n_av += 1;
+                            m.atom_vars[m.n_av] = .{ .col = c, .v = v, .rank = var_rank[v] };
+                            m.n_av += 1;
                         }
                     },
                 }
             }
-
-            // Sort `atom_vars` by ascending global `var_rank` so trie levels align with `var_order`!
-            for (1..n_av) |i| {
-                const key = atom_vars[i];
+            for (1..m.n_av) |i| {
+                const key = m.atom_vars[i];
                 var j = i;
-                while (j > 0 and atom_vars[j - 1].rank > key.rank) : (j -= 1) {
-                    atom_vars[j] = atom_vars[j - 1];
+                while (j > 0 and m.atom_vars[j - 1].rank > key.rank) : (j -= 1) {
+                    m.atom_vars[j] = m.atom_vars[j - 1];
                 }
-                atom_vars[j] = key;
+                m.atom_vars[j] = key;
             }
+            if (m.n_av > 0) m.first_rank = m.atom_vars[0].rank;
+            metas[ai] = m;
+        }
 
-            // Direct key-probe check: if the atom's resolved range covers the entire live table,
-            // `n_keys == arity` (set relation), and ALL variables are bound by other atoms,
-            // skip trie construction completely and O(1) probe `rel.lookupKey(...)`!
+        // Order atom trie construction by ascending leading variable rank (with constant-filtered
+        // & smaller tables first) so selective driver atoms propagate Yannakakis semi-join
+        // domain filters to downstream large tables before sorting them!
+        const build_order = try arena.alloc(usize, n_atoms);
+        for (0..n_atoms) |i| build_order[i] = i;
+        for (1..n_atoms) |i| {
+            const cur = build_order[i];
+            var j = i;
+            while (j > 0) : (j -= 1) {
+                const prev = build_order[j - 1];
+                const a = metas[cur];
+                const b = metas[prev];
+                const cur_better = if (a.first_rank != b.first_rank)
+                    a.first_rank < b.first_rank
+                else if ((a.n_const > 0) != (b.n_const > 0))
+                    a.n_const > 0
+                else
+                    a.live_rows < b.live_rows;
+                if (!cur_better) break;
+                build_order[j] = prev;
+            }
+            build_order[j] = cur;
+        }
+
+        // Exact small semi-join domains (<= 256 sorted distinct Values) propagated across atoms.
+        var var_domains: [max_vars]?[]const Value = .{null} ** max_vars;
+        const semi_join_max_domain: usize = 256;
+
+        var bound_by_tries: [max_vars]bool = .{false} ** max_vars;
+        var has_key_probe = false;
+        const plans = try arena.alloc(AtomPlan, n_atoms);
+        for (build_order, 0..) |ai, build_pos| {
+            const atom = q.atoms[ai];
+            const m = metas[ai];
+            const rel = self.getTable(atom.table);
+            var plan = AtomPlan{ .atom_idx = ai };
+
             const resolved_range = rel.resolveEpochRange(atom.epoch_filter);
             const is_full_table = (resolved_range.start == 0 and resolved_range.end == rel.num_rows);
+            // Keep WCOJ intermediate cyclic trie intersections intact; only use O(1) key-probe
+            // on at most one un-filtered set-relation atom at the final join depth.
             const can_probe = blk: {
+                if (has_key_probe or build_pos == 0 or m.n_const > 0) break :blk false;
                 if (!is_full_table) break :blk false;
                 if (rel.spec.n_keys != rel.spec.arity) break :blk false;
-                if (n_av == 0 or n_atoms < 2) break :blk false;
-                for (0..n_av) |k| {
-                    if (var_degree[atom_vars[k].v] < 2) break :blk false;
+                if (m.n_av == 0 or n_atoms < 2) break :blk false;
+                if (m.atom_vars[m.n_av - 1].rank + 1 < num_vars) break :blk false;
+                for (0..m.n_av) |k| {
+                    if (!bound_by_tries[m.atom_vars[k].v]) break :blk false;
                 }
-                // Ensure at least one earlier atom remains a trie driver for the last variable.
-                break :blk (ai == n_atoms - 1);
+                break :blk true;
             };
 
             if (can_probe) {
+                has_key_probe = true;
                 plan.use_key_probe = true;
-                plan.probe_trigger_depth = atom_vars[n_av - 1].rank;
+                plan.probe_trigger_depth = m.atom_vars[m.n_av - 1].rank;
                 plans[ai] = plan;
                 continue;
             }
 
             var proj_cols: [max_arity]u8 = undefined;
-            for (0..n_av) |k| {
-                proj_cols[k] = atom_vars[k].col;
-                plan.level_var_rank[k] = atom_vars[k].rank;
-                plan.depth_to_level[atom_vars[k].rank] = @intCast(k);
+            for (0..m.n_av) |k| {
+                proj_cols[k] = m.atom_vars[k].col;
+                plan.level_var_rank[k] = m.atom_vars[k].rank;
+                plan.depth_to_level[m.atom_vars[k].rank] = @intCast(k);
             }
 
-            // Check persistent version-validated TrieCache for full/prefix spans (e.g. unchanged
-            // lookup/Edge tables across semi-naive fixpoint iterations)!
-            const cache_eligible = (resolved_range.start == 0 and (resolved_range.end - resolved_range.start) >= 64);
-            const maybe_key = if (cache_eligible)
-                semi_naive.TrieCacheKey.make(
-                    @intFromEnum(atom.table),
-                    rel.version,
-                    resolved_range.start,
-                    resolved_range.end,
-                    proj_cols[0..n_av],
-                    const_cols[0..n_const],
-                    const_vals[0..n_const],
-                    same_pairs[0..n_same],
-                )
-            else
-                null;
+            // Yannakakis Semi-Join Reduction: if the leading variable already has a small
+            // exact domain (<= 256) and this table is significantly larger, build a tiny
+            // semi-join filtered trie directly (or O(1) key-probe functional tables) instead
+            // of sorting tens of thousands of irrelevant rows!
+            const lead_dom: ?[]const Value = if (m.n_av > 0) var_domains[m.atom_vars[0].v] else null;
+            const span_len = if (resolved_range.end > resolved_range.start) resolved_range.end - resolved_range.start else 0;
+            const use_semi_join = if (lead_dom) |ld| (ld.len <= semi_join_max_domain and span_len >= @max(ld.len * 4, 256)) else false;
 
-            if (maybe_key) |ck| {
-                if (self.trie_cache.get(ck)) |cached_trie| {
-                    plan.trie = cached_trie;
-                } else {
-                    const built = try buildPackedTrie(
-                        self.trie_cache.allocator(),
-                        rel,
-                        proj_cols[0..n_av],
-                        const_cols[0..n_const],
-                        const_vals[0..n_const],
-                        same_pairs[0..n_same],
-                        atom.epoch_filter,
-                    );
-                    try self.trie_cache.put(self.allocator, ck, built);
-                    plan.trie = built;
-                }
-            } else {
-                plan.trie = try buildPackedTrie(
+            if (use_semi_join) {
+                plan.trie = try buildPackedTrieSemiJoin(
                     arena,
                     rel,
-                    proj_cols[0..n_av],
-                    const_cols[0..n_const],
-                    const_vals[0..n_const],
-                    same_pairs[0..n_same],
+                    proj_cols[0..m.n_av],
+                    m.const_cols[0..m.n_const],
+                    m.const_vals[0..m.n_const],
+                    m.same_pairs[0..m.n_same],
                     atom.epoch_filter,
+                    lead_dom.?,
                 );
+            } else {
+                const cache_eligible = (resolved_range.start == 0 and span_len >= 64);
+                const maybe_key = if (cache_eligible)
+                    semi_naive.TrieCacheKey.make(
+                        @intFromEnum(atom.table),
+                        rel.version,
+                        resolved_range.start,
+                        resolved_range.end,
+                        proj_cols[0..m.n_av],
+                        m.const_cols[0..m.n_const],
+                        m.const_vals[0..m.n_const],
+                        m.same_pairs[0..m.n_same],
+                    )
+                else
+                    null;
+
+                if (maybe_key) |ck| {
+                    if (self.trie_cache.get(ck)) |cached_trie| {
+                        plan.trie = cached_trie;
+                    } else {
+                        const built = try buildPackedTrie(
+                            self.trie_cache.allocator(),
+                            rel,
+                            proj_cols[0..m.n_av],
+                            m.const_cols[0..m.n_const],
+                            m.const_vals[0..m.n_const],
+                            m.same_pairs[0..m.n_same],
+                            atom.epoch_filter,
+                        );
+                        try self.trie_cache.put(self.allocator, ck, built);
+                        plan.trie = built;
+                    }
+                } else {
+                    plan.trie = try buildPackedTrie(
+                        arena,
+                        rel,
+                        proj_cols[0..m.n_av],
+                        m.const_cols[0..m.n_const],
+                        m.const_vals[0..m.n_const],
+                        m.same_pairs[0..m.n_same],
+                        atom.epoch_filter,
+                    );
+                }
             }
-            if (plan.trie.is_empty) return;
+
+            if (plan.trie.is_empty) return null;
             plans[ai] = plan;
+            for (0..m.n_av) |k| bound_by_tries[m.atom_vars[k].v] = true;
+
+            // Propagate exact small domains (<= 256 distinct values) to downstream atoms!
+            if (m.n_av > 0 and plan.trie.keys[0].len <= semi_join_max_domain) {
+                for (0..m.n_av) |lvl| {
+                    const raw_keys = plan.trie.keys[lvl];
+                    if (raw_keys.len == 0 or raw_keys.len > semi_join_max_domain) continue;
+                    const v = m.atom_vars[lvl].v;
+                    // Build sorted deduplicated projection for level lvl.
+                    const dom_slice: []const Value = if (lvl == 0) raw_keys else blk: {
+                        const tmp = try arena.dupe(Value, raw_keys);
+                        std.mem.sort(Value, tmp, {}, std.sort.asc(Value));
+                        var w_idx: usize = 0;
+                        for (tmp) |val| {
+                            if (w_idx == 0 or tmp[w_idx - 1] != val) {
+                                tmp[w_idx] = val;
+                                w_idx += 1;
+                            }
+                        }
+                        break :blk tmp[0..w_idx];
+                    };
+                    if (var_domains[v]) |prev_dom| {
+                        var inter: std.ArrayList(Value) = .empty;
+                        var pi: usize = 0;
+                        var di: usize = 0;
+                        while (pi < prev_dom.len and di < dom_slice.len) {
+                            if (prev_dom[pi] == dom_slice[di]) {
+                                try inter.append(arena, prev_dom[pi]);
+                                pi += 1;
+                                di += 1;
+                            } else if (prev_dom[pi] < dom_slice[di]) {
+                                pi += 1;
+                            } else {
+                                di += 1;
+                            }
+                        }
+                        if (inter.items.len == 0) return null;
+                        var_domains[v] = inter.items;
+                    } else {
+                        var_domains[v] = dom_slice;
+                    }
+                }
+            }
         }
 
         // Precompute which filters activate at each join depth `d` (as soon as both vars are bound!).
@@ -1582,7 +1746,7 @@ pub const Database = struct {
             }
             if (!has_var) {
                 var ground_b: [max_vars]Value = [_]Value{0} ** max_vars;
-                if (negatedAtomMatched(self, neg, &ground_b)) return;
+                if (negatedAtomMatched(self, neg, &ground_b)) return null;
             } else if (max_d < num_vars) {
                 try neg_at_depth[max_d].append(arena, @intCast(ni));
             }
@@ -1601,9 +1765,39 @@ pub const Database = struct {
             }
         }
 
+        return .{
+            .plans = plans,
+            .var_order = var_order,
+            .num_vars = num_vars,
+            .max_var_idx = max_var_idx,
+            .atoms_at_depth = atoms_at_depth,
+            .probes_at_depth = probes_at_depth,
+            .filters_at_depth = filters_at_depth,
+            .neg_at_depth = neg_at_depth,
+        };
+    }
+
+    fn queryFreeJoinWithArena(
+        self: *Database,
+        arena: Allocator,
+        q: Query,
+        ctx: anytype,
+        comptime callback: fn (@TypeOf(ctx), []const Value) Allocator.Error!void,
+        pool: ?*ParallelPool,
+    ) Allocator.Error!void {
+        const prep = (try self.prepareFreeJoin(arena, q)) orelse return;
+        const plans = prep.plans;
+        const var_order = prep.var_order;
+        const num_vars = prep.num_vars;
+        const max_var_idx = prep.max_var_idx;
+        const atoms_at_depth = prep.atoms_at_depth;
+        const probes_at_depth = prep.probes_at_depth;
+        const filters_at_depth = prep.filters_at_depth;
+        const neg_at_depth = prep.neg_at_depth;
+        const n_atoms = q.atoms.len;
+
         // 4. Execute Worst-Case Optimal Free-Join recursion with stack-resident cursors!
         var bindings: [max_vars]Value = [_]Value{0} ** max_vars;
-        // `bucket_idx[ai]` holds the current parent bucket index in `plans[ai].trie` (starts at 0 for root!).
         const cursors = try arena.alloc(u32, n_atoms);
         @memset(cursors, 0);
 

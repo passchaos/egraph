@@ -476,3 +476,65 @@ cc -std=c99 -O2 -Wall -Wextra -Werror -Izig-out/include bench/c99_g17.c -Lzig-ou
 "$ZIG" build bench -Doptimize=ReleaseFast
 "$ZIG" build bench-vs -Doptimize=ReleaseFast
 ```
+
+---
+
+## G18 (`v1.2.0`): Adaptive Cardinality `FreeJoin` Planner, `EGPRF02` AC/Slotted Proofs, and Work-Stealing Multi-Core Saturation
+
+G18 bumps `egraph` to `v1.2.0` (zero external dependencies, 100% consumer API compatible) with three major upgrades:
+1. **Adaptive Cardinality-Guided `FreeJoin` Variable-Ordering Planner + Yannakakis Semi-Join Reduction** (`src/free_join.zig`, `src/relational.zig`):
+   - `planQueryOrder` samples constant selectivity, checks O(1) ground key existence, and scores functional key fanout (`n_keys < arity`) in `~9–13 µs` to pick connected min-cardinality-first variable orders that never materialize large intermediate Cartesian spikes.
+   - `Database.prepareFreeJoin` (factored non-generically out of `queryFreeJoinWithArena` for fast compilation) orders trie construction by leading planned rank, propagates exact small semi-join domains (`<= 256` distinct values) downstream with 256-bit stack-bloom filtering and O(1) functional primary-key probes, and never demotes constant-filtered selective drivers into late probes.
+2. **`EGPRF02` Proof-Producing `AcEGraph` & `SlottedEGraph` Certificates Verified by a 234-Line Zero-Trust `ProofVerifier`** (`src/proof_cert.zig`, `src/proof_verifier.zig`, `src/ac.zig`, `src/slotted.zig`, `src/c_abi.zig`, `include/egraph.h`):
+   - Extends `EGPRF01` → backward-compatible `EGPRF02` with `ac_canon` (AC flattening, permutation, and optional identity-leaf stripping) and `alpha_eq` (capture-avoiding binder alpha-renaming with lexical shadowing checks) step kinds, `ProofDagBuilder`, `AcEGraph.exportAcProofCert`, and `SlottedEGraph.exportAlphaProofCert`.
+   - Standalone **234-line** (`< 250`) `src/proof_verifier.zig` imports **zero** `EGraph`, `AcEGraph`, `SlottedEGraph`, or `UnionFind` code and rejects any forged AC multiset, swapped/captured binder, or 1-bit SHA-256 tamper.
+   - Exposed in C99 `libegraph` via `egraph_verify_proof_cert` (`EGraphProofVerifyReport`, `EGRAPH_ERR_INVALID_PROOF = -8`, verified live by `bench/c99_g18.c` → `C99_G18_PROOF_V2_OK`) and in CLI `v1.2.0` `(verify-proof ...)`.
+3. **Partitioned Lock-Free Work-Stealing Multi-Core Batch `rebuildWithPool` & E-Matching** (`src/egraph.zig`, `src/runner.zig`):
+   - Adds `EGraph.rebuildWithPool` parallelizing Phase 3b disjoint dirty-class canonicalization & deduplication across `ParallelPool` with read-only hashcons filtering, exact deterministic `1T == 4T == 8T` hashcons/delta commit, and bounded `scratch_parent_dedup`/`scratch_node_dedup` reset (eliminating a latent quadratic `clearRetainingCapacity` memset on hub classes like `0`/`1`, cutting 500k-node rebuild from `1,344 ms` to `< 100 ms`).
+   - Wired directly into `Runner.runWithPool` and `ParallelDeltaRunner` alongside fine-grained work-stealing E-Machine search sharding.
+
+### 1. Paired Head-to-Head Skewed Multi-Way Join Benchmarks vs Unmodified Rust `egglog 3.0.0 --release`
+
+Three paired Linux `wait4` trials comparing Zig G18a (`bench/g18.zig --planner-only`) vs unmodified Rust `egglog 3.0.0` (`04249aea16fe81575301e8e8efa48d879d757d1d`, `bench/egglog_g18_skewed.rs`, parse/setup excluded) at exact identical output row counts:
+
+| Skewed Join Workload (exact identical rows) | **Zig `egraph v1.2.0` Materialized `run(1)`** | Zig Query-Only | Rust `egglog 3.0.0` `(run 1)` | Speedup (Mat / Query) |
+| --- | ---: | ---: | ---: | --- |
+| **5-Way Skewed Compiler Pipeline** (`70k` rows, `64` out, `9–13 µs` plan) | **0.115–0.128 ms** | **0.110–0.112 ms** | 15.498–15.978 ms | **123.6×–134.8×** / **140.9×–142.7×** |
+| **6-Way Skewed Star-Chain** (`60k` rows, `80` out) | **0.069–0.074 ms** | **0.049–0.090 ms** | 3.440–3.494 ms | **46.5×–50.2×** / **38.8×–70.7×** |
+| **Child Peak RSS (`wait4`)** | **10,368–10,624 KiB (10.12–10.38 MiB)** | — | 124,376 KiB (121.46 MiB) | **11.7×–12.0× Lower Peak RSS** |
+
+### 2. `EGPRF02` Zero-Trust Proof Certificates & Multi-Core Large-Scale Saturation vs Rust `egg 0.11.0 --release`
+
+Three paired Linux `wait4` trials comparing Zig G18b (`--proof-only`) and G18c (`--parallel-only`, `1T == 4T == 8T` bit-exact) vs unmodified Rust `egg 0.11.0` (`73975c9819efb4af2f3c6c1b44fa53f8c5742574`, `bench/egg_g18_scale.rs`) at 100% identical final e-node and e-class counts:
+
+| Workload (3 paired trials) | **Zig `egraph v1.2.0` ReleaseFast** | Unmodified Rust `egg 0.11.0` (1T) | Speedup / Notes |
+| --- | ---: | ---: | --- |
+| **G18b. `EGPRF02` 64-Term AC Proof** (flatten+permute+id strip) | **123.05–124.48 µs** gen / **5.04–5.05 µs** verify (`4,181 B`, `10.38 MiB` RSS) | N/A (binary `egg` explodes on `64!` AC) | Checked from scratch by 234-line `ProofVerifier` |
+| **G18b. `EGPRF02` 32-Binder Alpha Proof** (nested λ renaming) | **119.24–121.68 µs** gen / **3.93–4.25 µs** verify (`3,885 B`) | N/A | Capture-avoiding shadowing verified + C99 ABI |
+| **G18c. 72k→104k Sat (`104,002` nodes, `32,002` cls)** | **61.20–62.53 ms (1T)** · **50.68–50.92 ms (4T)** · **48.27–49.95 ms (8T)** | 95.241–97.341 ms | **1.55× (1T)** · **1.93×–1.99× (8T)** (`1T==4T==8T`) |
+| **G18c. Deep 12-Rule 36k→588k Sat (`588,030` nodes, `180,025` cls)** | **486.94–492.52 ms (1T)** · **402.90–405.45 ms (4T)** · **379.14–390.94 ms (8T)** | 539.735–570.534 ms | **1.10×–1.17× (1T)** · **1.38×–1.50× (8T)** (`1T==4T==8T`) |
+
+Honest tradeoff on G18c Peak RSS: running `1T + 4T + 8T` sequentially inside one process peaked at **`173.45–175.41 MiB`** (8 worker thread-local search/canonicalization arenas on 588k nodes) vs **`148.96 MiB`** for single-threaded Rust `egg 0.11.0` (`+16–18%` for multi-core arenas on 588k nodes).
+
+### 3. Final G18 (`v1.2.0`) Validation & Reproducible Commands
+
+- **Debug tests:** **145/145 passed**, including exhaustive `checkAllAllocationFailures` OOM across adaptive `FreeJoin`, `EGPRF02` AC/Slotted proof export & C99 `egraph_verify_proof_cert`, and `rebuildWithPool`.
+- **ReleaseSafe tests:** **145/145 passed** (`4s`, 0 leaks).
+- **Standalone `ProofVerifier` size:** **`234` lines** (`< 250` lines, zero `EGraph`/`AcEGraph`/`SlottedEGraph`/`UnionFind` imports).
+- **ReleaseSafe build:** **8/8 steps** (`zig-out/bin/egraph` v1.2.0, `libegraph.a`, `libegraph.so`, `include/egraph.h`).
+- **Strict C99 dynamic link:** `cc -std=c99 -O2 -Wall -Wextra -Werror` passes `bench/c99_g14.c`, `bench/c99_g15.c`, `bench/c99_g17.c`, and `bench/c99_g18.c` (`C99_G18_PROOF_V2_OK`).
+- **CLI v1.2.0 checks:** `--version` (`1.2.0`), **8/8** `bench/dsl/*.eg` scripts (incl. `g18_v12_showcase.eg`), `--format json` positive & negative error JSON.
+
+```bash
+cd /home/passchaos/project-z/egraph
+ZIG=/nav_env/tmp/opencode/zig-aarch64-linux-0.16.0/zig
+wc -l src/proof_verifier.zig
+"$ZIG" fmt --check src/ bench/ build.zig build.zig.zon
+rustfmt --check bench/*.rs
+git diff --check
+"$ZIG" build test --summary all
+"$ZIG" build test -Doptimize=ReleaseSafe --summary all
+"$ZIG" build -Doptimize=ReleaseSafe --summary all
+"$ZIG" build bench -Doptimize=ReleaseFast
+"$ZIG" build bench-vs -Doptimize=ReleaseFast
+```

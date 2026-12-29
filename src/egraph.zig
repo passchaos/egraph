@@ -5,6 +5,7 @@ const lang_mod = @import("language.zig");
 const analysis_mod = @import("analysis.zig");
 const explain_mod = @import("explain.zig");
 const proof_cert_mod = @import("proof_cert.zig");
+const parallel_mod = @import("parallel.zig");
 const hashcons_mod = @import("hashcons.zig");
 const DeltaNodeTracker = @import("semi_naive.zig").DeltaNodeTracker;
 
@@ -1512,6 +1513,13 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
         /// Uses persistent scratch buffers for zero steady-state heap allocations.
         /// Returns the number of congruence merges performed.
         pub fn rebuild(self: *Self) Allocator.Error!usize {
+            return self.rebuildWithPool(null);
+        }
+
+        /// Partitioned lock-free work-stealing parallel `rebuild` over `ParallelPool`.
+        /// Parallelizes Phase 3b class canonicalization & node-list deduplication across
+        /// disjoint e-classes with 100% deterministic `1T == 4T == 8T` hashcons & delta commit!
+        pub fn rebuildWithPool(self: *Self, pool: ?*parallel_mod.ParallelPool) Allocator.Error!usize {
             var total_merges: usize = 0;
             self.scratch_repaired.clearRetainingCapacity();
 
@@ -1606,7 +1614,11 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
                     }
                 }
 
-                for (self.scratch_worklist.items) |cid| {
+                // G18 Parallel Work-Stealing Phase 3b: disjoint e-class canonicalization & dedup!
+                const use_par_p3b = comptime !lang_mod.hasCustomDeinit(Language);
+                if (use_par_p3b and pool != null and pool.?.num_workers > 1 and self.scratch_worklist.items.len >= 256) {
+                    try self.parallelCanonicalizeDirtyClasses(pool.?, self.scratch_worklist.items);
+                } else for (self.scratch_worklist.items) |cid| {
                     const eclass = self.getClassPtrCanonical(cid) orelse continue;
                     const old_len = eclass.nodes.items.len;
 
@@ -1634,7 +1646,11 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
                         continue;
                     }
 
-                    self.scratch_node_dedup.clearRetainingCapacity();
+                    if (self.scratch_node_dedup.capacity() > 512 and old_len <= 128) {
+                        self.scratch_node_dedup.clearAndFree(self.allocator);
+                    } else {
+                        self.scratch_node_dedup.clearRetainingCapacity();
+                    }
                     try self.scratch_node_dedup.ensureTotalCapacity(self.allocator, old_len);
 
                     var write_idx: usize = 0;
@@ -1682,6 +1698,162 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
 
             self.clean = true;
             return total_merges;
+        }
+
+        fn parallelCanonicalizeDirtyClasses(
+            self: *Self,
+            pool: *parallel_mod.ParallelPool,
+            worklist: []const Id,
+        ) Allocator.Error!void {
+            const Upsert = struct { node: Language, cid: Id };
+            const WorkerState = struct {
+                arena: std.heap.ArenaAllocator,
+                removed: std.ArrayList(Language) = .empty,
+                upserts: std.ArrayList(Upsert) = .empty,
+                dups_removed: usize = 0,
+                err: ?Allocator.Error = null,
+            };
+
+            const nw = pool.num_workers;
+            const states = try self.allocator.alloc(WorkerState, nw);
+            var init_cnt: usize = 0;
+            defer {
+                for (states[0..init_cnt]) |*st| st.arena.deinit();
+                self.allocator.free(states);
+            }
+            for (0..nw) |w| {
+                states[w] = .{ .arena = std.heap.ArenaAllocator.init(self.allocator) };
+                init_cnt += 1;
+            }
+
+            const Task = struct {
+                eg: *Self,
+                worklist: []const Id,
+                states: []WorkerState,
+                next_idx: std.atomic.Value(usize),
+
+                fn run(raw: *anyopaque, tid: usize, _: usize) void {
+                    const t: *@This() = @ptrCast(@alignCast(raw));
+                    const st = &t.states[tid];
+                    const aa = st.arena.allocator();
+                    var dedup: NodeDedupMap = .empty;
+                    const chunk_size: usize = 32;
+
+                    while (true) {
+                        const start = t.next_idx.fetchAdd(chunk_size, .monotonic);
+                        if (start >= t.worklist.len) break;
+                        const end = @min(t.worklist.len, start + chunk_size);
+                        for (t.worklist[start..end]) |cid| {
+                            const eclass = t.eg.getClassPtrCanonical(cid) orelse continue;
+                            const old_len = eclass.nodes.items.len;
+                            if (old_len == 1) {
+                                const node = &eclass.nodes.items[0];
+                                const mod = t.eg.hasNonCanonicalChild(node);
+                                if (mod) {
+                                    st.removed.append(aa, node.*) catch |e| {
+                                        st.err = e;
+                                        return;
+                                    };
+                                    t.eg.canonicalizeNodeConst(node);
+                                }
+                                if (mod or (t.eg.hashcons.get(node.*) orelse Id.invalid) != cid) {
+                                    st.upserts.append(aa, .{ .node = node.*, .cid = cid }) catch |e| {
+                                        st.err = e;
+                                        return;
+                                    };
+                                }
+                                continue;
+                            }
+                            if (dedup.capacity() > 512 and old_len <= 128) {
+                                dedup = .empty;
+                            } else {
+                                dedup.clearRetainingCapacity();
+                            }
+                            dedup.ensureTotalCapacity(aa, old_len) catch |e| {
+                                st.err = e;
+                                return;
+                            };
+                            var write_idx: usize = 0;
+                            for (eclass.nodes.items) |*node| {
+                                const mod = t.eg.hasNonCanonicalChild(node);
+                                if (mod) {
+                                    st.removed.append(aa, node.*) catch |e| {
+                                        st.err = e;
+                                        return;
+                                    };
+                                    t.eg.canonicalizeNodeConst(node);
+                                }
+                                const gop = dedup.getOrPutAssumeCapacity(node.*);
+                                if (!gop.found_existing) {
+                                    eclass.nodes.items[write_idx] = node.*;
+                                    write_idx += 1;
+                                    if (mod or (t.eg.hashcons.get(node.*) orelse Id.invalid) != cid) {
+                                        st.upserts.append(aa, .{ .node = node.*, .cid = cid }) catch |e| {
+                                            st.err = e;
+                                            return;
+                                        };
+                                    }
+                                }
+                            }
+                            eclass.nodes.shrinkRetainingCapacity(write_idx);
+                            st.dups_removed += (old_len - write_idx);
+                        }
+                    }
+                }
+            };
+
+            var task = Task{
+                .eg = self,
+                .worklist = worklist,
+                .states = states,
+                .next_idx = std.atomic.Value(usize).init(0),
+            };
+            pool.dispatch(&task, Task.run);
+
+            for (states) |*st| {
+                if (st.err) |e| return e;
+            }
+            for (states) |*st| {
+                self.total_nodes -= st.dups_removed;
+            }
+            // Deterministic two-sweep hashcons commit: remove all stale keys, then upsert all canonical keys!
+            for (states) |*st| {
+                for (st.removed.items) |old_node| {
+                    _ = self.hashcons.fetchRemove(old_node);
+                }
+            }
+            for (states) |*st| {
+                for (st.upserts.items) |up| {
+                    if (self.hashcons.getPtr(up.node)) |hc_val| {
+                        hc_val.* = up.cid;
+                    } else {
+                        try self.hashcons.put(self.allocator, up.node, up.cid);
+                    }
+                }
+            }
+            // Deterministic exact-order delta & op-index bookkeeping!
+            if (self.epoch_tracking) {
+                for (worklist) |cid| {
+                    const eclass = self.getClassPtrCanonical(cid) orelse continue;
+                    try self.modified_log.append(self.allocator, cid);
+                    var seen_tags: u64 = 0;
+                    for (eclass.nodes.items) |*dn| {
+                        const tag: u16 = @intCast(lang_mod.opTag(Language, dn));
+                        if (tag < 64) {
+                            const bit = @as(u64, 1) << @as(u6, @intCast(tag));
+                            if ((seen_tags & bit) != 0) continue;
+                            seen_tags |= bit;
+                        }
+                        try self.delta_nodes.record(self.allocator, tag, cid);
+                    }
+                }
+            }
+        }
+
+        fn canonicalizeNodeConst(self: *const Self, node: *Language) void {
+            for (node.childrenMut()) |*child| {
+                child.* = self.find(child.*);
+            }
         }
 
         fn findCongruentOrigin(self: *const Self, hint: Id, canon: Id, target_canon_node: *const Language) Id {
@@ -1736,8 +1908,16 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
                 }
             }
 
-            self.scratch_parent_dedup.clearRetainingCapacity();
-            defer self.scratch_parent_dedup.clearRetainingCapacity();
+            if (self.scratch_parent_dedup.count() > 0) {
+                self.scratch_parent_dedup.clearRetainingCapacity();
+            }
+            defer {
+                if (self.scratch_parent_dedup.capacity() > 512) {
+                    self.scratch_parent_dedup.clearAndFree(self.allocator);
+                } else if (self.scratch_parent_dedup.count() > 0) {
+                    self.scratch_parent_dedup.clearRetainingCapacity();
+                }
+            }
 
             while (cur != invalid_edge) {
                 const slot_idx = cur;

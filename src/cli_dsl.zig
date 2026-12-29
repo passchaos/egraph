@@ -1966,11 +1966,22 @@ pub const DslSession = struct {
         } else self.mem_snapshots.get(path) orelse return error.SnapshotIoError;
         const vr = try proof_verifier_mod.verifyProofBytes(self.allocator, bytes, &.{});
         self.telemetry.proofs_verified += 1;
-        try out_buf.print(self.allocator, "ok EGPRF01 terms={d} steps={d} cong={d} rules={d}\n", .{
-            vr.terms_checked,
-            vr.steps_checked,
-            vr.cong_steps_checked,
-            vr.rule_steps_checked,
-        });
+        if (vr.version >= proof_cert_mod.format_version_v2) {
+            try out_buf.print(self.allocator, "ok EGPRF02 terms={d} steps={d} cong={d} rules={d} ac={d} alpha={d}\n", .{
+                vr.terms_checked,
+                vr.steps_checked,
+                vr.cong_steps_checked,
+                vr.rule_steps_checked,
+                vr.ac_steps_checked,
+                vr.alpha_steps_checked,
+            });
+        } else {
+            try out_buf.print(self.allocator, "ok EGPRF01 terms={d} steps={d} cong={d} rules={d}\n", .{
+                vr.terms_checked,
+                vr.steps_checked,
+                vr.cong_steps_checked,
+                vr.rule_steps_checked,
+            });
+        }
     }
 };

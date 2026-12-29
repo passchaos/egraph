@@ -440,9 +440,9 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
                             }
                             total_cand_work += cand_len;
 
-                            // Shard candidate e-classes across workers for balanced multi-core E-Machine scaling!
+                            // G18 Fine-grained lock-free work-stealing shards across workers for 50k-200k scaling!
                             const num_chunks: usize = if (cand_len >= 128)
-                                @min(p.num_workers * 2, (cand_len + 63) / 64)
+                                @min(p.num_workers * 8, (cand_len + 63) / 64)
                             else
                                 1;
 
@@ -715,8 +715,8 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
                     }
                 }
 
-                // Phase 3: Rebuild congruence closure and analysis fixpoint.
-                const rebuild_merges = try egraph.rebuild();
+                // Phase 3: Rebuild congruence closure and analysis fixpoint (parallel when pool active!).
+                const rebuild_merges = try egraph.rebuildWithPool(pool);
                 try egraph.advanceEpoch();
 
                 const iter_elapsed: u64 = if (self.config.io) |io|
@@ -1289,7 +1289,7 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
                     }
 
                     // Phase 3: Rebuild
-                    const rebuild_merges = try ex.egraph.rebuild();
+                    const rebuild_merges = try ex.egraph.rebuildWithPool(ex.pool);
                     try ex.egraph.advanceEpoch();
 
                     const iter_elapsed: u64 = if (ex.cfg.io) |io|

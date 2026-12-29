@@ -19,6 +19,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Id = @import("id.zig").Id;
 const ParallelPool = @import("parallel.zig").ParallelPool;
+const proof_cert_mod = @import("proof_cert.zig");
 
 /// Named binder / tensor-axis slot identifier.
 /// Values `< binder_base` are free/public slots; values `>= binder_base` are
@@ -1546,6 +1547,90 @@ pub const SlottedEGraph = struct {
             if (m == 0) break;
         }
         return total;
+    }
+
+    /// Evaluates two slotted expression trees inside `self`, verifies they are
+    /// alpha-equivalent via `areEquiv`, and exports an independently verifiable
+    /// `EGPRF02` DAG proof certificate (`proof_verifier.verifyCert`).
+    pub fn exportAlphaProofCert(
+        self: *SlottedEGraph,
+        allocator: Allocator,
+        lhs_nodes: []const proof_cert_mod.ExprTermNode,
+        lhs_root: u32,
+        rhs_nodes: []const proof_cert_mod.ExprTermNode,
+        rhs_root: u32,
+        binder_op: u16,
+        var_op: u16,
+    ) proof_cert_mod.CertError!proof_cert_mod.DagProofCert {
+        const evalSlotted = struct {
+            fn go(
+                g: *SlottedEGraph,
+                alloc: Allocator,
+                nodes: []const proof_cert_mod.ExprTermNode,
+                idx: u32,
+                b_op: u16,
+                v_op: u16,
+                memo: []?AppliedId,
+            ) proof_cert_mod.CertError!AppliedId {
+                if (idx >= nodes.len) return error.MalformedCertificate;
+                if (memo[idx]) |a| return a.clone(g.allocator);
+                const n = nodes[idx];
+                var children = try alloc.alloc(AppliedId, n.children.len);
+                var filled: usize = 0;
+                defer {
+                    for (children[0..filled]) |*c| c.deinit(g.allocator);
+                    alloc.free(children);
+                }
+                for (n.children, 0..) |ci, i| {
+                    if (ci >= idx) return error.MalformedCertificate;
+                    children[i] = try go(g, alloc, nodes, ci, b_op, v_op, memo);
+                    filled += 1;
+                }
+                var bind_buf: [1]Slot = undefined;
+                var dir_buf: [1]Slot = undefined;
+                const binders: []const Slot = if (n.op == b_op) blk: {
+                    bind_buf[0] = Slot.fromIndex(@intCast(n.payload));
+                    break :blk bind_buf[0..1];
+                } else &.{};
+                const direct: []const Slot = if (n.op == v_op and n.children.len == 0) blk: {
+                    dir_buf[0] = Slot.fromIndex(@intCast(n.payload));
+                    break :blk dir_buf[0..1];
+                } else &.{};
+                const payload: i64 = if (n.op == b_op or (n.op == v_op and n.children.len == 0)) 0 else n.payload;
+                var res = try g.add(.{
+                    .op = n.op,
+                    .payload = payload,
+                    .binders = binders,
+                    .direct_slots = direct,
+                    .children = children,
+                });
+                errdefer res.deinit(g.allocator);
+                memo[idx] = try res.clone(g.allocator);
+                return res;
+            }
+        }.go;
+
+        const ml = try allocator.alloc(?AppliedId, lhs_nodes.len);
+        defer {
+            for (ml) |*m| if (m.*) |*a| a.deinit(self.allocator);
+            allocator.free(ml);
+        }
+        @memset(ml, null);
+        const mr = try allocator.alloc(?AppliedId, rhs_nodes.len);
+        defer {
+            for (mr) |*m| if (m.*) |*a| a.deinit(self.allocator);
+            allocator.free(mr);
+        }
+        @memset(mr, null);
+
+        var la = try evalSlotted(self, allocator, lhs_nodes, lhs_root, binder_op, var_op, ml);
+        defer la.deinit(self.allocator);
+        var ra = try evalSlotted(self, allocator, rhs_nodes, rhs_root, binder_op, var_op, mr);
+        defer ra.deinit(self.allocator);
+        if (self.dirty or self.dirty_worklist.items.len > 0) _ = try self.rebuild();
+        if (!try self.areEquiv(la, ra)) return error.NotEquivalent;
+
+        return proof_cert_mod.buildAlphaEquivProofCert(allocator, lhs_nodes, lhs_root, rhs_nodes, rhs_root, binder_op, var_op);
     }
 
     /// Joint capture-avoiding Beta + Eta normalization saturating until fixpoint (`max_iters`).

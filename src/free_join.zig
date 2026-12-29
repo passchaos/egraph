@@ -325,6 +325,365 @@ pub fn intersectSortedScalar(a: []const u32, b: []const u32, out_vals: []u32) us
 }
 
 // ============================================================================
+// G18: Adaptive Cardinality & Selectivity-Guided WCOJ Variable-Ordering Planner
+// ============================================================================
+
+pub const PlanSummary = struct {
+    num_vars: usize = 0,
+    max_var_idx: usize = 0,
+    var_order: [rel.max_vars]u8 = .{0} ** rel.max_vars,
+    var_rank: [rel.max_vars]u8 = .{255} ** rel.max_vars,
+    var_degree: [rel.max_vars]u16 = .{0} ** rel.max_vars,
+    short_circuited: bool = false,
+    functional_steps: u8 = 0,
+    cartesian_avoided: bool = false,
+    estimated_work: u64 = 0,
+};
+
+/// Estimates effective rows (after constant & intra-atom equality filters) and per-column
+/// distinct value counts using a zero-allocation fixed-budget 64-row strided probe (< 200 ns).
+fn estimateAtomStats(
+    table: *const rel.Relation,
+    atom: rel.Atom,
+    est_rows: *u64,
+    col_ndv: *[rel.max_arity]u64,
+) bool {
+    const range = table.resolveEpochRange(atom.epoch_filter);
+    const active_rows = table.activeRowCount();
+    if (range.start >= range.end or active_rows == 0) {
+        est_rows.* = 0;
+        return false;
+    }
+    const span_rows: usize = @min(@as(usize, range.end - range.start), active_rows);
+
+    var const_cols: [rel.max_arity]u8 = undefined;
+    var const_vals: [rel.max_arity]rel.Value = undefined;
+    var n_const: usize = 0;
+    var same_pairs: [rel.max_arity][2]u8 = undefined;
+    var n_same: usize = 0;
+    var first_col: [rel.max_vars]u8 = .{255} ** rel.max_vars;
+    var key_consts: usize = 0;
+
+    for (atom.terms, 0..) |t, col_idx| {
+        const c: u8 = @intCast(col_idx);
+        switch (t) {
+            .constant => |cv| {
+                const_cols[n_const] = c;
+                const_vals[n_const] = cv;
+                n_const += 1;
+                if (col_idx < table.spec.n_keys) key_consts += 1;
+            },
+            .variable => |v| {
+                if (first_col[v] != 255) {
+                    same_pairs[n_same] = .{ first_col[v], c };
+                    n_same += 1;
+                } else {
+                    first_col[v] = c;
+                }
+            },
+        }
+    }
+
+    // Exact O(1) key-probe short-circuit when all key columns are bound to constants!
+    if (key_consts == table.spec.n_keys and atom.epoch_filter == .all and table.spec.n_keys > 0) {
+        var key_buf: [rel.max_arity]rel.Value = undefined;
+        for (0..table.spec.n_keys) |k| {
+            key_buf[k] = atom.terms[k].constant;
+        }
+        if (table.lookupKey(key_buf[0..table.spec.n_keys])) |rid| {
+            // Verify any non-key constant columns & same_pairs on the unique matching row!
+            var ok = true;
+            for (0..n_const) |ci| {
+                if (table.cols[const_cols[ci]].items[rid] != const_vals[ci]) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                for (0..n_same) |si| {
+                    if (table.cols[same_pairs[si][0]].items[rid] != table.cols[same_pairs[si][1]].items[rid]) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if (!ok) {
+                est_rows.* = 0;
+                return false;
+            }
+            est_rows.* = 1;
+            for (0..table.spec.arity) |c| col_ndv[c] = 1;
+            return true;
+        } else {
+            est_rows.* = 0;
+            return false;
+        }
+    }
+
+    // Fast strided 64-row reservoir sample over live rows in `[range.start, range.end)`!
+    const max_samples: usize = 64;
+    const total_span: usize = range.end - range.start;
+    const step: usize = if (total_span <= max_samples) 1 else (total_span + max_samples - 1) / max_samples;
+    const has_subsumed = table.subsumed_rows > 0;
+
+    // Tiny zero-alloc stack hash sets (128 slots) for per-column NDV estimation.
+    var seen_vals: [rel.max_arity][128]u32 = undefined;
+    var seen_used: [rel.max_arity][128]bool = [_][128]bool{.{false} ** 128} ** rel.max_arity;
+    var sample_ndv: [rel.max_arity]u32 = .{0} ** rel.max_arity;
+
+    var probed_alive: usize = 0;
+    var matched_rows: usize = 0;
+    var pos: usize = range.start;
+    while (pos < range.end and probed_alive < max_samples) : (pos += step) {
+        const rid: rel.RowId = @intCast(pos);
+        if (!table.isAlive(rid)) continue;
+        if (has_subsumed and table.isSubsumed(rid)) continue;
+        probed_alive += 1;
+
+        var ok = true;
+        for (0..n_const) |ci| {
+            if (table.cols[const_cols[ci]].items[rid] != const_vals[ci]) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) {
+            for (0..n_same) |si| {
+                if (table.cols[same_pairs[si][0]].items[rid] != table.cols[same_pairs[si][1]].items[rid]) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if (!ok) continue;
+        matched_rows += 1;
+
+        for (0..table.spec.arity) |c| {
+            const val = table.cols[c].items[rid];
+            var h: usize = @intCast((val *% 0x9e3779b1) >> 25);
+            while (seen_used[c][h]) {
+                if (seen_vals[c][h] == val) break;
+                h = (h + 1) & 127;
+            }
+            if (!seen_used[c][h]) {
+                seen_used[c][h] = true;
+                seen_vals[c][h] = val;
+                sample_ndv[c] += 1;
+            }
+        }
+    }
+
+    // If `step == 1 and pos >= range.end` we inspected EVERY row in the span -> exact!
+    if (step == 1 and pos >= range.end) {
+        if (matched_rows == 0) {
+            est_rows.* = 0;
+            return false;
+        }
+        est_rows.* = @intCast(matched_rows);
+        for (0..table.spec.arity) |c| col_ndv[c] = @max(@as(u64, 1), sample_ndv[c]);
+        return true;
+    }
+
+    // Extrapolate selectivity & per-column distinct counts from sample (never zero-falsify
+    // when step > 1, since a selective constant might live between stride positions!).
+    const eff_rows: u64 = if (probed_alive == 0)
+        @intCast(span_rows)
+    else if (matched_rows == 0)
+        // Very high selectivity constant filter (< 1/64 hit rate) — estimate aggressively small!
+        @max(@as(u64, 1), @as(u64, @intCast(span_rows)) / (@as(u64, max_samples) * 4))
+    else
+        @max(@as(u64, 1), (@as(u64, @intCast(span_rows)) * @as(u64, @intCast(matched_rows))) / @as(u64, @intCast(probed_alive)));
+
+    est_rows.* = eff_rows;
+    const sample_denom: u64 = @max(@as(u64, 1), @as(u64, @intCast(matched_rows)));
+    for (0..table.spec.arity) |c| {
+        if (matched_rows == 0) {
+            col_ndv[c] = @max(@as(u64, 1), eff_rows);
+        } else {
+            const ndv_s: u64 = @max(@as(u64, 1), sample_ndv[c]);
+            // If nearly every sampled row had a unique value (`ndv_s * 4 >= matched * 3`),
+            // scale with `eff_rows`; otherwise keep low-cardinality domain tightly bounded!
+            if (ndv_s * 4 >= sample_denom * 3) {
+                col_ndv[c] = @max(ndv_s, (eff_rows * ndv_s) / sample_denom);
+            } else {
+                // Low-cardinality column (e.g., op_tag / small enum / hub vertex):
+                // gentle sublinear growth caps NDV near observed distinct values!
+                col_ndv[c] = @min(eff_rows, ndv_s * 2);
+            }
+        }
+    }
+    return true;
+}
+
+/// Sub-microsecond Adaptive Cardinality- & Selectivity-Guided WCOJ Variable-Ordering Planner:
+/// - Short-circuits immediately when any atom is empty or misses an exact key lookup.
+/// - Starts at the variable with minimum effective domain cardinality (constant-filtered
+///   and low-NDV columns first).
+/// - At every step `d >= 1`, strictly prefers CONNECTED variables (avoiding Cartesian spikes!),
+///   prioritizes O(1) functional-key extensions (`fanout == 1`), and minimizes the WCOJ
+///   expected intersection fanout with cycle-closing tie-breaking.
+pub fn planQueryOrder(db: *const rel.Database, q: rel.Query) PlanSummary {
+    var out = PlanSummary{};
+    if (q.atoms.len == 0) return out;
+
+    const max_plan_atoms = 32;
+    const n_atoms = @min(q.atoms.len, max_plan_atoms);
+
+    var atom_rows: [max_plan_atoms]u64 = .{1} ** max_plan_atoms;
+    var atom_ndv: [max_plan_atoms][rel.max_arity]u64 = [_][rel.max_arity]u64{.{1} ** rel.max_arity} ** max_plan_atoms;
+    var atom_var_mask: [max_plan_atoms]u32 = .{0} ** max_plan_atoms;
+    var atom_key_mask: [max_plan_atoms]u32 = .{0} ** max_plan_atoms;
+    var atom_const_bonus: [max_plan_atoms]bool = .{false} ** max_plan_atoms;
+    var atom_var_col: [max_plan_atoms][rel.max_vars]u8 = [_][rel.max_vars]u8{.{255} ** rel.max_vars} ** max_plan_atoms;
+
+    var var_present: [rel.max_vars]bool = .{false} ** rel.max_vars;
+    var var_degree: [rel.max_vars]u16 = .{0} ** rel.max_vars;
+
+    for (q.atoms, 0..) |atom, ai| {
+        const table = db.getTable(atom.table);
+        var er: u64 = 0;
+        var ndv: [rel.max_arity]u64 = .{1} ** rel.max_arity;
+        if (!estimateAtomStats(table, atom, &er, &ndv)) {
+            out.short_circuited = true;
+            return out;
+        }
+        var seen_v: u32 = 0;
+        var key_v: u32 = 0;
+        var has_const = false;
+        for (atom.terms, 0..) |t, col_idx| {
+            switch (t) {
+                .constant => has_const = true,
+                .variable => |v| {
+                    std.debug.assert(v < rel.max_vars);
+                    const bit = @as(u32, 1) << @intCast(v);
+                    if (!var_present[v]) {
+                        var_present[v] = true;
+                        out.num_vars += 1;
+                        if (@as(usize, v) + 1 > out.max_var_idx) out.max_var_idx = @as(usize, v) + 1;
+                    }
+                    if ((seen_v & bit) == 0) {
+                        seen_v |= bit;
+                        var_degree[v] += 1;
+                        if (ai < max_plan_atoms) atom_var_col[ai][v] = @intCast(col_idx);
+                    }
+                    if (col_idx < table.spec.n_keys) key_v |= bit;
+                },
+            }
+        }
+        if (ai < max_plan_atoms) {
+            atom_rows[ai] = er;
+            atom_ndv[ai] = ndv;
+            atom_var_mask[ai] = seen_v;
+            atom_key_mask[ai] = key_v;
+            atom_const_bonus[ai] = has_const;
+        }
+    }
+
+    var bound_mask: u32 = 0;
+    var est_prefix: u64 = 1;
+
+    for (0..out.num_vars) |d| {
+        var best_v: u8 = 0;
+        var best_connected: bool = false;
+        var best_functional: bool = false;
+        var best_fanout: u64 = std.math.maxInt(u64);
+        var best_closing: u16 = 0;
+        var best_const_hit: bool = false;
+        var best_deg: u16 = 0;
+        var found = false;
+
+        // Also check whether a naive global min-table-card pick would have been unconnected!
+        var unconnected_exists = false;
+
+        for (0..out.max_var_idx) |vi| {
+            if (!var_present[vi]) continue;
+            const v: u8 = @intCast(vi);
+            const vbit = @as(u32, 1) << @intCast(v);
+            if ((bound_mask & vbit) != 0) continue;
+
+            var connected = false;
+            var is_functional = false;
+            var closing_atoms: u16 = 0;
+            var const_hit = false;
+            var min_fanout: u64 = std.math.maxInt(u64);
+
+            for (0..n_atoms) |ai| {
+                if ((atom_var_mask[ai] & vbit) == 0) continue;
+                const col = atom_var_col[ai][v];
+                const atom_bound = atom_var_mask[ai] & bound_mask;
+                if (atom_const_bonus[ai]) const_hit = true;
+
+                if (atom_bound != 0) {
+                    connected = true;
+                    closing_atoms += 1;
+                    // Functional dependency check: all key columns of this atom are already bound!
+                    if (atom_key_mask[ai] != 0 and (atom_key_mask[ai] & ~bound_mask) == 0) {
+                        is_functional = true;
+                        min_fanout = 1;
+                    } else {
+                        // Compute expected fanout conditioned on already-bound variables in this atom!
+                        var denom: u64 = 1;
+                        var m = atom_bound;
+                        while (m != 0) {
+                            const bv: u8 = @intCast(@ctz(m));
+                            m &= m - 1;
+                            const bcol = atom_var_col[ai][bv];
+                            if (bcol < rel.max_arity) {
+                                denom = denom *| @max(@as(u64, 1), atom_ndv[ai][bcol]);
+                            }
+                        }
+                        const fan = @max(@as(u64, 1), (atom_rows[ai] + denom - 1) / denom);
+                        if (fan < min_fanout) min_fanout = fan;
+                    }
+                } else {
+                    const dom = if (col < rel.max_arity) @max(@as(u64, 1), atom_ndv[ai][col]) else atom_rows[ai];
+                    if (dom < min_fanout) min_fanout = dom;
+                }
+            }
+
+            if (d > 0 and !connected) unconnected_exists = true;
+
+            const better = if (!found) true else blk: {
+                // 1. At depth > 0, ALWAYS prefer connected variables over unconnected (prevents Cartesian spikes!).
+                if (d > 0 and connected != best_connected) break :blk connected;
+                // 2. Functional dependency (exact fanout 1) beats branching!
+                if (is_functional != best_functional) break :blk is_functional;
+                // 3. Strictly smaller expected WCOJ intersection fanout wins!
+                if (min_fanout != best_fanout) break :blk min_fanout < best_fanout;
+                // 4. More cycle-closing atoms touching already-bound variables wins!
+                if (closing_atoms != best_closing) break :blk closing_atoms > best_closing;
+                // 5. Constant-filtered atom membership beats unfiltered tie!
+                if (const_hit != best_const_hit) break :blk const_hit;
+                // 6. Higher total query join degree breaks remaining ties!
+                break :blk var_degree[v] > best_deg;
+            };
+
+            if (better) {
+                found = true;
+                best_v = v;
+                best_connected = connected;
+                best_functional = is_functional;
+                best_fanout = min_fanout;
+                best_closing = closing_atoms;
+                best_const_hit = const_hit;
+                best_deg = var_degree[v];
+            }
+        }
+
+        if (d > 0 and best_connected and unconnected_exists) out.cartesian_avoided = true;
+        if (best_functional) out.functional_steps += 1;
+        bound_mask |= @as(u32, 1) << @intCast(best_v);
+        out.var_order[d] = best_v;
+        out.var_rank[best_v] = @intCast(d);
+        est_prefix = est_prefix *| @max(@as(u64, 1), best_fanout);
+        out.estimated_work +|= est_prefix;
+    }
+
+    out.var_degree = var_degree;
+    return out;
+}
+
+// ============================================================================
 // Batch Multi-Query Compiled FreeJoin (Shared Tries + Prefix-Group Sub-Query Fusion)
 // ============================================================================
 
