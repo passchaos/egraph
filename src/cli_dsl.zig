@@ -585,6 +585,29 @@ pub const DslSession = struct {
                 else => return error.SyntaxError,
             };
             return self.cmdLoadDbSnapshot(path);
+        } else if (std.mem.eql(u8, head, "checkpoint")) {
+            if (list.len != 1) return error.ArityMismatch;
+            const eg_tok = try self.egraph.checkpoint();
+            errdefer self.egraph.rollback(eg_tok) catch {};
+            _ = try self.db.checkpoint();
+            try out_buf.print(self.allocator, "ok checkpoint depth={d}\n", .{eg_tok.depth});
+            return;
+        } else if (std.mem.eql(u8, head, "commit")) {
+            if (list.len != 1) return error.ArityMismatch;
+            const d = self.egraph.checkpointDepth();
+            if (d == 0 or self.db.checkpointDepth() != d) return error.SyntaxError;
+            try self.egraph.commitCheckpoint(.{ .depth = d });
+            try self.db.commitCheckpoint(.{ .depth = d });
+            try out_buf.print(self.allocator, "ok commit depth={d}\n", .{d - 1});
+            return;
+        } else if (std.mem.eql(u8, head, "rollback")) {
+            if (list.len != 1) return error.ArityMismatch;
+            const d = self.egraph.checkpointDepth();
+            if (d == 0 or self.db.checkpointDepth() != d) return error.SyntaxError;
+            try self.egraph.rollback(.{ .depth = d });
+            try self.db.rollback(.{ .depth = d });
+            try out_buf.print(self.allocator, "ok rollback depth={d}\n", .{d - 1});
+            return;
         } else if (std.mem.eql(u8, head, "verify-snapshot")) {
             if (list.len != 2) return error.ArityMismatch;
             const path = switch (list[1]) {

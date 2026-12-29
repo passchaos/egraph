@@ -27,6 +27,8 @@ const Value = rel.Value;
 const EGraph = @import("egraph.zig").EGraph;
 const NoAnalysis = @import("analysis.zig").NoAnalysis;
 const treewidth_mod = @import("treewidth.zig");
+const pareto_mod = @import("extract_pareto.zig");
+const opt_mod = @import("optimal_extract.zig");
 
 pub const max_extract_children: usize = 8;
 
@@ -43,6 +45,12 @@ pub const TermTableSpec = struct {
     base_cost: f64 = 1.0,
     /// Optional column holding an integer additive cost payload on the row itself.
     cost_col: ?u8 = null,
+    /// Optional output buffer size in bytes for peak-memory Pareto extraction.
+    output_bytes: u64 = 0,
+    /// Optional temporary scratch workspace bytes for peak-memory Pareto extraction.
+    scratch_bytes: u64 = 0,
+    /// Optional destructively aliased child index (in-place reuse) for Pareto extraction.
+    alias_input: ?u32 = null,
 };
 
 pub const RelCostFn = *const fn (
@@ -823,4 +831,329 @@ pub fn extractRelationalDagOptimal(
         out.roots.appendAssumeCapacity(@intCast(rid.index()));
     }
     return out;
+}
+
+pub const RelParetoPoint = struct {
+    dag: RelDagExpr,
+    schedule: []u32,
+    latency: f64,
+    peak_bytes: u64,
+    search_states: usize,
+    is_exact: bool,
+
+    pub fn deinit(self: *RelParetoPoint, allocator: Allocator) void {
+        self.dag.deinit(allocator);
+        allocator.free(self.schedule);
+        self.* = undefined;
+    }
+};
+
+pub const RelParetoFrontier = struct {
+    points: []RelParetoPoint,
+    solves: usize,
+    total_search_states: usize,
+    treewidth: usize,
+    is_complete: bool,
+
+    pub fn deinit(self: *RelParetoFrontier, allocator: Allocator) void {
+        for (self.points) |*pt| pt.deinit(allocator);
+        allocator.free(self.points);
+        self.* = undefined;
+    }
+
+    pub fn verifyNonDominated(self: *const RelParetoFrontier) bool {
+        if (self.points.len <= 1) return true;
+        for (0..self.points.len - 1) |i| {
+            if (!(self.points[i].latency < self.points[i + 1].latency)) return false;
+            if (!(self.points[i].peak_bytes > self.points[i + 1].peak_bytes)) return false;
+        }
+        return true;
+    }
+};
+
+const RelCandPeakCost = struct {
+    costs: []const f64,
+    out_bytes: []const u64,
+    scratch_bytes: []const u64,
+    alias_inputs: []const ?u32,
+
+    pub fn nodeCost(self: *const RelCandPeakCost, node: *const RelTermNode) f64 {
+        if (node.cand_idx >= self.costs.len) return std.math.inf(f64);
+        return self.costs[node.cand_idx];
+    }
+
+    pub fn outputBytes(self: *const RelCandPeakCost, node: *const RelTermNode) u64 {
+        if (node.cand_idx >= self.out_bytes.len) return 0;
+        return self.out_bytes[node.cand_idx];
+    }
+
+    pub fn scratchBytes(self: *const RelCandPeakCost, node: *const RelTermNode) u64 {
+        if (node.cand_idx >= self.scratch_bytes.len) return 0;
+        return self.scratch_bytes[node.cand_idx];
+    }
+
+    pub fn aliasInput(self: *const RelCandPeakCost, node: *const RelTermNode) ?u32 {
+        if (node.cand_idx >= self.alias_inputs.len) return null;
+        return self.alias_inputs[node.cand_idx];
+    }
+};
+
+pub const RelParetoError = RelExtractError || opt_mod.PeakExtractError;
+
+/// Computes the exact non-dominated `(latency, peak_live_bytes)` Pareto frontier directly
+/// over relational `Database` term tables (honoring `base_cost`, `cost_col`, custom
+/// `cost_fn`, external `:merge min` `lattice_cost_table`, `output_bytes`, `scratch_bytes`,
+/// and `alias_input`!).
+pub fn extractRelationalParetoFrontier(
+    allocator: Allocator,
+    db: *const Database,
+    specs: []const TermTableSpec,
+    roots: []const Value,
+    config: RelExtractConfig,
+    pareto_cfg: pareto_mod.ParetoConfig,
+) RelParetoError!RelParetoFrontier {
+    if (roots.len == 0) return error.EmptyRoots;
+    if (specs.len == 0) return error.InvalidTableSpec;
+    if (config.lattice_cost_table) |lt| {
+        if (lt.index() >= db.tables.items.len) return error.InvalidTableSpec;
+    }
+
+    const rspecs = try resolveSpecs(allocator, db, specs);
+    defer allocator.free(rspecs);
+
+    var max_id: Value = 0;
+    var total_rows: usize = 0;
+    for (roots) |r| {
+        const cr = db.uf.find(r);
+        if (cr > max_id) max_id = cr;
+    }
+    for (rspecs) |*rs| {
+        const tbl = db.getTable(rs.table);
+        total_rows += tbl.rowCount();
+        for (0..tbl.num_rows) |ri| {
+            const r: RowId = @intCast(ri);
+            if (!tbl.isAlive(r)) continue;
+            if (!config.include_subsumed and tbl.isSubsumed(r)) continue;
+            const oc = db.uf.find(tbl.cols[rs.output_col].items[r]);
+            if (oc > max_id) max_id = oc;
+            for (rs.child_cols[0..rs.num_children]) |cc| {
+                const cv = db.uf.find(tbl.cols[cc].items[r]);
+                if (cv > max_id) max_id = cv;
+            }
+        }
+    }
+
+    var indexer = try ClassIndexer.init(allocator, max_id, total_rows + roots.len);
+    defer indexer.deinit(allocator);
+
+    const root_cls = try allocator.alloc(u32, roots.len);
+    defer allocator.free(root_cls);
+    for (roots, 0..) |r, ri| {
+        root_cls[ri] = try indexer.getOrPut(allocator, db.uf.find(r));
+    }
+
+    var cands: std.ArrayList(FlatCandidate) = .empty;
+    defer cands.deinit(allocator);
+    try cands.ensureTotalCapacity(allocator, total_rows);
+
+    var row_vals: [rel.max_arity]Value = undefined;
+    for (rspecs, 0..) |*rs, si| {
+        const tbl = db.getTable(rs.table);
+        for (0..tbl.num_rows) |ri| {
+            const r: RowId = @intCast(ri);
+            if (!tbl.isAlive(r)) continue;
+            if (!config.include_subsumed and tbl.isSubsumed(r)) continue;
+            tbl.getRow(r, row_vals[0..rs.arity]);
+            const oc = db.uf.find(row_vals[rs.output_col]);
+            const c_idx = try indexer.getOrPut(allocator, oc);
+            var fc = FlatCandidate{
+                .spec_idx = @intCast(si),
+                .row_id = r,
+                .class_idx = c_idx,
+                .node_cost = evalRowCost(db, rs, r, row_vals[0..rs.arity], oc, config),
+                .num_children = rs.num_children,
+            };
+            for (rs.child_cols[0..rs.num_children], 0..) |cc, ci| {
+                fc.children[ci] = try indexer.getOrPut(allocator, db.uf.find(row_vals[cc]));
+            }
+            try cands.append(allocator, fc);
+        }
+    }
+
+    const n_classes = indexer.canon_ids.items.len;
+    const c_counts = try allocator.alloc(u32, n_classes + 1);
+    defer allocator.free(c_counts);
+    @memset(c_counts, 0);
+    for (cands.items) |*fc| c_counts[fc.class_idx + 1] += 1;
+    for (0..n_classes) |i| c_counts[i + 1] += c_counts[i];
+    const c_edges = try allocator.alloc(u32, cands.items.len);
+    defer allocator.free(c_edges);
+    const c_fill = try allocator.alloc(u32, n_classes);
+    defer allocator.free(c_fill);
+    @memcpy(c_fill, c_counts[0..n_classes]);
+    for (cands.items, 0..) |*fc, ci| {
+        c_edges[c_fill[fc.class_idx]] = @intCast(ci);
+        c_fill[fc.class_idx] += 1;
+    }
+
+    const reachable = try allocator.alloc(bool, n_classes);
+    defer allocator.free(reachable);
+    @memset(reachable, false);
+    var bfs: std.ArrayList(u32) = .empty;
+    defer bfs.deinit(allocator);
+    for (root_cls) |rc| {
+        if (!reachable[rc]) {
+            reachable[rc] = true;
+            try bfs.append(allocator, rc);
+        }
+    }
+    var head: usize = 0;
+    while (head < bfs.items.len) : (head += 1) {
+        const cls = bfs.items[head];
+        for (c_edges[c_counts[cls]..c_counts[cls + 1]]) |ci| {
+            const fc = &cands.items[ci];
+            for (fc.children[0..fc.num_children]) |ch| {
+                if (!reachable[ch]) {
+                    reachable[ch] = true;
+                    try bfs.append(allocator, ch);
+                }
+            }
+        }
+    }
+
+    var eg = EGraph(RelTermNode, NoAnalysis).init(allocator);
+    defer eg.deinit();
+
+    const class_eg_id = try allocator.alloc(Id, n_classes);
+    defer allocator.free(class_eg_id);
+    @memset(class_eg_id, Id.invalid);
+
+    const costs = try allocator.alloc(f64, cands.items.len);
+    defer allocator.free(costs);
+    const out_bytes = try allocator.alloc(u64, cands.items.len);
+    defer allocator.free(out_bytes);
+    const scr_bytes = try allocator.alloc(u64, cands.items.len);
+    defer allocator.free(scr_bytes);
+    const aliases = try allocator.alloc(?u32, cands.items.len);
+    defer allocator.free(aliases);
+    for (cands.items, 0..) |*fc, ci| {
+        costs[ci] = fc.node_cost;
+        const sp = &specs[fc.spec_idx];
+        out_bytes[ci] = sp.output_bytes;
+        scr_bytes[ci] = sp.scratch_bytes;
+        aliases[ci] = sp.alias_input;
+    }
+    const sentinel_base: u32 = @intCast(cands.items.len);
+
+    for (bfs.items, 0..) |cls, k| {
+        class_eg_id[cls] = try eg.add(.{
+            .cand_idx = sentinel_base + @as(u32, @intCast(k)),
+            .arity = 0,
+        });
+    }
+    for (bfs.items) |cls| {
+        const target = class_eg_id[cls];
+        for (c_edges[c_counts[cls]..c_counts[cls + 1]]) |ci| {
+            const fc = &cands.items[ci];
+            var node = RelTermNode{ .cand_idx = ci, .arity = fc.num_children };
+            for (fc.children[0..fc.num_children], 0..) |ch, k| node.child_buf[k] = class_eg_id[ch];
+            const nid = try eg.add(node);
+            _ = try eg.union_(target, nid);
+        }
+    }
+    _ = try eg.rebuild();
+
+    var keep_buf: std.ArrayList(bool) = .empty;
+    defer keep_buf.deinit(allocator);
+    for (eg.classValues(), 0..) |*ecls, slot| {
+        if (ecls.nodes.items.len <= 1) continue;
+        keep_buf.clearRetainingCapacity();
+        var any_drop = false;
+        var any_keep = false;
+        for (ecls.nodes.items) |n| {
+            const keep = (n.cand_idx < sentinel_base);
+            try keep_buf.append(allocator, keep);
+            if (keep) any_keep = true else any_drop = true;
+        }
+        if (any_drop and any_keep) _ = eg.subsumeClassNodes(slot, keep_buf.items);
+    }
+
+    const eg_roots = try allocator.alloc(Id, roots.len);
+    defer allocator.free(eg_roots);
+    for (root_cls, 0..) |cls, ri| eg_roots[ri] = eg.find(class_eg_id[cls]);
+
+    const cf = RelCandPeakCost{
+        .costs = costs,
+        .out_bytes = out_bytes,
+        .scratch_bytes = scr_bytes,
+        .alias_inputs = aliases,
+    };
+    var frontier = try pareto_mod.extractParetoFrontier(
+        RelTermNode,
+        NoAnalysis,
+        RelCandPeakCost,
+        allocator,
+        &eg,
+        &cf,
+        eg_roots,
+        pareto_cfg,
+    );
+    defer frontier.deinit(allocator);
+
+    const out_pts = try allocator.alloc(RelParetoPoint, frontier.points.len);
+    var built: usize = 0;
+    errdefer {
+        for (out_pts[0..built]) |*pt| pt.deinit(allocator);
+        allocator.free(out_pts);
+    }
+
+    for (frontier.points, 0..) |*src, pi| {
+        var rdag = RelDagExpr{
+            .total_cost = src.latency,
+            .is_exact = src.is_exact,
+            .search_states = src.search_states,
+        };
+        errdefer rdag.deinit(allocator);
+        try rdag.nodes.ensureTotalCapacity(allocator, src.dag.nodes.items.len);
+        try rdag.roots.ensureTotalCapacity(allocator, src.dag.roots.items.len);
+        for (src.dag.nodes.items) |dn| {
+            if (dn.cand_idx >= cands.items.len) return error.CyclicOrUnsatisfiable;
+            const fc = &cands.items[dn.cand_idx];
+            const rs = &rspecs[fc.spec_idx];
+            const tbl = db.getTable(rs.table);
+            var rn = RelExtractNode{
+                .table = rs.table,
+                .row_id = fc.row_id,
+                .class_id = indexer.canon_ids.items[fc.class_idx],
+                .arity = rs.arity,
+                .num_children = dn.arity,
+                .node_cost = fc.node_cost,
+            };
+            tbl.getRow(fc.row_id, rn.values[0..rs.arity]);
+            for (0..dn.arity) |k| rn.children[k] = @intCast(dn.child_buf[k].index());
+            rdag.nodes.appendAssumeCapacity(rn);
+        }
+        for (src.dag.roots.items) |rid| rdag.roots.appendAssumeCapacity(@intCast(rid.index()));
+
+        const sched = try allocator.alloc(u32, src.schedule.len);
+        for (src.schedule, 0..) |sid, si| sched[si] = @intCast(sid.index());
+
+        out_pts[pi] = .{
+            .dag = rdag,
+            .schedule = sched,
+            .latency = src.latency,
+            .peak_bytes = src.peak_bytes,
+            .search_states = src.search_states,
+            .is_exact = src.is_exact,
+        };
+        built += 1;
+    }
+
+    return .{
+        .points = out_pts,
+        .solves = frontier.solves,
+        .total_search_states = frontier.total_search_states,
+        .treewidth = frontier.treewidth,
+        .is_complete = frontier.is_complete,
+    };
 }

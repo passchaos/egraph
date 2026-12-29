@@ -167,9 +167,12 @@ inline fn hashNodeKey(op: u16, is_ac: bool, payload: i64, children: []const Id) 
     return h ^ (h >> 27);
 }
 
+const tombstone_u32: u32 = std.math.maxInt(u32) - 1;
+
 const MemoTable = struct {
     slots: []u32 = &.{},
     len: usize = 0,
+    tombstones: usize = 0,
 
     fn deinit(self: *MemoTable, a: Allocator) void {
         if (self.slots.len != 0) a.free(self.slots);
@@ -179,6 +182,7 @@ const MemoTable = struct {
     fn clearRetainingCapacity(self: *MemoTable) void {
         if (self.slots.len != 0) @memset(self.slots, invalid_u32);
         self.len = 0;
+        self.tombstones = 0;
     }
 };
 
@@ -197,6 +201,56 @@ pub const AcEGraph = struct {
     clean: bool = true,
     live_nodes: usize = 0,
     live_classes: usize = 0,
+    /// Optional zero-overhead O(delta) checkpoint undo stack (`null` when inactive).
+    undo_state: ?*AcUndoState = null,
+
+    pub const CheckpointToken = struct {
+        depth: usize,
+    };
+
+    const SavedAcClass = struct {
+        alive: bool,
+        nodes: []u32,
+        parents: []u32,
+        domain: AcDomainData,
+
+        fn deinit(self: *SavedAcClass, a: Allocator) void {
+            if (self.nodes.len > 0) a.free(self.nodes);
+            if (self.parents.len > 0) a.free(self.parents);
+        }
+    };
+
+    const AcCheckpointFrame = struct {
+        classes_len: usize,
+        nodes_len: usize,
+        child_pool_len: usize,
+        domains_len: usize,
+        live_nodes: usize,
+        live_classes: usize,
+        clean: bool,
+        saved_worklist: []Id = &.{},
+        uf_merges: std.ArrayList(Id) = .empty,
+        saved_nodes: std.AutoHashMapUnmanaged(u32, StoredNode) = .empty,
+        saved_classes: std.AutoHashMapUnmanaged(u32, SavedAcClass) = .empty,
+
+        fn deinit(self: *AcCheckpointFrame, a: Allocator) void {
+            if (self.saved_worklist.len > 0) a.free(self.saved_worklist);
+            self.uf_merges.deinit(a);
+            self.saved_nodes.deinit(a);
+            var it = self.saved_classes.valueIterator();
+            while (it.next()) |sc| sc.deinit(a);
+            self.saved_classes.deinit(a);
+        }
+    };
+
+    const AcUndoState = struct {
+        stack: std.ArrayList(AcCheckpointFrame) = .empty,
+
+        fn deinit(self: *AcUndoState, a: Allocator) void {
+            for (self.stack.items) |*fr| fr.deinit(a);
+            self.stack.deinit(a);
+        }
+    };
 
     pub fn init(allocator: Allocator) AcEGraph {
         return .{ .allocator = allocator };
@@ -295,6 +349,10 @@ pub const AcEGraph = struct {
         self.worklist.deinit(a);
         self.scratch.deinit(a);
         self.domains.deinit(a);
+        if (self.undo_state) |u| {
+            u.deinit(a);
+            a.destroy(u);
+        }
         self.* = undefined;
     }
 
@@ -337,18 +395,19 @@ pub const AcEGraph = struct {
         while (true) {
             const idx = self.memo.slots[pos];
             if (idx == invalid_u32) return null;
-            if (self.nodeEqlKey(idx, op, is_ac, payload, children)) return idx;
+            if (idx != tombstone_u32 and self.nodeEqlKey(idx, op, is_ac, payload, children)) return idx;
             pos = (pos + 1) & mask;
         }
     }
 
     fn growMemo(self: *AcEGraph) Allocator.Error!void {
-        const cap: usize = if (self.memo.slots.len == 0) 64 else self.memo.slots.len * 2;
-        const fresh = try self.allocator.alloc(u32, cap);
+        const cap: usize = if (self.memo.slots.len == 0) 64 else @max(self.memo.slots.len * 2, self.memo.len * 2 + 16);
+        const target = std.math.ceilPowerOfTwo(usize, cap) catch return error.OutOfMemory;
+        const fresh = try self.allocator.alloc(u32, target);
         @memset(fresh, invalid_u32);
-        const mask = cap - 1;
+        const mask = target - 1;
         for (self.memo.slots) |idx| {
-            if (idx == invalid_u32) continue;
+            if (idx == invalid_u32 or idx == tombstone_u32) continue;
             const n = self.nodes.items[idx].node;
             const ch = self.child_pool.items[n.child_start .. n.child_start + n.child_len];
             var pos = @as(usize, @truncate(hashNodeKey(n.op, n.is_ac, n.payload, ch))) & mask;
@@ -357,6 +416,7 @@ pub const AcEGraph = struct {
         }
         if (self.memo.slots.len != 0) self.allocator.free(self.memo.slots);
         self.memo.slots = fresh;
+        self.memo.tombstones = 0;
     }
 
     fn memoInsertAssumeCapacity(self: *AcEGraph, node_idx: u32) void {
@@ -364,12 +424,264 @@ pub const AcEGraph = struct {
         const ch = self.child_pool.items[n.child_start .. n.child_start + n.child_len];
         const mask = self.memo.slots.len - 1;
         var pos = @as(usize, @truncate(hashNodeKey(n.op, n.is_ac, n.payload, ch))) & mask;
-        while (self.memo.slots[pos] != invalid_u32) {
-            if (self.nodeEqlKey(self.memo.slots[pos], n.op, n.is_ac, n.payload, ch)) return;
+        var first_tomb: ?usize = null;
+        while (true) {
+            const cur = self.memo.slots[pos];
+            if (cur == invalid_u32) {
+                const dst = first_tomb orelse pos;
+                if (first_tomb != null) self.memo.tombstones -= 1;
+                self.memo.slots[dst] = node_idx;
+                self.memo.len += 1;
+                return;
+            }
+            if (cur == tombstone_u32) {
+                if (first_tomb == null) first_tomb = pos;
+            } else if (self.nodeEqlKey(cur, n.op, n.is_ac, n.payload, ch)) {
+                return;
+            }
             pos = (pos + 1) & mask;
         }
-        self.memo.slots[pos] = node_idx;
-        self.memo.len += 1;
+    }
+
+    fn memoRemoveNode(self: *AcEGraph, node_idx: u32) void {
+        if (self.memo.slots.len == 0) return;
+        const n = self.nodes.items[node_idx].node;
+        const ch = self.child_pool.items[n.child_start .. n.child_start + n.child_len];
+        const mask = self.memo.slots.len - 1;
+        var pos = @as(usize, @truncate(hashNodeKey(n.op, n.is_ac, n.payload, ch))) & mask;
+        while (true) {
+            const cur = self.memo.slots[pos];
+            if (cur == invalid_u32) return;
+            if (cur == node_idx) {
+                self.memo.slots[pos] = tombstone_u32;
+                self.memo.len -= 1;
+                self.memo.tombstones += 1;
+                return;
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // G21: Incremental O(delta) Push/Pop Checkpoints on `AcEGraph`
+    // ------------------------------------------------------------------------
+
+    inline fn recordNodeUndo(self: *AcEGraph, ni: u32) Allocator.Error!void {
+        if (self.undo_state) |u| return self.recordNodeUndoSlow(u, ni);
+    }
+
+    noinline fn recordNodeUndoSlow(self: *AcEGraph, u: *AcUndoState, ni: u32) Allocator.Error!void {
+        const cp = &u.stack.items[u.stack.items.len - 1];
+        if (ni >= cp.nodes_len) return;
+        const gop = try cp.saved_nodes.getOrPut(self.allocator, ni);
+        if (!gop.found_existing) gop.value_ptr.* = self.nodes.items[ni];
+    }
+
+    inline fn recordClassUndo(self: *AcEGraph, ci: u32) Allocator.Error!void {
+        if (self.undo_state) |u| return self.recordClassUndoSlow(u, ci);
+    }
+
+    noinline fn recordClassUndoSlow(self: *AcEGraph, u: *AcUndoState, ci: u32) Allocator.Error!void {
+        const cp = &u.stack.items[u.stack.items.len - 1];
+        if (ci >= cp.classes_len) return;
+        const gop = try cp.saved_classes.getOrPut(self.allocator, ci);
+        if (gop.found_existing) return;
+        errdefer _ = cp.saved_classes.remove(ci);
+        const cls = &self.classes.items[ci];
+        const nodes_copy: []u32 = if (cls.nodes.items.len > 0) try self.allocator.dupe(u32, cls.nodes.items) else &.{};
+        errdefer if (nodes_copy.len > 0) self.allocator.free(nodes_copy);
+        const parents_copy: []u32 = if (cls.parents.items.len > 0) try self.allocator.dupe(u32, cls.parents.items) else &.{};
+        gop.value_ptr.* = .{
+            .alive = cls.alive,
+            .nodes = nodes_copy,
+            .parents = parents_copy,
+            .domain = if (ci < self.domains.items.len) self.domains.items[ci] else .{},
+        };
+    }
+
+    inline fn recordUfMergeUndo(self: *AcEGraph, drop: Id) Allocator.Error!void {
+        if (self.undo_state) |u| return self.recordUfMergeUndoSlow(u, drop);
+    }
+
+    noinline fn recordUfMergeUndoSlow(self: *AcEGraph, u: *AcUndoState, drop: Id) Allocator.Error!void {
+        const cp = &u.stack.items[u.stack.items.len - 1];
+        if (drop.index() >= cp.classes_len) return;
+        try cp.uf_merges.append(self.allocator, drop);
+    }
+
+    /// Pushes an incremental O(delta) undo checkpoint onto this `AcEGraph`.
+    pub noinline fn checkpoint(self: *AcEGraph) Allocator.Error!CheckpointToken {
+        const a = self.allocator;
+        const saved_wl: []Id = if (self.worklist.items.len > 0) try a.dupe(Id, self.worklist.items) else &.{};
+        errdefer if (saved_wl.len > 0) a.free(saved_wl);
+
+        var created = false;
+        const st: *AcUndoState = self.undo_state orelse blk: {
+            const ptr = try a.create(AcUndoState);
+            ptr.* = .{};
+            created = true;
+            break :blk ptr;
+        };
+        errdefer if (created) a.destroy(st);
+
+        try st.stack.append(a, .{
+            .classes_len = self.classes.items.len,
+            .nodes_len = self.nodes.items.len,
+            .child_pool_len = self.child_pool.items.len,
+            .domains_len = self.domains.items.len,
+            .live_nodes = self.live_nodes,
+            .live_classes = self.live_classes,
+            .clean = self.clean,
+            .saved_worklist = saved_wl,
+        });
+        self.undo_state = st;
+        return .{ .depth = st.stack.items.len };
+    }
+
+    pub inline fn checkpointDepth(self: *const AcEGraph) usize {
+        return if (self.undo_state) |u| u.stack.items.len else 0;
+    }
+
+    /// Commits (accepts) all mutations since `token`, merging undo logs into any outer scope.
+    pub noinline fn commitCheckpoint(self: *AcEGraph, token: CheckpointToken) Allocator.Error!void {
+        const a = self.allocator;
+        const st = self.undo_state.?;
+        std.debug.assert(token.depth >= 1 and token.depth <= st.stack.items.len);
+        while (st.stack.items.len >= token.depth) {
+            var top = st.stack.pop().?;
+            if (st.stack.items.len == 0) {
+                top.deinit(a);
+                st.deinit(a);
+                a.destroy(st);
+                self.undo_state = null;
+                break;
+            }
+            const parent = &st.stack.items[st.stack.items.len - 1];
+            errdefer st.stack.appendAssumeCapacity(top);
+            try parent.uf_merges.ensureUnusedCapacity(a, top.uf_merges.items.len);
+            try parent.saved_nodes.ensureUnusedCapacity(a, top.saved_nodes.count());
+            try parent.saved_classes.ensureUnusedCapacity(a, top.saved_classes.count());
+
+            for (top.uf_merges.items) |drop| {
+                if (drop.index() < parent.classes_len) parent.uf_merges.appendAssumeCapacity(drop);
+            }
+            var nit = top.saved_nodes.iterator();
+            while (nit.next()) |e| {
+                if (e.key_ptr.* < parent.nodes_len and !parent.saved_nodes.contains(e.key_ptr.*)) {
+                    parent.saved_nodes.putAssumeCapacity(e.key_ptr.*, e.value_ptr.*);
+                }
+            }
+            var cit = top.saved_classes.iterator();
+            while (cit.next()) |e| {
+                if (e.key_ptr.* < parent.classes_len and !parent.saved_classes.contains(e.key_ptr.*)) {
+                    parent.saved_classes.putAssumeCapacity(e.key_ptr.*, e.value_ptr.*);
+                    e.value_ptr.* = .{ .alive = false, .nodes = &.{}, .parents = &.{}, .domain = .{} };
+                }
+            }
+            top.deinit(a);
+        }
+    }
+
+    /// Rolls back all mutations since `token` in O(delta) time (including AC flattening,
+    /// identity/absorber collapses, unions, memo deduplication, and domain tightenings).
+    pub noinline fn rollback(self: *AcEGraph, token: CheckpointToken) Allocator.Error!void {
+        const a = self.allocator;
+        const st = self.undo_state.?;
+        std.debug.assert(token.depth >= 1 and token.depth <= st.stack.items.len);
+
+        // Pre-reserve memo + class buffers + worklist before mutating so rollback is OOM-atomic!
+        var max_wl: usize = 0;
+        var extra_memo: usize = 0;
+        var fi = st.stack.items.len;
+        while (fi >= token.depth) : (fi -= 1) {
+            const cp = &st.stack.items[fi - 1];
+            max_wl = @max(max_wl, cp.saved_worklist.len);
+            extra_memo += cp.saved_nodes.count() + (self.nodes.items.len -| cp.nodes_len);
+            var cit = cp.saved_classes.iterator();
+            while (cit.next()) |e| {
+                const ci = e.key_ptr.*;
+                if (ci < self.classes.items.len) {
+                    try self.classes.items[ci].nodes.ensureTotalCapacity(a, e.value_ptr.nodes.len);
+                    try self.classes.items[ci].parents.ensureTotalCapacity(a, e.value_ptr.parents.len);
+                }
+            }
+        }
+        try self.worklist.ensureTotalCapacity(a, max_wl);
+        if (self.memo.slots.len == 0 or (self.memo.len + self.memo.tombstones + extra_memo + 1) * 3 > self.memo.slots.len * 2) {
+            while (self.memo.slots.len == 0 or (self.memo.len + self.memo.tombstones + extra_memo + 1) * 3 > self.memo.slots.len * 2) {
+                try self.growMemo();
+            }
+        }
+
+        while (st.stack.items.len >= token.depth) {
+            var cp = st.stack.pop().?;
+            defer cp.deinit(a);
+
+            // 1. Remove post-checkpoint alive nodes & mutated pre-checkpoint alive nodes from memo.
+            for (cp.nodes_len..self.nodes.items.len) |ni_us| {
+                const ni: u32 = @intCast(ni_us);
+                if (self.nodes.items[ni].alive) self.memoRemoveNode(ni);
+            }
+            var nit1 = cp.saved_nodes.iterator();
+            while (nit1.next()) |e| {
+                const ni = e.key_ptr.*;
+                if (self.nodes.items[ni].alive) self.memoRemoveNode(ni);
+            }
+
+            // 2. Restore UF parent pointers in reverse order & truncate newly created classes.
+            var ui = cp.uf_merges.items.len;
+            while (ui > 0) {
+                ui -= 1;
+                const drop = cp.uf_merges.items[ui];
+                self.uf.parents.items[drop.index()] = drop;
+            }
+            self.uf.parents.shrinkRetainingCapacity(cp.classes_len);
+
+            while (self.classes.items.len > cp.classes_len) {
+                var dropped = self.classes.pop().?;
+                dropped.nodes.deinit(a);
+                dropped.parents.deinit(a);
+            }
+            self.nodes.shrinkRetainingCapacity(cp.nodes_len);
+            self.child_pool.shrinkRetainingCapacity(cp.child_pool_len);
+            self.domains.shrinkRetainingCapacity(cp.domains_len);
+
+            // 3. Restore mutated pre-checkpoint StoredNodes and re-insert alive ones into memo.
+            var nit2 = cp.saved_nodes.iterator();
+            while (nit2.next()) |e| {
+                const ni = e.key_ptr.*;
+                self.nodes.items[ni] = e.value_ptr.*;
+                if (e.value_ptr.alive) self.memoInsertAssumeCapacity(ni);
+            }
+
+            // 4. Restore mutated pre-checkpoint AcClasses & domains.
+            var cit2 = cp.saved_classes.iterator();
+            while (cit2.next()) |e| {
+                const ci = e.key_ptr.*;
+                const sc = e.value_ptr;
+                const cls = &self.classes.items[ci];
+                cls.alive = sc.alive;
+                cls.nodes.clearRetainingCapacity();
+                cls.nodes.appendSliceAssumeCapacity(sc.nodes);
+                cls.parents.clearRetainingCapacity();
+                cls.parents.appendSliceAssumeCapacity(sc.parents);
+                if (ci < self.domains.items.len) self.domains.items[ci] = sc.domain;
+            }
+
+            // 5. Restore scalars & worklist.
+            self.live_nodes = cp.live_nodes;
+            self.live_classes = cp.live_classes;
+            self.clean = cp.clean;
+            self.worklist.clearRetainingCapacity();
+            self.worklist.appendSliceAssumeCapacity(cp.saved_worklist);
+
+            if (st.stack.items.len == 0) {
+                st.deinit(a);
+                a.destroy(st);
+                self.undo_state = null;
+                break;
+            }
+        }
     }
 
     /// Find a non-cyclic canonical AC node for `op` inside `class_id`, if any.
@@ -457,7 +769,7 @@ pub const AcEGraph = struct {
             return self.find(self.nodes.items[existing].class_id);
         }
         const a = self.allocator;
-        if (self.memo.slots.len == 0 or (self.memo.len + 1) * 3 > self.memo.slots.len * 2) {
+        if (self.memo.slots.len == 0 or (self.memo.len + self.memo.tombstones + 1) * 3 > self.memo.slots.len * 2) {
             try self.growMemo();
         }
         try self.classes.ensureUnusedCapacity(a, 1);
@@ -467,6 +779,7 @@ pub const AcEGraph = struct {
         // Reserve parent slots on distinct child classes before mutating anything.
         for (children, 0..) |ch, ci| {
             if (std.mem.indexOfScalar(Id, children[0..ci], ch) == null) {
+                try self.recordClassUndo(@intCast(ch.index()));
                 try self.classes.items[ch.index()].parents.ensureUnusedCapacity(a, 1);
             }
         }
@@ -542,6 +855,14 @@ pub const AcEGraph = struct {
         const drop = if (keep == ra) rb else ra;
 
         const a = self.allocator;
+        if (self.undo_state != null) {
+            try self.recordClassUndo(@intCast(keep.index()));
+            try self.recordClassUndo(@intCast(drop.index()));
+            try self.recordUfMergeUndo(drop);
+            for (self.classes.items[drop.index()].nodes.items) |ni| {
+                try self.recordNodeUndo(ni);
+            }
+        }
         const drop_cls = &self.classes.items[drop.index()];
         const keep_cls = &self.classes.items[keep.index()];
         try keep_cls.nodes.ensureUnusedCapacity(a, drop_cls.nodes.items.len);
@@ -621,18 +942,21 @@ pub const AcEGraph = struct {
                         if (self.find(collapsed) != owner) {
                             try pending_unions.append(a, .{ owner, self.find(collapsed) });
                         }
+                        try self.recordNodeUndo(ni);
                         self.nodes.items[ni].alive = false;
                         self.live_nodes -= 1;
                         continue;
                     }
                     const norm = self.scratch.items;
                     if (!std.mem.eql(Id, old_ch, norm)) {
+                        try self.recordNodeUndo(ni);
                         const c_start: u32 = @intCast(self.child_pool.items.len);
                         try self.child_pool.appendSlice(a, norm);
                         self.nodes.items[ni].node.child_start = c_start;
                         self.nodes.items[ni].node.child_len = @intCast(norm.len);
                         for (norm, 0..) |ch, ci| {
                             if (std.mem.indexOfScalar(Id, norm[0..ci], ch) == null) {
+                                try self.recordClassUndo(@intCast(ch.index()));
                                 try self.classes.items[ch.index()].parents.append(a, ni);
                             }
                         }
@@ -647,12 +971,14 @@ pub const AcEGraph = struct {
                         }
                     }
                     if (changed) {
+                        try self.recordNodeUndo(ni);
                         const c_start: u32 = @intCast(self.child_pool.items.len);
                         try self.child_pool.appendSlice(a, temp_children.items);
                         self.nodes.items[ni].node.child_start = c_start;
                         self.nodes.items[ni].node.child_len = @intCast(temp_children.items.len);
                         for (temp_children.items, 0..) |ch, ci| {
                             if (std.mem.indexOfScalar(Id, temp_children.items[0..ci], ch) == null) {
+                                try self.recordClassUndo(@intCast(ch.index()));
                                 try self.classes.items[ch.index()].parents.append(a, ni);
                             }
                         }
@@ -665,7 +991,7 @@ pub const AcEGraph = struct {
             while (self.memo.slots.len == 0 or (self.live_nodes + 1) * 3 > self.memo.slots.len * 2) {
                 try self.growMemo();
             }
-            for (self.classes.items) |*cls| {
+            for (self.classes.items, 0..) |*cls, ci| {
                 if (!cls.alive) continue;
                 var w: usize = 0;
                 for (cls.nodes.items) |ni| {
@@ -679,15 +1005,22 @@ pub const AcEGraph = struct {
                             try pending_unions.append(a, .{ my_cls, other_cls });
                         }
                         // Deduplicate identical node inside the same class (or after merge).
+                        try self.recordNodeUndo(ni);
                         self.nodes.items[ni].alive = false;
                         self.live_nodes -= 1;
                     } else {
                         self.memoInsertAssumeCapacity(ni);
+                        if (w != cls.nodes.items.len) {
+                            if (cls.nodes.items[w] != ni) try self.recordClassUndo(@intCast(ci));
+                        }
                         cls.nodes.items[w] = ni;
                         w += 1;
                     }
                 }
-                cls.nodes.shrinkRetainingCapacity(w);
+                if (w != cls.nodes.items.len) {
+                    try self.recordClassUndo(@intCast(ci));
+                    cls.nodes.shrinkRetainingCapacity(w);
+                }
             }
 
             for (pending_unions.items) |pair| {
@@ -696,8 +1029,17 @@ pub const AcEGraph = struct {
         }
 
         // Compact dead parent references on live classes to keep memory bounded.
-        for (self.classes.items) |*cls| {
+        for (self.classes.items, 0..) |*cls, ci| {
             if (!cls.alive) continue;
+            var any_dead = false;
+            for (cls.parents.items) |pni| {
+                if (!self.nodes.items[pni].alive) {
+                    any_dead = true;
+                    break;
+                }
+            }
+            if (!any_dead) continue;
+            try self.recordClassUndo(@intCast(ci));
             var w: usize = 0;
             for (cls.parents.items) |pni| {
                 if (self.nodes.items[pni].alive) {
@@ -720,8 +1062,13 @@ pub const AcEGraph = struct {
                         if (!sn.alive) continue;
                         const ch = self.nodeChildren(ni);
                         const cand = hooks.make(hooks.ctx, self, sn.node.op, sn.node.is_ac, sn.node.payload, ch);
-                        const dm = hooks.merge(hooks.ctx, &self.domains.items[ci], cand);
-                        if (dm.a_changed) d_changed = true;
+                        var trial = self.domains.items[ci];
+                        const dm = hooks.merge(hooks.ctx, &trial, cand);
+                        if (dm.a_changed) {
+                            try self.recordClassUndo(@intCast(ci));
+                            self.domains.items[ci] = trial;
+                            d_changed = true;
+                        }
                     }
                 }
             }

@@ -633,3 +633,53 @@ git diff --check
 "$ZIG" build bench -Doptimize=ReleaseFast
 "$ZIG" build bench-vs -Doptimize=ReleaseFast
 ```
+
+---
+
+## G21 (`v1.5.0`): Exact Pareto Frontier, Universal O(delta) Checkpoints, and Relational `EGPRF02` Proofs
+
+G21 bumps `egraph` to `v1.5.0` (zero external dependencies, 100% consumer API compatible, `src/proof_verifier.zig` unchanged at **234 lines < 250**) with three compiler-grade upgrades:
+
+1. **Exact Multi-Objective Pareto Frontier DAG Extractor (`src/extract_pareto.zig`, `src/relational_extract.zig`, `include/egraph.h`):**
+   - `extractParetoFrontier` computes the **complete, exact non-dominated `(latency, peak_bytes)` Pareto frontier** — including **non-convex interior points** unreachable by linear scalarization — by running exact epsilon-constraint sweeps (`peak_bytes <= prev_peak - 1`) over `PeakMemoryDagExtractor` (lifetime-aware peak live buffers + optional in-place destructive aliasing), with `extractCumulativeParetoFrontier` for 1D cumulative resources, `extractRelationalParetoFrontier` directly on `Database` term tables, and C99 `egraph_extract_pareto` / `egraph_pareto_result_free`.
+2. **Universal O(delta) Push/Pop Checkpoints on `Database`, `AcEGraph`, and `SlottedEGraph` (`src/relational.zig`, `src/ac.zig`, `src/slotted.zig`, `src/cli_dsl.zig`):**
+   - Extends G20's zero-overhead-when-inactive lazy undo-log architecture (`MutHooks` / `AcUndoState` / `SlottedUndoState`) to relational `Database` (rolling back tuple insertions, semilattice `:merge` mutations, deletes, subsumptions, and union-find merges), `AcEGraph` (rolling back canonical flat n-ary AC multisets & union-find merges), and `SlottedEGraph` (rolling back slot-map UF entries, $Z_2$/finite symmetry groups, and alpha-equivalent hashcons entries), plus CLI `(checkpoint)` / `(commit)` / `(rollback)` and C99 `egraph_rel_checkpoint` / `egraph_ac_checkpoint`.
+3. **Rule-Indexed Relational Congruence + Zero-Trust `EGPRF02` Proof Export (`src/relational_proof.zig`, `src/relational.zig`, `src/c_abi.zig`):**
+   - Opt-in (`0` bytes / `0` ns when disabled) `RelProofForest` records rule-indexed relational unions & congruence steps during `Database.runRules()` / `rebuild()` and exports congruence-compressed DAG `EGPRF02` proof certificates verified by the **unchanged 234-line (`< 250`)** zero-trust `src/proof_verifier.zig`, exposed over C99 as `egraph_rel_enable_proofs` / `egraph_rel_register_proof_table` / `egraph_rel_union_rule` / `egraph_rel_export_proof`.
+
+### 1. Paired Head-to-Head Results (3 Linux `wait4` Trials)
+
+Comparing standalone ReleaseFast Zig G21 (`bench/g21.zig`) against unmodified Rust `egg 0.11.0` (`73975c98`) & Rust `egglog 3.0.0` (`04249aea`) (`bench/egg_egglog_g21_proof_pareto.rs`, `--release`):
+
+| Workload (3 paired trials) | **Zig `egraph v1.5.0` ReleaseFast** | Unmodified Rust `egg` / `egglog` / Baseline | Speedup & Exactness |
+| --- | ---: | ---: | --- |
+| **G21a. 16L ML 4-Pt Non-Convex Pareto Frontier** | **0.089–0.093 ms** (`4` pts, `72` states, `[288@288..416@192]`) | N/A in `egg` / `egglog` | `complete=true`, `verifyNonDominated()=true` |
+| **G21a. 32L ML 4-Pt Non-Convex Pareto Frontier** | **0.189–0.194 ms** (`4` pts, `136` states, `[576@288..832@192]`) | N/A in `egg` / `egglog` | Linear scaling (`exact=true`) |
+| **G21a. 64L ML 4-Pt Non-Convex Pareto Frontier** | **0.432–0.445 ms** (`4` pts, `264` states, `[1152@288..1664@192]`) | N/A in `egg` / `egglog` | Child Peak RSS **`10.38–10.50 MiB`** |
+| **G21b. 100k `Database` O(delta) `cp + 64 rw + rb`** | **8.2–8.4 µs** (RSS **`18.30 MiB`**) | Zig `EGRPH03` clone: **3,489–4,764 µs**; Rust `egglog` 100k rebuild: **653.3–668.6 ms** (`202.21 MiB` RSS) | **`425×–573×`** vs clone · **`~80,000×` & `11×` lower RSS** vs `egglog` |
+| **G21b. 20k `AcEGraph` O(delta) `cp + 64 ac + rb`** | **19.7–20.5 µs** (`exact=true`) | Fresh rebuild: **4,793–5,952 µs** | **`243×–290×` faster** speculative rollback |
+| **G21b. 4k `SlottedEGraph` O(delta) `cp + 32 rw + rb`** | **91.2–94.4 µs** (`exact=true`) | `EGRPH02` snapshot clone: **3,368–4,205 µs** | **`36.9×–44.5×` faster** speculative rollback |
+| **G21c. RelProof Chain-32 (sat / export / verify)** | **15.06–15.31 / 28.59–28.82 / 2.11–2.42 µs** (`2,113 B`, `32` cong) | Rust `egg` sat/explain: **46.89–47.65 / 716.31–718.68 µs**; Rust `egglog` sat-only: **436.25–441.63 µs** | **`24.9×–25.1×` faster proof export** (`16.6×` end-to-end vs `egg`; `29×` vs `egglog`) |
+| **G21c. RelProof Diamond-16 (`2^16` DAG export / verify)** | **15.50–15.63 / 1.36–1.61 µs** (`1,329 B`, `17` steps, `16` reused) | `egglog` has no proof export | Verified by **234-line** zero-trust `ProofVerifier` |
+
+### 2. Final G21 (`v1.5.0`) Validation & Reproducible Commands
+
+- **Debug & ReleaseSafe full suite:** **168/168 passed**, 0 leaks, exhaustive `checkAllAllocationFailures` OOM across Pareto frontier extraction, `Database`/`AcEGraph`/`SlottedEGraph` nested O(delta) checkpoints, relational `EGPRF02` proofs, and C99 ABI.
+- **Standalone `ProofVerifier` size:** **234 lines** (`< 250` lines, zero `EGraph`/`AcEGraph`/`SlottedEGraph`/`Database`/`UnionFind` imports).
+- **ReleaseSafe build:** **8/8 steps** (`zig-out/bin/egraph` v1.5.0, `libegraph.a`, `libegraph.so`, `include/egraph.h`).
+- **Strict C99 dynamic link:** `cc -std=c99 -O2 -Wall -Wextra -Werror` passes all 7 suites: `bench/c99_g14.c`, `bench/c99_g15.c`, `bench/c99_g17.c`, `bench/c99_g18.c`, `bench/c99_g19.c`, `bench/c99_g20.c`, and `bench/c99_g21.c` (`C99_G21_PARETO_CHECKPOINT_PROOF_OK`).
+- **CLI v1.5.0 checks:** `--version` (`1.5.0`), **11/11** `bench/dsl/*.eg` scripts (incl. `g21_v15_showcase.eg`), `--format json` positive & negative error JSON.
+
+```bash
+cd /home/passchaos/project-z/egraph
+ZIG=/nav_env/tmp/opencode/zig-aarch64-linux-0.16.0/zig
+wc -l src/proof_verifier.zig
+"$ZIG" fmt --check src/ bench/ build.zig build.zig.zon
+rustfmt --check bench/*.rs
+git diff --check
+"$ZIG" build test --summary all
+"$ZIG" build test -Doptimize=ReleaseSafe --summary all
+"$ZIG" build -Doptimize=ReleaseSafe --summary all
+"$ZIG" build bench -Doptimize=ReleaseFast
+"$ZIG" build bench-vs -Doptimize=ReleaseFast
+```

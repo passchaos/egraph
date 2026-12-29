@@ -272,6 +272,53 @@ int egraph_extract_peak_memory(
     EGraphPeakMemoryResult *out_result);
 void egraph_peak_memory_result_free(EGraphPeakMemoryResult *result);
 
+/* G21: Exact Multi-Objective (latency, peak_memory) Pareto Frontier Extractor */
+typedef struct EGraphParetoConfig {
+    uint64_t max_memory_budget;       /* default UINT64_MAX (unlimited) */
+    uint64_t min_memory_budget;       /* default 0 */
+    size_t max_points;                /* 0 = unlimited (default 64) */
+    size_t max_vertices;              /* default 4096 */
+    size_t max_states_per_solve;      /* 0 = unlimited (default 100000) */
+    size_t max_choice_branches;       /* 0 = unlimited (default 100000) */
+    int allow_in_place;               /* 0 or 1 (default 1) */
+} EGraphParetoConfig;
+
+typedef struct EGraphParetoPoint {
+    EGraphNode *nodes;
+    size_t num_nodes;
+    EGraphId *roots;
+    size_t num_roots;
+    EGraphId *schedule;               /* length num_nodes */
+    int32_t *alias_inputs;            /* length num_nodes, -1 or child index 0..3 */
+    double latency;
+    uint64_t peak_bytes;
+    size_t search_states;
+    int is_exact;
+} EGraphParetoPoint;
+
+typedef struct EGraphParetoResult {
+    EGraphParetoPoint *points;        /* strictly sorted: latency asc, peak_bytes desc */
+    size_t num_points;
+    size_t solves;
+    size_t total_search_states;
+    size_t treewidth;
+    int is_complete;
+} EGraphParetoResult;
+
+void egraph_pareto_config_default(EGraphParetoConfig *out_config);
+int egraph_extract_pareto(
+    const EGraphHandle *handle,
+    const EGraphId *roots,
+    size_t num_roots,
+    const double *op_costs,
+    const uint64_t *op_output_bytes,
+    const uint64_t *op_scratch_bytes, /* optional (NULL = 0 scratch) */
+    const int32_t *op_alias_inputs,   /* optional (NULL = no aliasing; -1 or 0..3) */
+    size_t num_ops,
+    const EGraphParetoConfig *config,
+    EGraphParetoResult *out_result);
+void egraph_pareto_result_free(EGraphParetoResult *result);
+
 /* Deterministic SHA-256 `EGRPH01`/`EGRPH02` Binary Snapshot Persistence & Verification */
 int egraph_save_snapshot(
     const EGraphHandle *handle,
@@ -343,6 +390,9 @@ int egraph_ac_extract_optimal(
     size_t num_ops,
     EGraphAcExtractResult *out_result);
 void egraph_ac_extract_result_free(EGraphAcExtractResult *result);
+int egraph_ac_checkpoint(EGraphAcHandle *handle, size_t *out_depth);
+int egraph_ac_commit_checkpoint(EGraphAcHandle *handle, size_t depth);
+int egraph_ac_rollback(EGraphAcHandle *handle, size_t depth);
 
 /* Zero-Trust EGPRF01/EGPRF02 Proof Certificate Verification (G18) */
 typedef struct EGraphProofVerifyReport {
@@ -544,6 +594,31 @@ int egraph_rel_extract_dag(
     int optimal_dag, /* 0 => bottom-up tree extractor, 1 => exact shared-DAG Treewidth/BnB */
     uint32_t lattice_cost_table, /* EGRAPH_INVALID_ID => none */
     EGraphRelExtractReport *out_report);
+
+/* G21: Relational O(delta) Checkpoint/Rollback & Rule-Indexed EGPRF02 Proof Export */
+int egraph_rel_checkpoint(EGraphRelDb *db, size_t *out_depth);
+int egraph_rel_commit_checkpoint(EGraphRelDb *db, size_t depth);
+int egraph_rel_rollback(EGraphRelDb *db, size_t depth);
+int egraph_rel_enable_proofs(EGraphRelDb *db);
+int egraph_rel_register_proof_table(
+    EGraphRelDb *db,
+    uint32_t table_id,
+    uint16_t op,
+    uint8_t output_col,       /* 255 => default (arity - 1) */
+    uint8_t payload_col,      /* 255 => none */
+    uint16_t child_col_mask); /* 0 => derive from eq_sort_mask */
+int egraph_rel_union_rule(
+    EGraphRelDb *db,
+    uint32_t a,
+    uint32_t b,
+    const char *rule_name,
+    int *out_merged);
+int egraph_rel_export_proof(
+    const EGraphRelDb *db,
+    uint32_t lhs,
+    uint32_t rhs,
+    uint8_t **out_bytes,
+    size_t *out_len);
 
 /* Standalone S-Expression DSL Evaluator (returns 0 on success, non-zero on error) */
 int egraph_dsl_eval(

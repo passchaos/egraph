@@ -24,9 +24,11 @@ const runner_mod = @import("runner.zig");
 const schedule_mod = @import("schedule.zig");
 const slotted_mod = @import("slotted.zig");
 const ac_mod = @import("ac.zig");
+const proof_cert_mod = @import("proof_cert.zig");
 const proof_verifier_mod = @import("proof_verifier.zig");
 const rel_mod = @import("relational.zig");
 const rel_ext_mod = @import("relational_extract.zig");
+const pareto_mod = @import("extract_pareto.zig");
 const optimal_mod = @import("optimal_extract.zig");
 const stream_mod = @import("stream_extract.zig");
 const parallel_mod = @import("parallel.zig");
@@ -2149,5 +2151,313 @@ pub export fn egraph_rel_extract_dag(
         error.InvalidTableSpec, error.EmptyRoots, error.UnreachableRoot => EGRAPH_ERR_INVALID_ARGS,
         error.CyclicOrUnsatisfiable => EGRAPH_ERR_INTERNAL,
     };
+    return EGRAPH_OK;
+}
+
+// ============================================================================
+// G21: Exact Pareto Frontier C99 ABI, O(delta) DB/AC Checkpoints & Rel Proofs
+// ============================================================================
+
+pub const EGraphParetoConfig = extern struct {
+    max_memory_budget: u64 = std.math.maxInt(u64),
+    min_memory_budget: u64 = 0,
+    max_points: usize = 64,
+    max_vertices: usize = 4096,
+    max_states_per_solve: usize = 100_000,
+    max_choice_branches: usize = 100_000,
+    allow_in_place: c_int = 1,
+};
+
+pub const EGraphParetoPoint = extern struct {
+    nodes: ?[*]EGraphNode = null,
+    num_nodes: usize = 0,
+    roots: ?[*]u32 = null,
+    num_roots: usize = 0,
+    schedule: ?[*]u32 = null,
+    alias_inputs: ?[*]i32 = null,
+    latency: f64 = 0.0,
+    peak_bytes: u64 = 0,
+    search_states: usize = 0,
+    is_exact: c_int = 0,
+};
+
+pub const EGraphParetoResult = extern struct {
+    points: ?[*]EGraphParetoPoint = null,
+    num_points: usize = 0,
+    solves: usize = 0,
+    total_search_states: usize = 0,
+    treewidth: usize = 0,
+    is_complete: c_int = 0,
+};
+
+pub fn freeParetoResultWithAllocator(allocator: Allocator, r: *EGraphParetoResult) void {
+    if (r.points) |pts| {
+        for (pts[0..r.num_points]) |*pt| {
+            if (pt.nodes) |p| if (pt.num_nodes > 0) allocator.free(p[0..pt.num_nodes]);
+            if (pt.roots) |p| if (pt.num_roots > 0) allocator.free(p[0..pt.num_roots]);
+            if (pt.schedule) |p| if (pt.num_nodes > 0) allocator.free(p[0..pt.num_nodes]);
+            if (pt.alias_inputs) |p| if (pt.num_nodes > 0) allocator.free(p[0..pt.num_nodes]);
+        }
+        if (r.num_points > 0) allocator.free(pts[0..r.num_points]);
+    }
+    r.* = .{};
+}
+
+pub fn extractParetoWithAllocator(
+    allocator: Allocator,
+    h: *const EGraphHandle,
+    roots: []const u32,
+    op_costs: []const f64,
+    op_output_bytes: []const u64,
+    op_scratch_bytes: []const u64,
+    op_alias_inputs: []const i32,
+    config: EGraphParetoConfig,
+) !EGraphParetoResult {
+    if (roots.len == 0 or op_costs.len != op_output_bytes.len) return error.InvalidArgs;
+    if (op_scratch_bytes.len != 0 and op_scratch_bytes.len != op_costs.len) return error.InvalidArgs;
+    if (op_alias_inputs.len != 0 and op_alias_inputs.len != op_costs.len) return error.InvalidArgs;
+    for (op_costs) |c| if (!std.math.isFinite(c) or c < 0) return error.InvalidArgs;
+    for (op_alias_inputs) |a| if (a < -1 or a >= @as(i32, DynNode.max_arity)) return error.InvalidArgs;
+
+    const id_roots = try allocator.alloc(Id, roots.len);
+    defer allocator.free(id_roots);
+    for (roots, 0..) |r, i| {
+        if (r >= h.egraph.slab_len) return error.InvalidArgs;
+        id_roots[i] = @enumFromInt(r);
+    }
+
+    const cf = PeakTableCost{
+        .costs = op_costs,
+        .outputs = op_output_bytes,
+        .scratches = op_scratch_bytes,
+        .aliases = op_alias_inputs,
+    };
+    var frontier = try pareto_mod.extractParetoFrontier(
+        DynNode,
+        NoAnalysis,
+        PeakTableCost,
+        allocator,
+        &h.egraph,
+        &cf,
+        id_roots,
+        .{
+            .max_memory_budget = config.max_memory_budget,
+            .min_memory_budget = config.min_memory_budget,
+            .max_points = config.max_points,
+            .max_vertices = config.max_vertices,
+            .max_states_per_solve = config.max_states_per_solve,
+            .max_choice_branches_per_solve = config.max_choice_branches,
+            .allow_in_place = config.allow_in_place != 0,
+        },
+    );
+    defer frontier.deinit(allocator);
+
+    const k = frontier.points.len;
+    const pts: []EGraphParetoPoint = if (k > 0) try allocator.alloc(EGraphParetoPoint, k) else &.{};
+    var built: usize = 0;
+    errdefer {
+        for (pts[0..built]) |*pt| {
+            if (pt.nodes) |p| if (pt.num_nodes > 0) allocator.free(p[0..pt.num_nodes]);
+            if (pt.roots) |p| if (pt.num_roots > 0) allocator.free(p[0..pt.num_roots]);
+            if (pt.schedule) |p| if (pt.num_nodes > 0) allocator.free(p[0..pt.num_nodes]);
+            if (pt.alias_inputs) |p| if (pt.num_nodes > 0) allocator.free(p[0..pt.num_nodes]);
+        }
+        if (k > 0) allocator.free(pts);
+    }
+
+    for (frontier.points, 0..) |*src, pi| {
+        const n = src.dag.nodes.items.len;
+        const packed_dag = try packDagNodesAndRoots(allocator, &src.dag);
+        errdefer {
+            if (packed_dag.nodes) |p| if (packed_dag.num_nodes > 0) allocator.free(p[0..packed_dag.num_nodes]);
+            if (packed_dag.roots) |p| if (packed_dag.num_roots > 0) allocator.free(p[0..packed_dag.num_roots]);
+        }
+        const sched: []u32 = if (n > 0) try allocator.alloc(u32, n) else &.{};
+        errdefer if (n > 0) allocator.free(sched);
+        for (src.schedule, 0..) |sid, si| sched[si] = @intFromEnum(sid);
+
+        const aliases: []i32 = if (n > 0) try allocator.alloc(i32, n) else &.{};
+        errdefer if (n > 0) allocator.free(aliases);
+        for (src.alias_inputs, 0..) |opt, i| aliases[i] = if (opt) |v| @intCast(v) else -1;
+
+        pts[pi] = .{
+            .nodes = packed_dag.nodes,
+            .num_nodes = packed_dag.num_nodes,
+            .roots = packed_dag.roots,
+            .num_roots = packed_dag.num_roots,
+            .schedule = if (n > 0) sched.ptr else null,
+            .alias_inputs = if (n > 0) aliases.ptr else null,
+            .latency = src.latency,
+            .peak_bytes = src.peak_bytes,
+            .search_states = src.search_states,
+            .is_exact = if (src.is_exact) 1 else 0,
+        };
+        built += 1;
+    }
+
+    return .{
+        .points = if (k > 0) pts.ptr else null,
+        .num_points = k,
+        .solves = frontier.solves,
+        .total_search_states = frontier.total_search_states,
+        .treewidth = frontier.treewidth,
+        .is_complete = if (frontier.is_complete) 1 else 0,
+    };
+}
+
+pub export fn egraph_pareto_config_default(out: ?*EGraphParetoConfig) callconv(.c) void {
+    if (out) |p| p.* = .{};
+}
+
+pub export fn egraph_extract_pareto(
+    handle: ?*const EGraphHandle,
+    roots: ?[*]const u32,
+    num_roots: usize,
+    op_costs: ?[*]const f64,
+    op_output_bytes: ?[*]const u64,
+    op_scratch_bytes: ?[*]const u64,
+    op_alias_inputs: ?[*]const i32,
+    num_ops: usize,
+    config: ?*const EGraphParetoConfig,
+    out_result: ?*EGraphParetoResult,
+) callconv(.c) c_int {
+    const h = handle orelse return EGRAPH_ERR_INVALID_ARGS;
+    const out = out_result orelse return EGRAPH_ERR_INVALID_ARGS;
+    out.* = .{};
+    if (num_roots == 0 or roots == null) return EGRAPH_ERR_INVALID_ARGS;
+    if (num_ops != 0 and (op_costs == null or op_output_bytes == null)) return EGRAPH_ERR_INVALID_ARGS;
+    const costs: []const f64 = if (op_costs) |p| p[0..num_ops] else &.{};
+    const outputs: []const u64 = if (op_output_bytes) |p| p[0..num_ops] else &.{};
+    const scratches: []const u64 = if (op_scratch_bytes) |p| p[0..num_ops] else &.{};
+    const aliases: []const i32 = if (op_alias_inputs) |p| p[0..num_ops] else &.{};
+    out.* = extractParetoWithAllocator(
+        defaultAllocator(),
+        h,
+        roots.?[0..num_roots],
+        costs,
+        outputs,
+        scratches,
+        aliases,
+        if (config) |c| c.* else .{},
+    ) catch |err| return switch (err) {
+        error.InvalidArgs, error.InvalidGraph, error.InvalidCost, error.InvalidMemoryModel, error.InvalidSchedule => EGRAPH_ERR_INVALID_ARGS,
+        error.InfeasibleBudget => EGRAPH_ERR_INFEASIBLE_BUDGET,
+        error.SearchLimitExceeded => EGRAPH_ERR_SEARCH_LIMIT,
+        error.OutOfMemory => EGRAPH_ERR_OUT_OF_MEMORY,
+        else => EGRAPH_ERR_INTERNAL,
+    };
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_pareto_result_free(result: ?*EGraphParetoResult) callconv(.c) void {
+    const r = result orelse return;
+    freeParetoResultWithAllocator(defaultAllocator(), r);
+}
+
+pub export fn egraph_ac_checkpoint(handle: ?*EGraphAcHandle, out_depth: ?*usize) callconv(.c) c_int {
+    const h = handle orelse return EGRAPH_ERR_INVALID_ARGS;
+    const tok = h.ac.checkpoint() catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    if (out_depth) |od| od.* = tok.depth;
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_ac_commit_checkpoint(handle: ?*EGraphAcHandle, depth: usize) callconv(.c) c_int {
+    const h = handle orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (depth < 1 or depth > h.ac.checkpointDepth()) return EGRAPH_ERR_INVALID_ARGS;
+    h.ac.commitCheckpoint(.{ .depth = depth }) catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_ac_rollback(handle: ?*EGraphAcHandle, depth: usize) callconv(.c) c_int {
+    const h = handle orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (depth < 1 or depth > h.ac.checkpointDepth()) return EGRAPH_ERR_INVALID_ARGS;
+    h.ac.rollback(.{ .depth = depth }) catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_rel_checkpoint(db: ?*EGraphRelDb, out_depth: ?*usize) callconv(.c) c_int {
+    const h = db orelse return EGRAPH_ERR_INVALID_ARGS;
+    const tok = h.db.checkpoint() catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    if (out_depth) |od| od.* = tok.depth;
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_rel_commit_checkpoint(db: ?*EGraphRelDb, depth: usize) callconv(.c) c_int {
+    const h = db orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (depth < 1 or depth > h.db.checkpointDepth()) return EGRAPH_ERR_INVALID_ARGS;
+    h.db.commitCheckpoint(.{ .depth = depth }) catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_rel_rollback(db: ?*EGraphRelDb, depth: usize) callconv(.c) c_int {
+    const h = db orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (depth < 1 or depth > h.db.checkpointDepth()) return EGRAPH_ERR_INVALID_ARGS;
+    h.db.rollback(.{ .depth = depth }) catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_rel_enable_proofs(db: ?*EGraphRelDb) callconv(.c) c_int {
+    const h = db orelse return EGRAPH_ERR_INVALID_ARGS;
+    h.db.enableProofs() catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_rel_register_proof_table(
+    db: ?*EGraphRelDb,
+    table_id: u32,
+    op: u16,
+    output_col: u8,
+    payload_col: u8,
+    child_col_mask: u16,
+) callconv(.c) c_int {
+    const h = db orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (table_id >= h.db.tables.items.len) return EGRAPH_ERR_INVALID_ARGS;
+    h.db.registerProofTermTable(.{
+        .table = @enumFromInt(table_id),
+        .op = op,
+        .output_col = if (output_col == 255) null else output_col,
+        .payload_col = if (payload_col == 255) null else payload_col,
+        .child_col_mask = if (child_col_mask == 0) null else child_col_mask,
+    }) catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_rel_union_rule(
+    db: ?*EGraphRelDb,
+    a: u32,
+    b: u32,
+    rule_name: ?[*:0]const u8,
+    out_merged: ?*c_int,
+) callconv(.c) c_int {
+    const h = db orelse return EGRAPH_ERR_INVALID_ARGS;
+    const rn: []const u8 = if (rule_name) |s| std.mem.span(s) else "";
+    const m = h.db.unionWithRule(a, b, rn) catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    if (out_merged) |o| o.* = if (m) 1 else 0;
+    return EGRAPH_OK;
+}
+
+pub fn relExportProofWithAllocator(allocator: Allocator, h: *const EGraphRelDb, lhs: u32, rhs: u32) proof_cert_mod.CertError![]u8 {
+    var cert = try h.db.exportProofCert(allocator, lhs, rhs);
+    defer cert.deinit(allocator);
+    return proof_cert_mod.saveProofCert(allocator, &cert);
+}
+
+pub export fn egraph_rel_export_proof(
+    db: ?*const EGraphRelDb,
+    lhs: u32,
+    rhs: u32,
+    out_bytes: ?*?[*]u8,
+    out_len: ?*usize,
+) callconv(.c) c_int {
+    const h = db orelse return EGRAPH_ERR_INVALID_ARGS;
+    const ob = out_bytes orelse return EGRAPH_ERR_INVALID_ARGS;
+    const ol = out_len orelse return EGRAPH_ERR_INVALID_ARGS;
+    const bytes = relExportProofWithAllocator(defaultAllocator(), h, lhs, rhs) catch |err| return switch (err) {
+        error.OutOfMemory => EGRAPH_ERR_OUT_OF_MEMORY,
+        error.ExplanationsDisabled, error.NotEquivalent => EGRAPH_ERR_INVALID_PROOF,
+        else => EGRAPH_ERR_INTERNAL,
+    };
+    ob.* = if (bytes.len > 0) bytes.ptr else null;
+    ol.* = bytes.len;
     return EGRAPH_OK;
 }

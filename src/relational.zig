@@ -15,6 +15,9 @@ const ParallelPool = @import("parallel.zig").ParallelPool;
 const schedule_mod = @import("schedule.zig");
 const semi_naive = @import("semi_naive.zig");
 const fj = @import("free_join.zig");
+pub const rel_proof = @import("relational_proof.zig");
+pub const ProofTermTableSpec = rel_proof.ProofTermTableSpec;
+pub const RelProofForest = rel_proof.RelProofForest;
 pub const RulesetId = schedule_mod.RulesetId;
 pub const Schedule = schedule_mod.Schedule;
 pub const AggregateOp = @import("relational_maintenance.zig").AggregateOp;
@@ -48,6 +51,9 @@ pub const RelUnionFind = struct {
     parents: std.ArrayList(Value) = .empty,
     /// Append-only log of IDs that ceased to be canonical roots.
     displaced: std.ArrayList(Value) = .empty,
+    /// When true (checkpoint active), `findMut` avoids path compression so `displaced`
+    /// provides exact O(delta) union-find rollback!
+    no_compress: bool = false,
 
     pub fn deinit(self: *RelUnionFind, allocator: Allocator) void {
         self.parents.deinit(allocator);
@@ -88,6 +94,7 @@ pub const RelUnionFind = struct {
     }
 
     pub inline fn findMut(self: *RelUnionFind, v: Value) Value {
+        if (self.no_compress) return self.find(v);
         if (v >= self.parents.items.len) return v;
         var cur = v;
         const p = self.parents.items;
@@ -518,6 +525,46 @@ pub const Relation = struct {
         }
     }
 
+    pub const MutHooks = struct {
+        table_id: TableId,
+        undo: ?*Database.DbUndoState = null,
+        proof: ?*RelProofForest = null,
+        /// Optional pre-canonicalization origin ID override used during `rebuild` re-insertion.
+        origin_override: ?Value = null,
+    };
+
+    /// Inserts an already-stored alive row `row_id` into `key_slots` (used by O(delta) rollback).
+    fn insertExistingRowKey(self: *Relation, allocator: Allocator, row_id: RowId) Allocator.Error!void {
+        if ((self.key_count + self.key_tombstones + 1) * 10 >= self.key_slots.len * 7) {
+            const target = @max(@as(usize, self.key_count) * 2 + 16, 64);
+            try self.growKeyIndex(allocator, target);
+        }
+        const n_keys = self.spec.n_keys;
+        var key_buf: [max_arity]Value = undefined;
+        for (0..n_keys) |c| key_buf[c] = self.cols[c].items[row_id];
+        const h32: u32 = @truncate(hashTuple(key_buf[0..n_keys]));
+        const mask = self.key_slots.len - 1;
+        var idx: usize = @as(usize, h32) & mask;
+        var first_tombstone: ?usize = null;
+        while (true) {
+            const slot = self.key_slots[idx];
+            if (slot == empty_slot) {
+                const ins = first_tombstone orelse idx;
+                if (first_tombstone != null) self.key_tombstones -= 1;
+                self.key_slots[ins] = row_id;
+                self.key_hashes[ins] = h32;
+                self.key_count += 1;
+                return;
+            }
+            if (slot == tombstone_slot) {
+                if (first_tombstone == null) first_tombstone = idx;
+            } else if (slot == row_id) {
+                return;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
     /// Inserts a row (canonicalizing `eq_sort_mask` columns via `uf`).
     /// Returns `true` if a new row was inserted or an existing functional row changed/merged.
     pub fn insert(
@@ -525,6 +572,16 @@ pub const Relation = struct {
         allocator: Allocator,
         raw_row: []const Value,
         uf: *RelUnionFind,
+    ) Allocator.Error!bool {
+        return self.insertWithHooks(allocator, raw_row, uf, null);
+    }
+
+    pub fn insertWithHooks(
+        self: *Relation,
+        allocator: Allocator,
+        raw_row: []const Value,
+        uf: *RelUnionFind,
+        hooks: ?MutHooks,
     ) Allocator.Error!bool {
         std.debug.assert(raw_row.len == self.spec.arity);
         var row: [max_arity]Value = undefined;
@@ -562,6 +619,17 @@ pub const Relation = struct {
                     try self.alive_bits.append(allocator, 0);
                 }
 
+                if (hooks) |hk| {
+                    if (hk.proof) |pf| {
+                        var origin_row: [max_arity]Value = undefined;
+                        @memcpy(origin_row[0..self.spec.arity], raw_row);
+                        if (hk.origin_override) |ov| {
+                            if (pf.getRegistered(hk.table_id)) |rt| origin_row[rt.output_col] = ov;
+                        }
+                        try pf.recordRowInserted(hk.table_id, row_id, origin_row[0..self.spec.arity]);
+                    }
+                }
+
                 // Infallible commit:
                 for (0..self.spec.arity) |c| {
                     self.cols[c].appendAssumeCapacity(row[c]);
@@ -587,6 +655,29 @@ pub const Relation = struct {
                 var any_changed = false;
                 var new_vals: [max_arity]Value = undefined;
                 for (0..n_keys) |c| new_vals[c] = row[c];
+
+                // Record proof origin & congruence edge for colliding `.union_val` term rows!
+                var preserved_origin: ?Value = null;
+                if (hooks) |hk| {
+                    if (hk.proof) |pf| {
+                        if (self.spec.merge == .union_val) {
+                            if (pf.getRegistered(hk.table_id)) |rt| {
+                                const old_orig = pf.rowOrigin(hk.table_id, slot, self.cols[rt.output_col].items[slot]);
+                                const new_orig = hk.origin_override orelse raw_row[rt.output_col];
+                                preserved_origin = old_orig;
+                                if (hk.origin_override == null) {
+                                    // Ensure `new_orig` has its pre-canonicalization constructor term recorded.
+                                    try pf.recordRowInserted(hk.table_id, slot, raw_row);
+                                    // Restore `slot`'s origin mapping to `old_orig`.
+                                    rt.row_origins.items[slot] = old_orig;
+                                }
+                                if (old_orig != new_orig) {
+                                    try pf.recordCongruenceEdge(old_orig, new_orig);
+                                }
+                            }
+                        }
+                    }
+                }
 
                 for (n_keys..self.spec.arity) |c| {
                     const old_v = self.cols[c].items[slot];
@@ -623,6 +714,25 @@ pub const Relation = struct {
                     }
                 }
 
+                if (hooks) |hk| {
+                    if (hk.undo) |u| {
+                        try u.recordRowBit(allocator, hk.table_id, slot, true, was_subsumed);
+                    }
+                    if (hk.proof) |pf| {
+                        if (preserved_origin) |po| {
+                            if (pf.getRegistered(hk.table_id)) |rt| {
+                                const need_r = @as(usize, row_id) + 1;
+                                if (rt.row_origins.items.len < need_r) {
+                                    const old_l = rt.row_origins.items.len;
+                                    try rt.row_origins.resize(allocator, need_r);
+                                    @memset(rt.row_origins.items[old_l..need_r], std.math.maxInt(Value));
+                                }
+                                rt.row_origins.items[row_id] = po;
+                            }
+                        }
+                    }
+                }
+
                 self.clearAlive(slot);
                 if (was_subsumed) self.clearSubsumed(slot);
                 for (0..self.spec.arity) |c| {
@@ -655,6 +765,14 @@ pub const Relation = struct {
         return true;
     }
 
+    pub fn deleteRowWithUndo(self: *Relation, allocator: Allocator, row: RowId, table_id: TableId, undo: ?*Database.DbUndoState) Allocator.Error!bool {
+        if (row >= self.num_rows or !self.isAlive(row)) return false;
+        if (undo) |u| {
+            try u.recordRowBit(allocator, table_id, row, true, self.isSubsumed(row));
+        }
+        return self.deleteRow(row);
+    }
+
     /// Deletes the row matching primary `keys[0..n_keys]` (`(delete ...)`).
     /// Returns `true` if a matching live row was deleted.
     pub fn deleteKey(self: *Relation, keys: []const Value) bool {
@@ -667,6 +785,10 @@ pub const Relation = struct {
     /// `PackedTrie`/`FreeJoin` rule matching so it stops firing rules.
     /// Returns `true` if `row` transitioned from active to subsumed.
     pub fn subsumeRow(self: *Relation, allocator: Allocator, row: RowId) Allocator.Error!bool {
+        return self.subsumeRowWithUndo(allocator, row, TableId.fromIndex(0), null);
+    }
+
+    pub fn subsumeRowWithUndo(self: *Relation, allocator: Allocator, row: RowId, table_id: TableId, undo: ?*Database.DbUndoState) Allocator.Error!bool {
         if (row >= self.num_rows or !self.isAlive(row)) return false;
         if (self.isSubsumed(row)) return false;
         const word: usize = row >> 6;
@@ -674,6 +796,9 @@ pub const Relation = struct {
             const old_len = self.subsumed_bits.items.len;
             try self.subsumed_bits.resize(allocator, word + 1);
             @memset(self.subsumed_bits.items[old_len .. word + 1], 0);
+        }
+        if (undo) |u| {
+            try u.recordRowBit(allocator, table_id, row, true, false);
         }
         self.subsumed_bits.items[word] |= (@as(u64, 1) << @as(u6, @intCast(row & 63)));
         self.subsumed_rows += 1;
@@ -785,7 +910,7 @@ pub const Relation = struct {
         self.occ_indexed_rows = 0;
     }
 
-    fn refreshOccurrenceIndex(self: *Relation, allocator: Allocator) Allocator.Error!void {
+    fn refreshOccurrenceIndex(self: *Relation, allocator: Allocator, table_id: TableId, undo: ?*Database.DbUndoState) Allocator.Error!void {
         const eq_mask = self.spec.eq_sort_mask;
         const arity = self.spec.arity;
         const start_row = self.occ_indexed_rows;
@@ -813,8 +938,12 @@ pub const Relation = struct {
             for (0..arity) |c| {
                 if (((eq_mask >> @as(u4, @intCast(c))) & 1) == 0) continue;
                 const v = self.cols[c].items[r];
+                const old_head = self.occ_head.items[v];
+                if (undo) |u| {
+                    try u.recordOccHead(allocator, table_id, v, old_head);
+                }
                 const idx: u32 = @intCast(self.occ_pool.items.len);
-                try self.occ_pool.append(allocator, .{ .row = r, .next = self.occ_head.items[v] });
+                try self.occ_pool.append(allocator, .{ .row = r, .next = old_head });
                 self.occ_head.items[v] = idx;
             }
         }
@@ -831,6 +960,16 @@ pub const Relation = struct {
         uf: *RelUnionFind,
         scratch_dirty_rows: *std.ArrayList(RowId),
     ) Allocator.Error!bool {
+        return self.rebuildWithHooks(allocator, uf, scratch_dirty_rows, null);
+    }
+
+    pub fn rebuildWithHooks(
+        self: *Relation,
+        allocator: Allocator,
+        uf: *RelUnionFind,
+        scratch_dirty_rows: *std.ArrayList(RowId),
+        hooks: ?MutHooks,
+    ) Allocator.Error!bool {
         const eq_mask = self.spec.eq_sort_mask;
         if (eq_mask == 0 or self.rebuild_cursor == uf.displaced.items.len) {
             return false;
@@ -842,11 +981,13 @@ pub const Relation = struct {
 
         scratch_dirty_rows.clearRetainingCapacity();
         const arity = self.spec.arity;
+        const undo_ptr = if (hooks) |hk| hk.undo else null;
+        const tbl_id = if (hooks) |hk| hk.table_id else TableId.fromIndex(0);
 
         // Adaptive strategy: use O(delta) dense occurrence index when displaced count is
         // small relative to table size (e.g., deep congruence chains), else flat bitset sweep!
         if (self.live_rows >= 64 and new_disp.len * 8 < self.live_rows) {
-            try self.refreshOccurrenceIndex(allocator);
+            try self.refreshOccurrenceIndex(allocator, tbl_id, undo_ptr);
 
             if (self.occ_row_stamp.items.len < self.num_rows) {
                 const old_len = self.occ_row_stamp.items.len;
@@ -911,6 +1052,9 @@ pub const Relation = struct {
 
         for (scratch_dirty_rows.items) |r| {
             const sub = self.isSubsumed(r);
+            if (undo_ptr) |u| {
+                try u.recordRowBit(allocator, tbl_id, r, true, sub);
+            }
             if (self.subsumed_rows > 0) {
                 was_sub_flags.appendAssumeCapacity(sub);
             }
@@ -926,7 +1070,15 @@ pub const Relation = struct {
             for (0..arity) |c| {
                 row_buf[c] = self.cols[c].items[r];
             }
-            if (try self.insert(allocator, row_buf[0..arity], uf)) {
+            var row_hooks = hooks;
+            if (row_hooks) |*rhk| {
+                if (rhk.proof) |pf| {
+                    if (pf.getRegistered(rhk.table_id)) |rt| {
+                        rhk.origin_override = pf.rowOrigin(rhk.table_id, r, row_buf[rt.output_col]);
+                    }
+                }
+            }
+            if (try self.insertWithHooks(allocator, row_buf[0..arity], uf, row_hooks)) {
                 changed = true;
             }
             if (idx < was_sub_flags.items.len and was_sub_flags.items[idx]) {
@@ -937,12 +1089,15 @@ pub const Relation = struct {
                     if (((eq_mask >> @as(u4, @intCast(c))) & 1) != 0) v = uf.findMut(v);
                     canon_keys[c] = v;
                 }
-                _ = try self.subsumeKey(allocator, canon_keys[0..self.spec.n_keys]);
+                if (self.lookupKey(canon_keys[0..self.spec.n_keys])) |surv| {
+                    _ = try self.subsumeRowWithUndo(allocator, surv, tbl_id, undo_ptr);
+                }
             }
         }
 
-        // Automatically compact dead tombstone rows in-place when fragmentation > 50%.
-        if (self.num_rows >= 256 and self.live_rows * 2 < self.num_rows) {
+        // Automatically compact dead tombstone rows in-place when fragmentation > 50%
+        // (skipped while a checkpoint scope is active so pre-checkpoint RowIds stay immutable!).
+        if (undo_ptr == null and self.num_rows >= 256 and self.live_rows * 2 < self.num_rows) {
             self.compact();
         }
 
@@ -1388,7 +1543,103 @@ const StagedKeyOp = struct {
     keys: [max_arity]Value,
 };
 
+const StagedUnion = struct {
+    a: Value,
+    b: Value,
+    rule_name: []const u8,
+};
+
 pub const Database = struct {
+    pub const CheckpointToken = struct {
+        depth: usize,
+    };
+
+    const TableCheckpoint = struct {
+        num_rows: u32,
+        live_rows: u32,
+        subsumed_rows: u32,
+        epoch_offsets_len: usize,
+        rebuild_cursor: usize,
+        occ_pool_len: usize,
+        occ_indexed_rows: u32,
+    };
+
+    const RowBitUndo = struct {
+        table_idx: u32,
+        row: RowId,
+        old_alive: bool,
+        old_subsumed: bool,
+    };
+
+    const OccHeadUndo = struct {
+        table_idx: u32,
+        val: Value,
+        old_head: u32,
+    };
+
+    const DbCheckpointFrame = struct {
+        epoch: usize,
+        num_tables: usize,
+        uf_parents_len: usize,
+        uf_displaced_len: usize,
+        proof_cp: ?rel_proof.ProofCheckpoint = null,
+        table_hdrs: []TableCheckpoint,
+        row_edits: std.ArrayList(RowBitUndo) = .empty,
+        occ_edits: std.ArrayList(OccHeadUndo) = .empty,
+
+        fn deinit(self: *DbCheckpointFrame, allocator: Allocator) void {
+            if (self.table_hdrs.len > 0) allocator.free(self.table_hdrs);
+            self.row_edits.deinit(allocator);
+            self.occ_edits.deinit(allocator);
+        }
+    };
+
+    pub const DbUndoState = struct {
+        stack: std.ArrayList(DbCheckpointFrame) = .empty,
+
+        pub fn deinit(self: *DbUndoState, allocator: Allocator) void {
+            for (self.stack.items) |*fr| fr.deinit(allocator);
+            self.stack.deinit(allocator);
+        }
+
+        pub noinline fn recordRowBit(
+            self: *DbUndoState,
+            allocator: Allocator,
+            table_id: TableId,
+            row: RowId,
+            old_alive: bool,
+            old_subsumed: bool,
+        ) Allocator.Error!void {
+            const top = &self.stack.items[self.stack.items.len - 1];
+            const tid = table_id.index();
+            if (tid >= top.table_hdrs.len) return;
+            if (row >= top.table_hdrs[tid].num_rows) return;
+            try top.row_edits.append(allocator, .{
+                .table_idx = @intCast(tid),
+                .row = row,
+                .old_alive = old_alive,
+                .old_subsumed = old_subsumed,
+            });
+        }
+
+        pub noinline fn recordOccHead(
+            self: *DbUndoState,
+            allocator: Allocator,
+            table_id: TableId,
+            val: Value,
+            old_head: u32,
+        ) Allocator.Error!void {
+            const top = &self.stack.items[self.stack.items.len - 1];
+            const tid = table_id.index();
+            if (tid >= top.table_hdrs.len) return;
+            try top.occ_edits.append(allocator, .{
+                .table_idx = @intCast(tid),
+                .val = val,
+                .old_head = old_head,
+            });
+        }
+    };
+
     allocator: Allocator,
     uf: RelUnionFind = .{},
     tables: std.ArrayList(Relation) = .empty,
@@ -1405,9 +1656,13 @@ pub const Database = struct {
     staged_inserts: std.ArrayList(StagedInsert) = .empty,
     staged_deletes: std.ArrayList(StagedKeyOp) = .empty,
     staged_subsumes: std.ArrayList(StagedKeyOp) = .empty,
-    staged_unions: std.ArrayList([2]Value) = .empty,
+    staged_unions: std.ArrayList(StagedUnion) = .empty,
     /// Optional heap-owned table names allocated when deserializing `EGRPH03` snapshots.
     owned_table_names: std.ArrayList([]u8) = .empty,
+    /// Optional zero-overhead O(delta) checkpoint undo stack (`null` when inactive).
+    undo_state: ?*DbUndoState = null,
+    /// Optional zero-overhead rule-indexed congruence & `EGPRF02` proof forest (`null` by default).
+    proof_forest: ?*RelProofForest = null,
 
     pub fn init(allocator: Allocator) Database {
         return .{
@@ -1432,14 +1687,306 @@ pub const Database = struct {
         self.staged_unions.deinit(self.allocator);
         for (self.owned_table_names.items) |name| self.allocator.free(name);
         self.owned_table_names.deinit(self.allocator);
+        if (self.undo_state) |u| {
+            u.deinit(self.allocator);
+            self.allocator.destroy(u);
+        }
+        if (self.proof_forest) |pf| {
+            pf.deinit();
+            self.allocator.destroy(pf);
+        }
         self.* = undefined;
     }
 
-    pub fn deleteRow(self: *Database, table: TableId, row: RowId) bool {
-        return self.tables.items[table.index()].deleteRow(row);
+    // ------------------------------------------------------------------------
+    // G21: Incremental O(delta) Push/Pop Checkpoints on Relational `Database`
+    // ------------------------------------------------------------------------
+
+    /// Pushes an O(delta) undo checkpoint onto this `Database`. Supports nested
+    /// checkpoints across inserts, semilattice merges, unions, deletes, subsumptions,
+    /// rebuilds, and proof forest edges without cloning any table!
+    pub noinline fn checkpoint(self: *Database) Allocator.Error!CheckpointToken {
+        const hdrs: []TableCheckpoint = if (self.tables.items.len > 0)
+            try self.allocator.alloc(TableCheckpoint, self.tables.items.len)
+        else
+            &.{};
+        errdefer if (hdrs.len > 0) self.allocator.free(hdrs);
+
+        for (self.tables.items, 0..) |*t, i| {
+            hdrs[i] = .{
+                .num_rows = t.num_rows,
+                .live_rows = t.live_rows,
+                .subsumed_rows = t.subsumed_rows,
+                .epoch_offsets_len = t.epoch_offsets.items.len,
+                .rebuild_cursor = t.rebuild_cursor,
+                .occ_pool_len = t.occ_pool.items.len,
+                .occ_indexed_rows = t.occ_indexed_rows,
+            };
+        }
+
+        var created_state = false;
+        const st: *DbUndoState = self.undo_state orelse blk: {
+            const ptr = try self.allocator.create(DbUndoState);
+            ptr.* = .{};
+            created_state = true;
+            break :blk ptr;
+        };
+        errdefer if (created_state) self.allocator.destroy(st);
+
+        try st.stack.append(self.allocator, .{
+            .epoch = self.epoch,
+            .num_tables = self.tables.items.len,
+            .uf_parents_len = self.uf.parents.items.len,
+            .uf_displaced_len = self.uf.displaced.items.len,
+            .proof_cp = if (self.proof_forest) |pf| pf.checkpoint() else null,
+            .table_hdrs = hdrs,
+        });
+        self.undo_state = st;
+        self.uf.no_compress = true;
+        return .{ .depth = st.stack.items.len };
     }
 
-    pub fn deleteKey(self: *Database, table: TableId, raw_keys: []const Value) bool {
+    pub inline fn checkpointDepth(self: *const Database) usize {
+        return if (self.undo_state) |u| u.stack.items.len else 0;
+    }
+
+    /// Commits (keeps) all mutations since `token`, merging undo logs into any outer checkpoint.
+    pub noinline fn commitCheckpoint(self: *Database, token: CheckpointToken) Allocator.Error!void {
+        const st = self.undo_state.?;
+        std.debug.assert(token.depth >= 1 and token.depth <= st.stack.items.len);
+        while (st.stack.items.len >= token.depth) {
+            var top = st.stack.pop().?;
+            if (st.stack.items.len == 0) {
+                top.deinit(self.allocator);
+                st.deinit(self.allocator);
+                self.allocator.destroy(st);
+                self.undo_state = null;
+                self.uf.no_compress = false;
+                break;
+            }
+            const parent = &st.stack.items[st.stack.items.len - 1];
+            errdefer st.stack.appendAssumeCapacity(top);
+            try parent.row_edits.ensureUnusedCapacity(self.allocator, top.row_edits.items.len);
+            try parent.occ_edits.ensureUnusedCapacity(self.allocator, top.occ_edits.items.len);
+            for (top.row_edits.items) |ed| {
+                if (ed.table_idx < parent.table_hdrs.len and ed.row < parent.table_hdrs[ed.table_idx].num_rows) {
+                    parent.row_edits.appendAssumeCapacity(ed);
+                }
+            }
+            for (top.occ_edits.items) |ed| {
+                if (ed.table_idx < parent.table_hdrs.len) {
+                    parent.occ_edits.appendAssumeCapacity(ed);
+                }
+            }
+            top.deinit(self.allocator);
+        }
+    }
+
+    /// Rolls back all mutations since `token` in strict O(delta) time (including
+    /// tuple inserts, semilattice merges, deletes, subsumptions, union-find merges,
+    /// rebuilds, newly added tables, and proof edges!).
+    pub noinline fn rollback(self: *Database, token: CheckpointToken) Allocator.Error!void {
+        const st = self.undo_state.?;
+        std.debug.assert(token.depth >= 1 and token.depth <= st.stack.items.len);
+
+        // Pre-size key indices before mutating so rollback is atomic under OOM!
+        var fi: usize = st.stack.items.len;
+        while (fi >= token.depth) : (fi -= 1) {
+            const cp = &st.stack.items[fi - 1];
+            for (cp.table_hdrs, 0..) |th, tid| {
+                if (tid >= self.tables.items.len) continue;
+                const rel = &self.tables.items[tid];
+                const extra_tombs = if (rel.num_rows > th.num_rows) rel.num_rows - th.num_rows else 0;
+                const worst = @as(usize, rel.key_count) + rel.key_tombstones + extra_tombs + cp.row_edits.items.len + 1;
+                if (worst * 10 >= rel.key_slots.len * 7) {
+                    const target = @max((@as(usize, rel.key_count) + cp.row_edits.items.len) * 2 + 16, 64);
+                    try rel.growKeyIndex(self.allocator, target);
+                }
+            }
+        }
+
+        while (st.stack.items.len >= token.depth) {
+            var cp = st.stack.pop().?;
+            defer cp.deinit(self.allocator);
+
+            // 1. Unwind RelUnionFind merges in reverse chronological order.
+            var di = self.uf.displaced.items.len;
+            while (di > cp.uf_displaced_len) {
+                di -= 1;
+                const loser = self.uf.displaced.items[di];
+                self.uf.parents.items[loser] = loser;
+            }
+            self.uf.displaced.shrinkRetainingCapacity(cp.uf_displaced_len);
+            self.uf.parents.shrinkRetainingCapacity(cp.uf_parents_len);
+
+            // 2. Drop any tables added after `cp.num_tables`.
+            while (self.tables.items.len > cp.num_tables) {
+                var added = self.tables.pop().?;
+                added.deinit(self.allocator);
+            }
+
+            // 3. Remove post-checkpoint rows `th.num_rows .. rel.num_rows` in O(delta).
+            for (cp.table_hdrs, 0..) |th, tid| {
+                const rel = &self.tables.items[tid];
+                if (rel.num_rows > th.num_rows) {
+                    var r: RowId = rel.num_rows;
+                    while (r > th.num_rows) {
+                        r -= 1;
+                        if (rel.isAlive(r)) {
+                            rel.removeKeySlot(r);
+                            rel.clearAlive(r);
+                            rel.clearSubsumed(r);
+                        }
+                    }
+                    for (0..rel.spec.arity) |c| {
+                        rel.cols[c].shrinkRetainingCapacity(th.num_rows);
+                    }
+                    const keep_words: usize = if (th.num_rows == 0) 0 else ((@as(usize, th.num_rows) - 1) >> 6) + 1;
+                    if (rel.alive_bits.items.len > keep_words) {
+                        rel.alive_bits.shrinkRetainingCapacity(keep_words);
+                    }
+                    if (rel.subsumed_bits.items.len > keep_words) {
+                        rel.subsumed_bits.shrinkRetainingCapacity(keep_words);
+                    }
+                    rel.num_rows = th.num_rows;
+                }
+            }
+
+            // 4. Replay pre-checkpoint row bit edits in reverse order.
+            var ri = cp.row_edits.items.len;
+            while (ri > 0) {
+                ri -= 1;
+                const ed = cp.row_edits.items[ri];
+                const rel = &self.tables.items[ed.table_idx];
+                const cur_alive = rel.isAlive(ed.row);
+                if (ed.old_alive and !cur_alive) {
+                    rel.setAlive(ed.row);
+                    try rel.insertExistingRowKey(self.allocator, ed.row);
+                } else if (!ed.old_alive and cur_alive) {
+                    rel.removeKeySlot(ed.row);
+                    rel.clearAlive(ed.row);
+                }
+                const cur_sub = rel.isSubsumed(ed.row);
+                if (ed.old_subsumed and !cur_sub) {
+                    const w = ed.row >> 6;
+                    if (w < rel.subsumed_bits.items.len) {
+                        rel.subsumed_bits.items[w] |= (@as(u64, 1) << @as(u6, @intCast(ed.row & 63)));
+                    }
+                } else if (!ed.old_subsumed and cur_sub) {
+                    const w = ed.row >> 6;
+                    if (w < rel.subsumed_bits.items.len) {
+                        rel.subsumed_bits.items[w] &= ~(@as(u64, 1) << @as(u6, @intCast(ed.row & 63)));
+                    }
+                }
+            }
+
+            // 5. Unwind occurrence index head updates in strict O(delta).
+            var oi = cp.occ_edits.items.len;
+            while (oi > 0) {
+                oi -= 1;
+                const oed = cp.occ_edits.items[oi];
+                const rel = &self.tables.items[oed.table_idx];
+                if (oed.val < rel.occ_head.items.len) {
+                    rel.occ_head.items[oed.val] = oed.old_head;
+                }
+            }
+
+            // 6. Restore exact table counters, cursors, epochs, and invalidate trie_cache.
+            for (cp.table_hdrs, 0..) |th, tid| {
+                const rel = &self.tables.items[tid];
+                rel.live_rows = th.live_rows;
+                rel.subsumed_rows = th.subsumed_rows;
+                rel.rebuild_cursor = th.rebuild_cursor;
+                if (th.epoch_offsets_len <= rel.epoch_offsets.items.len) {
+                    rel.epoch_offsets.shrinkRetainingCapacity(th.epoch_offsets_len);
+                }
+                if (th.occ_pool_len <= rel.occ_pool.items.len) {
+                    rel.occ_pool.shrinkRetainingCapacity(th.occ_pool_len);
+                }
+                rel.occ_indexed_rows = th.occ_indexed_rows;
+                rel.version +|= 1;
+            }
+            self.epoch = cp.epoch;
+
+            // 7. Unwind proof forest edges & row origin arrays if proofs are active.
+            if (self.proof_forest) |pf| {
+                if (cp.proof_cp) |pcp| pf.rollback(pcp);
+                for (cp.table_hdrs, 0..) |th, tid| {
+                    if (pf.getRegistered(TableId.fromIndex(tid))) |rt| {
+                        if (th.num_rows < rt.row_origins.items.len) {
+                            rt.row_origins.shrinkRetainingCapacity(th.num_rows);
+                        }
+                    }
+                }
+            }
+
+            if (st.stack.items.len == 0) {
+                st.deinit(self.allocator);
+                self.allocator.destroy(st);
+                self.undo_state = null;
+                self.uf.no_compress = false;
+                break;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // G21: Opt-In Rule-Indexed Relational Congruence & EGPRF02 Proof Export
+    // ------------------------------------------------------------------------
+
+    /// Enables opt-in rule-indexed congruence & `EGPRF02` proof tracking on this `Database`.
+    pub fn enableProofs(self: *Database) Allocator.Error!void {
+        if (self.proof_forest != null) return;
+        const pf = try self.allocator.create(RelProofForest);
+        pf.* = RelProofForest.init(self.allocator);
+        self.proof_forest = pf;
+    }
+
+    /// Registers a constructor term table so its rows record pre-canonicalization origin
+    /// terms and emit verifiable congruence steps into `EGPRF02` certificates.
+    pub fn registerProofTermTable(self: *Database, spec: ProofTermTableSpec) Allocator.Error!void {
+        try self.enableProofs();
+        try self.proof_forest.?.registerTermTable(self, spec);
+    }
+
+    /// Unions `a` and `b` with an explicit rule justification label for proof export.
+    pub fn unionWithRule(self: *Database, a: Value, b: Value, rule_name: []const u8) Allocator.Error!bool {
+        if (self.proof_forest) |pf| {
+            if (self.uf.find(a) != self.uf.find(b)) {
+                try pf.recordRuleEdge(a, b, rule_name);
+            }
+        }
+        return self.uf.union_(self.allocator, a, b);
+    }
+
+    /// Unions `a` and `b` justified by an `EGPRF02` AC flattening/permutation step.
+    pub fn unionAcCanon(self: *Database, a: Value, b: Value, ac_op: u16, identity_val: ?Value) Allocator.Error!bool {
+        if (self.proof_forest) |pf| {
+            if (self.uf.find(a) != self.uf.find(b)) {
+                try pf.recordAcCanonEdge(a, b, ac_op, identity_val);
+            }
+        }
+        return self.uf.union_(self.allocator, a, b);
+    }
+
+    /// Exports a congruence-compressed `EGPRF02` proof certificate proving `lhs == rhs`,
+    /// independently verifiable by the < 250-line zero-trust `proof_verifier.verifyCert`!
+    pub fn exportProofCert(
+        self: *const Database,
+        allocator: Allocator,
+        lhs: Value,
+        rhs: Value,
+    ) @import("proof_cert.zig").CertError!@import("proof_cert.zig").DagProofCert {
+        const pf = self.proof_forest orelse return error.ExplanationsDisabled;
+        if (self.find(lhs) != self.find(rhs)) return error.NotEquivalent;
+        return pf.exportProofCert(allocator, lhs, rhs);
+    }
+
+    pub fn deleteRowChecked(self: *Database, table: TableId, row: RowId) Allocator.Error!bool {
+        return self.tables.items[table.index()].deleteRowWithUndo(self.allocator, row, table, self.undo_state);
+    }
+
+    pub fn deleteKeyChecked(self: *Database, table: TableId, raw_keys: []const Value) Allocator.Error!bool {
         const rel = &self.tables.items[table.index()];
         var keys: [max_arity]Value = undefined;
         const eq_mask = rel.spec.eq_sort_mask;
@@ -1448,11 +1995,20 @@ pub const Database = struct {
             if (((eq_mask >> @as(u4, @intCast(c))) & 1) != 0) v = self.uf.findMut(v);
             keys[c] = v;
         }
-        return rel.deleteKey(keys[0..rel.spec.n_keys]);
+        const row = rel.lookupKey(keys[0..rel.spec.n_keys]) orelse return false;
+        return rel.deleteRowWithUndo(self.allocator, row, table, self.undo_state);
+    }
+
+    pub fn deleteRow(self: *Database, table: TableId, row: RowId) bool {
+        return self.deleteRowChecked(table, row) catch false;
+    }
+
+    pub fn deleteKey(self: *Database, table: TableId, raw_keys: []const Value) bool {
+        return self.deleteKeyChecked(table, raw_keys) catch false;
     }
 
     pub fn subsumeRow(self: *Database, table: TableId, row: RowId) Allocator.Error!bool {
-        return self.tables.items[table.index()].subsumeRow(self.allocator, row);
+        return self.tables.items[table.index()].subsumeRowWithUndo(self.allocator, row, table, self.undo_state);
     }
 
     pub fn subsumeKey(self: *Database, table: TableId, raw_keys: []const Value) Allocator.Error!bool {
@@ -1464,11 +2020,14 @@ pub const Database = struct {
             if (((eq_mask >> @as(u4, @intCast(c))) & 1) != 0) v = self.uf.findMut(v);
             keys[c] = v;
         }
-        return rel.subsumeKey(self.allocator, keys[0..rel.spec.n_keys]);
+        const row = rel.lookupKey(keys[0..rel.spec.n_keys]) orelse return false;
+        return rel.subsumeRowWithUndo(self.allocator, row, table, self.undo_state);
     }
 
-    /// Compacts deleted tombstone rows in-place across all tables in the database.
+    /// Compacts deleted tombstone rows in-place across all tables in the database
+    /// (skipped while a checkpoint scope is active so pre-checkpoint RowIds stay immutable).
     pub fn compactAll(self: *Database) void {
+        if (self.undo_state != null) return;
         for (self.tables.items) |*t| {
             t.compact();
         }
@@ -1507,11 +2066,21 @@ pub const Database = struct {
     }
 
     pub fn union_(self: *Database, a: Value, b: Value) Allocator.Error!bool {
+        if (self.proof_forest) |pf| {
+            if (self.uf.find(a) != self.uf.find(b)) {
+                try pf.recordExternalEdge(a, b);
+            }
+        }
         return self.uf.union_(self.allocator, a, b);
     }
 
     pub fn insert(self: *Database, table: TableId, row: []const Value) Allocator.Error!bool {
-        return self.tables.items[table.index()].insert(self.allocator, row, &self.uf);
+        const hooks: ?Relation.MutHooks = if (self.undo_state != null or self.proof_forest != null) .{
+            .table_id = table,
+            .undo = self.undo_state,
+            .proof = self.proof_forest,
+        } else null;
+        return self.tables.items[table.index()].insertWithHooks(self.allocator, row, &self.uf, hooks);
     }
 
     pub fn lookup(self: *const Database, table: TableId, keys: []const Value) ?RowId {
@@ -1524,8 +2093,13 @@ pub const Database = struct {
         var any_changed = false;
         while (true) {
             var round_changed = false;
-            for (self.tables.items) |*t| {
-                if (try t.rebuild(self.allocator, &self.uf, &self.scratch_dirty_rows)) {
+            for (self.tables.items, 0..) |*t, ti| {
+                const hooks: ?Relation.MutHooks = if (self.undo_state != null or self.proof_forest != null) .{
+                    .table_id = TableId.fromIndex(ti),
+                    .undo = self.undo_state,
+                    .proof = self.proof_forest,
+                } else null;
+                if (try t.rebuildWithHooks(self.allocator, &self.uf, &self.scratch_dirty_rows, hooks)) {
                     round_changed = true;
                     any_changed = true;
                 }
@@ -2565,6 +3139,19 @@ pub const Database = struct {
         return @import("relational_extract.zig").extractRelationalDagOptimal(allocator, self, specs, roots, config);
     }
 
+    /// Exact multi-objective `(latency, peak_live_bytes)` Pareto frontier extraction
+    /// directly over relational term tables.
+    pub fn extractParetoFrontier(
+        self: *const Database,
+        allocator: Allocator,
+        specs: []const @import("relational_extract.zig").TermTableSpec,
+        roots: []const Value,
+        config: @import("relational_extract.zig").RelExtractConfig,
+        pareto_cfg: @import("extract_pareto.zig").ParetoConfig,
+    ) @import("relational_extract.zig").RelParetoError!@import("relational_extract.zig").RelParetoFrontier {
+        return @import("relational_extract.zig").extractRelationalParetoFrontier(allocator, self, specs, roots, config, pareto_cfg);
+    }
+
     pub fn runStratifiedAggregated(self: *Database, rules: []const RelationalRule, aggregates: []const AggregateSpec, max_iters: usize) MaintenanceError!MaintenanceStats {
         var maintenance = try self.beginMaintenance(rules, aggregates, .{});
         defer maintenance.deinit();
@@ -2573,8 +3160,8 @@ pub const Database = struct {
 
     /// Semi-naive evaluation from an explicit completed checkpoint. Closing the
     /// new epoch first makes post-fixpoint inserts visible on the first iteration.
-    pub fn runRulesFromEpoch(self: *Database, rules: []const RelationalRule, max_iters: usize, checkpoint: usize) (Allocator.Error || error{InvalidEpoch})!RunStats {
-        if (checkpoint > self.epoch) return error.InvalidEpoch;
+    pub fn runRulesFromEpoch(self: *Database, rules: []const RelationalRule, max_iters: usize, start_epoch: usize) (Allocator.Error || error{InvalidEpoch})!RunStats {
+        if (start_epoch > self.epoch) return error.InvalidEpoch;
         var stats = RunStats{};
         if (rules.len == 0) {
             stats.saturated = true;
@@ -2582,7 +3169,7 @@ pub const Database = struct {
         }
         _ = try self.rebuild();
         try self.advanceEpoch();
-        var previous = checkpoint;
+        var previous = start_epoch;
         for (0..max_iters) |iter| {
             const current = self.epoch;
             const mutated = try self.stepRulesetOnce(rules, previous, &stats.total_matches, null);
@@ -2783,6 +3370,7 @@ pub const Database = struct {
                 if (rule.query.atoms.len == 0) continue;
                 var stage_ctx = StageCtx{
                     .db = self,
+                    .rule_name = rule.name,
                     .actions = rule.actions,
                     .matches = &stats.total_matches,
                 };
@@ -2792,13 +3380,13 @@ pub const Database = struct {
 
             var any_mutated = false;
             for (self.staged_unions.items) |u| {
-                if (try self.union_(u[0], u[1])) any_mutated = true;
+                if (try self.unionWithRule(u.a, u.b, u.rule_name)) any_mutated = true;
             }
             for (self.staged_inserts.items) |ins| {
                 if (try self.insert(ins.table, ins.row[0..ins.arity])) any_mutated = true;
             }
             for (self.staged_deletes.items) |del| {
-                if (self.deleteKey(del.table, del.keys[0..del.n_keys])) any_mutated = true;
+                if (try self.deleteKeyChecked(del.table, del.keys[0..del.n_keys])) any_mutated = true;
             }
             for (self.staged_subsumes.items) |sub| {
                 if (try self.subsumeKey(sub.table, sub.keys[0..sub.n_keys])) any_mutated = true;
@@ -2834,6 +3422,7 @@ pub const Database = struct {
 
     const StageCtx = struct {
         db: *Database,
+        rule_name: []const u8,
         actions: []const RuleAction,
         matches: *usize,
     };
@@ -2876,7 +3465,11 @@ pub const Database = struct {
                     });
                 },
                 .union_vars => |uv| {
-                    try c.db.staged_unions.append(c.db.allocator, .{ bindings[uv[0]], bindings[uv[1]] });
+                    try c.db.staged_unions.append(c.db.allocator, .{
+                        .a = bindings[uv[0]],
+                        .b = bindings[uv[1]],
+                        .rule_name = c.rule_name,
+                    });
                 },
                 .custom => |cust| {
                     try cust.func(cust.ctx, c.db, bindings);
@@ -2936,6 +3529,7 @@ pub const Database = struct {
 
             var stage_ctx = StageCtx{
                 .db = self,
+                .rule_name = rule.name,
                 .actions = rule.actions,
                 .matches = total_matches,
             };
@@ -2973,7 +3567,7 @@ pub const Database = struct {
         // Phase 2: Commit staged unions, inserts, deletes, and subsumptions.
         var any_mutated = false;
         for (self.staged_unions.items) |u| {
-            if (try self.union_(u[0], u[1])) {
+            if (try self.unionWithRule(u.a, u.b, u.rule_name)) {
                 any_mutated = true;
             }
         }
@@ -2983,7 +3577,7 @@ pub const Database = struct {
             }
         }
         for (self.staged_deletes.items) |del| {
-            if (self.deleteKey(del.table, del.keys[0..del.n_keys])) {
+            if (try self.deleteKeyChecked(del.table, del.keys[0..del.n_keys])) {
                 any_mutated = true;
             }
         }

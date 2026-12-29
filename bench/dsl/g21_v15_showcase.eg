@@ -1,0 +1,40 @@
+; G21 v1.5.0 Showcase: Nested O(delta) Speculative Checkpoints + Multi-Budget Peak Extraction
+(datatype Kernel
+  (Input i64)
+  (Fast Kernel)
+  (Mid Kernel)
+  (Slow Kernel))
+(set-cost Input 0) (set-memory Input 64 0 -1)
+(set-cost Fast 10) (set-memory Fast 64 160 -1)
+(set-cost Mid 17) (set-memory Mid 64 96 -1)
+(set-cost Slow 20) (set-memory Slow 64 32 -1)
+
+(relation Cost (i64 i64))
+(Cost 1 50)
+
+(let x (Input 0))
+(let a (Fast x))
+(let b (Slow x))
+
+; Speculative rewrite scope -> rolled back cleanly in O(delta)!
+(checkpoint)
+(union a b)
+(Cost 2 99)
+(run 1)
+(check (= a b))
+(check (Cost 2 99))
+(rollback)
+
+; Committed multi-kernel equivalence -> exact peak extraction across non-convex Pareto points
+(checkpoint)
+(let m (Mid x))
+(union a m)
+(union a b)
+(run 1)
+(commit)
+
+(check (= a b))
+(check (Cost 1 50))
+(peak-extract a 288)
+(peak-extract a 224)
+(peak-extract a 160)

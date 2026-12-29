@@ -479,6 +479,60 @@ pub const SlottedEGraph = struct {
     change_events: std.ArrayList(Id) = .empty,
     change_start: u64 = 0,
     change_overflow: bool = false,
+    /// Optional zero-overhead O(delta) checkpoint undo stack (`null` when inactive).
+    undo_state: ?*SlottedUndoState = null,
+
+    pub const CheckpointToken = struct {
+        depth: usize,
+    };
+
+    const SavedSlottedClass = struct {
+        alive: bool,
+        public_slots: []Slot = &.{},
+        nodes: std.ArrayList(CanonNode) = .empty,
+        group: SymmetryGroup = .{},
+        parents: std.ArrayList(Id) = .empty,
+
+        fn deinit(self: *SavedSlottedClass, allocator: Allocator) void {
+            if (self.public_slots.len > 0) allocator.free(self.public_slots);
+            for (self.nodes.items) |*n| n.deinit(allocator);
+            self.nodes.deinit(allocator);
+            self.group.deinit(allocator);
+            self.parents.deinit(allocator);
+        }
+    };
+
+    const SlottedCheckpointFrame = struct {
+        classes_len: usize,
+        dirty: bool,
+        next_slot_id: u32,
+        redundant_eliminated: usize,
+        total_nodes: usize,
+        total_classes: usize,
+        total_symmetry_elements: usize,
+        saved_dirty_worklist: []Id = &.{},
+        saved_uf: std.AutoHashMapUnmanaged(u32, UfEntry) = .empty,
+        saved_classes: std.AutoHashMapUnmanaged(u32, SavedSlottedClass) = .empty,
+
+        fn deinit(self: *SlottedCheckpointFrame, allocator: Allocator) void {
+            if (self.saved_dirty_worklist.len > 0) allocator.free(self.saved_dirty_worklist);
+            var uit = self.saved_uf.valueIterator();
+            while (uit.next()) |ue| ue.perm.deinit(allocator);
+            self.saved_uf.deinit(allocator);
+            var cit = self.saved_classes.valueIterator();
+            while (cit.next()) |sc| sc.deinit(allocator);
+            self.saved_classes.deinit(allocator);
+        }
+    };
+
+    const SlottedUndoState = struct {
+        stack: std.ArrayList(SlottedCheckpointFrame) = .empty,
+
+        fn deinit(self: *SlottedUndoState, allocator: Allocator) void {
+            for (self.stack.items) |*fr| fr.deinit(allocator);
+            self.stack.deinit(allocator);
+        }
+    };
 
     fn reserveChange(self: *SlottedEGraph) Allocator.Error!void {
         try self.change_events.ensureUnusedCapacity(self.allocator, 1);
@@ -593,6 +647,7 @@ pub const SlottedEGraph = struct {
         var group = try cls.group.clone(self.allocator);
         defer group.deinit(self.allocator);
         if (!try group.addGenerator(self.allocator, perm)) return false;
+        try self.recordClassUndo(cid);
         try self.markDirty(cid);
         for (cls.parents.items) |pid| try self.markDirty(self.findRootId(pid));
         try self.reserveChange();
@@ -643,6 +698,277 @@ pub const SlottedEGraph = struct {
         self.dirty_worklist.deinit(self.allocator);
         self.dirty_mark.deinit(self.allocator);
         self.change_events.deinit(self.allocator);
+        if (self.undo_state) |u| {
+            u.deinit(self.allocator);
+            self.allocator.destroy(u);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // G21: Incremental O(delta) Push/Pop Checkpoints on `SlottedEGraph`
+    // ------------------------------------------------------------------------
+
+    inline fn recordClassUndo(self: *SlottedEGraph, cid: Id) Allocator.Error!void {
+        if (self.undo_state) |u| return self.recordClassUndoSlow(u, cid);
+    }
+
+    noinline fn recordClassUndoSlow(self: *SlottedEGraph, u: *SlottedUndoState, cid: Id) Allocator.Error!void {
+        const cp = &u.stack.items[u.stack.items.len - 1];
+        const idx: u32 = @intCast(cid.index());
+        if (idx >= cp.classes_len) return;
+        const gop = try cp.saved_classes.getOrPut(self.allocator, idx);
+        if (gop.found_existing) return;
+        errdefer _ = cp.saved_classes.remove(idx);
+
+        const cls = &self.classes.items[idx];
+        var saved = SavedSlottedClass{ .alive = cls.alive };
+        errdefer saved.deinit(self.allocator);
+        if (cls.alive) {
+            if (cls.public_slots.len > 0) saved.public_slots = try self.allocator.dupe(Slot, cls.public_slots);
+            try saved.nodes.ensureTotalCapacity(self.allocator, cls.nodes.items.len);
+            for (cls.nodes.items) |*n| saved.nodes.appendAssumeCapacity(try n.clone(self.allocator));
+            saved.group = try cls.group.clone(self.allocator);
+            try saved.parents.appendSlice(self.allocator, cls.parents.items);
+        }
+        gop.value_ptr.* = saved;
+    }
+
+    inline fn recordUfUndo(self: *SlottedEGraph, cid: Id) Allocator.Error!void {
+        if (self.undo_state) |u| return self.recordUfUndoSlow(u, cid);
+    }
+
+    noinline fn recordUfUndoSlow(self: *SlottedEGraph, u: *SlottedUndoState, cid: Id) Allocator.Error!void {
+        const cp = &u.stack.items[u.stack.items.len - 1];
+        const idx: u32 = @intCast(cid.index());
+        if (idx >= cp.classes_len) return;
+        const gop = try cp.saved_uf.getOrPut(self.allocator, idx);
+        if (gop.found_existing) return;
+        errdefer _ = cp.saved_uf.remove(idx);
+        const cur = &self.uf.items[idx];
+        gop.value_ptr.* = .{
+            .parent = cur.parent,
+            .perm = try cur.perm.clone(self.allocator),
+        };
+    }
+
+    /// Pushes an O(delta) undo checkpoint onto this `SlottedEGraph` (supports nesting).
+    pub noinline fn checkpoint(self: *SlottedEGraph) Allocator.Error!CheckpointToken {
+        const a = self.allocator;
+        const saved_dw: []Id = if (self.dirty_worklist.items.len > 0) try a.dupe(Id, self.dirty_worklist.items) else &.{};
+        errdefer if (saved_dw.len > 0) a.free(saved_dw);
+
+        var created = false;
+        const st: *SlottedUndoState = self.undo_state orelse blk: {
+            const ptr = try a.create(SlottedUndoState);
+            ptr.* = .{};
+            created = true;
+            break :blk ptr;
+        };
+        errdefer if (created) a.destroy(st);
+
+        try st.stack.append(a, .{
+            .classes_len = self.classes.items.len,
+            .dirty = self.dirty,
+            .next_slot_id = self.next_slot_id,
+            .redundant_eliminated = self.redundant_eliminated,
+            .total_nodes = self.total_nodes,
+            .total_classes = self.total_classes,
+            .total_symmetry_elements = self.total_symmetry_elements,
+            .saved_dirty_worklist = saved_dw,
+        });
+        self.undo_state = st;
+        return .{ .depth = st.stack.items.len };
+    }
+
+    pub inline fn checkpointDepth(self: *const SlottedEGraph) usize {
+        return if (self.undo_state) |u| u.stack.items.len else 0;
+    }
+
+    /// Commits (keeps) all mutations since `token`, merging undo logs into any outer scope.
+    pub noinline fn commitCheckpoint(self: *SlottedEGraph, token: CheckpointToken) Allocator.Error!void {
+        const a = self.allocator;
+        const st = self.undo_state.?;
+        std.debug.assert(token.depth >= 1 and token.depth <= st.stack.items.len);
+        while (st.stack.items.len >= token.depth) {
+            var top = st.stack.pop().?;
+            if (st.stack.items.len == 0) {
+                top.deinit(a);
+                st.deinit(a);
+                a.destroy(st);
+                self.undo_state = null;
+                break;
+            }
+            const parent = &st.stack.items[st.stack.items.len - 1];
+            errdefer st.stack.appendAssumeCapacity(top);
+            try parent.saved_uf.ensureUnusedCapacity(a, top.saved_uf.count());
+            try parent.saved_classes.ensureUnusedCapacity(a, top.saved_classes.count());
+
+            var uit = top.saved_uf.iterator();
+            while (uit.next()) |e| {
+                if (e.key_ptr.* < parent.classes_len and !parent.saved_uf.contains(e.key_ptr.*)) {
+                    parent.saved_uf.putAssumeCapacity(e.key_ptr.*, e.value_ptr.*);
+                    e.value_ptr.* = .{ .parent = Id.invalid, .perm = .empty };
+                }
+            }
+            var cit = top.saved_classes.iterator();
+            while (cit.next()) |e| {
+                if (e.key_ptr.* < parent.classes_len and !parent.saved_classes.contains(e.key_ptr.*)) {
+                    parent.saved_classes.putAssumeCapacity(e.key_ptr.*, e.value_ptr.*);
+                    e.value_ptr.* = .{ .alive = false };
+                }
+            }
+            top.deinit(a);
+        }
+    }
+
+    /// Rolls back all mutations since `token` in O(delta) time (restoring UF slot maps,
+    /// symmetry groups, alpha-equivalent hashcons entries, and touched classes without cloning!).
+    pub noinline fn rollback(self: *SlottedEGraph, token: CheckpointToken) Allocator.Error!void {
+        const a = self.allocator;
+        const st = self.undo_state.?;
+        std.debug.assert(token.depth >= 1 and token.depth <= st.stack.items.len);
+
+        // Pre-clone restored hashcons keys & reserve dirty buffers before mutating so rollback is OOM-atomic!
+        var total_restored_nodes: usize = 0;
+        var max_dw: usize = 0;
+        var fi = st.stack.items.len;
+        while (fi >= token.depth) : (fi -= 1) {
+            const cp = &st.stack.items[fi - 1];
+            max_dw = @max(max_dw, cp.saved_dirty_worklist.len);
+            var cit = cp.saved_classes.valueIterator();
+            while (cit.next()) |sc| {
+                if (sc.alive) total_restored_nodes += sc.nodes.items.len;
+            }
+        }
+        try self.dirty_worklist.ensureTotalCapacity(a, max_dw);
+        try self.hashcons.ensureUnusedCapacity(a, @intCast(total_restored_nodes));
+
+        const cloned_keys: []CanonNode = if (total_restored_nodes > 0) try a.alloc(CanonNode, total_restored_nodes) else &.{};
+        var ck_built: usize = 0;
+        errdefer {
+            for (cloned_keys[0..ck_built]) |*k| k.deinit(a);
+            if (total_restored_nodes > 0) a.free(cloned_keys);
+        }
+        fi = st.stack.items.len;
+        while (fi >= token.depth) : (fi -= 1) {
+            const cp = &st.stack.items[fi - 1];
+            var cit = cp.saved_classes.valueIterator();
+            while (cit.next()) |sc| {
+                if (sc.alive) {
+                    for (sc.nodes.items) |*n| {
+                        cloned_keys[ck_built] = try n.clone(a);
+                        ck_built += 1;
+                    }
+                }
+            }
+        }
+        defer if (total_restored_nodes > 0) a.free(cloned_keys);
+
+        var ck_cursor: usize = 0;
+        while (st.stack.items.len >= token.depth) {
+            var cp = st.stack.pop().?;
+            defer cp.deinit(a);
+
+            self.evictMemoAliases();
+
+            // 1. Evict hashcons entries for post-checkpoint classes and touched pre-checkpoint classes.
+            for (cp.classes_len..self.classes.items.len) |ci| {
+                const cls = &self.classes.items[ci];
+                if (!cls.alive) continue;
+                for (cls.nodes.items) |cn| {
+                    if (self.hashcons.fetchRemove(cn)) |kv| {
+                        var k = kv.key;
+                        k.deinit(a);
+                    }
+                }
+            }
+            var cit1 = cp.saved_classes.keyIterator();
+            while (cit1.next()) |kp| {
+                const cls = &self.classes.items[kp.*];
+                if (!cls.alive) continue;
+                for (cls.nodes.items) |cn| {
+                    if (self.hashcons.fetchRemove(cn)) |kv| {
+                        var k = kv.key;
+                        k.deinit(a);
+                    }
+                }
+            }
+
+            // 2. Restore UF entries & truncate newly added UF/class slots.
+            var uit = cp.saved_uf.iterator();
+            while (uit.next()) |e| {
+                const idx = e.key_ptr.*;
+                self.uf.items[idx].perm.deinit(a);
+                self.uf.items[idx] = e.value_ptr.*;
+                e.value_ptr.* = .{ .parent = Id.invalid, .perm = .empty };
+            }
+            while (self.uf.items.len > cp.classes_len) {
+                var ue = self.uf.pop().?;
+                ue.perm.deinit(a);
+            }
+            while (self.classes.items.len > cp.classes_len) {
+                var dropped = self.classes.pop().?;
+                dropped.deinit(a);
+            }
+
+            // 3. Restore touched pre-checkpoint classes & re-insert their hashcons keys.
+            var cit2 = cp.saved_classes.iterator();
+            while (cit2.next()) |e| {
+                const ci = e.key_ptr.*;
+                const sc = e.value_ptr;
+                const dst = &self.classes.items[ci];
+                dst.deinit(a);
+                dst.* = .{
+                    .id = Id.fromIndex(ci),
+                    .alive = sc.alive,
+                    .public_slots = sc.public_slots,
+                    .nodes = sc.nodes,
+                    .group = sc.group,
+                    .parents = sc.parents,
+                };
+                sc.* = .{ .alive = false };
+                if (dst.alive) {
+                    for (dst.nodes.items) |_| {
+                        var k = cloned_keys[ck_cursor];
+                        ck_cursor += 1;
+                        const gop = self.hashcons.getOrPutAssumeCapacity(k);
+                        if (gop.found_existing) {
+                            k.deinit(a);
+                        } else {
+                            gop.key_ptr.* = k;
+                        }
+                        gop.value_ptr.* = Id.fromIndex(ci);
+                    }
+                }
+            }
+
+            // 4. Restore scalars, dirty worklist & invalidate lagging delta trackers.
+            self.dirty = cp.dirty;
+            self.hashcons_rebuild_required = false;
+            self.next_slot_id = cp.next_slot_id;
+            self.redundant_eliminated = cp.redundant_eliminated;
+            self.total_nodes = cp.total_nodes;
+            self.total_classes = cp.total_classes;
+            self.total_symmetry_elements = cp.total_symmetry_elements;
+            self.dirty_worklist.clearRetainingCapacity();
+            self.dirty_worklist.appendSliceAssumeCapacity(cp.saved_dirty_worklist);
+            if (self.dirty_mark.items.len > cp.classes_len) {
+                self.dirty_mark.shrinkRetainingCapacity(cp.classes_len);
+            }
+            @memset(self.dirty_mark.items, 0);
+            for (self.dirty_worklist.items) |dw| {
+                if (dw.index() < self.dirty_mark.items.len) self.dirty_mark.items[dw.index()] = 1;
+            }
+            self.change_start +|= @as(u64, @intCast(self.change_events.items.len)) +| 1;
+            self.change_events.clearRetainingCapacity();
+
+            if (st.stack.items.len == 0) {
+                st.deinit(a);
+                a.destroy(st);
+                self.undo_state = null;
+                break;
+            }
+        }
     }
 
     fn reserveSlot(self: *SlottedEGraph, slot: Slot) void {
@@ -872,6 +1198,7 @@ pub const SlottedEGraph = struct {
         // Reserve edges first, but do not publish a not-yet-existing parent Id on OOM.
         for (cls.nodes.items[0].children) |ch| {
             const root_ch = self.findRootId(ch.id);
+            try self.recordClassUndo(root_ch);
             try self.classes.items[root_ch.index()].parents.ensureUnusedCapacity(self.allocator, 1);
         }
         try self.uf.ensureUnusedCapacity(self.allocator, 1);
@@ -1004,6 +1331,11 @@ pub const SlottedEGraph = struct {
             const inline_room: usize = @intFromBool(self.memo_alias_inline == null and drop_cls.nodes.items.len > 0);
             try self.memo_aliases.ensureUnusedCapacity(self.allocator, drop_cls.nodes.items.len - inline_room);
         }
+        if (self.undo_state != null) {
+            try self.recordClassUndo(keep.id);
+            try self.recordClassUndo(drop.id);
+            try self.recordUfUndo(drop.id);
+        }
         try self.markDirty(keep.id);
         for (keep_cls.parents.items) |pid| try self.markDirty(self.findRootId(pid));
         for (drop_cls.parents.items) |pid| try self.markDirty(self.findRootId(pid));
@@ -1135,6 +1467,7 @@ pub const SlottedEGraph = struct {
                 const cid = self.findRootId(raw_cid);
                 const cls = &self.classes.items[cid.index()];
                 if (!cls.alive) continue;
+                try self.recordClassUndo(cid);
                 self.rebuild_classes_touched += 1;
                 try self.reserveChange();
 
@@ -1197,6 +1530,7 @@ pub const SlottedEGraph = struct {
                     };
                     for (norm.shape.children) |ch| {
                         const ch_root = self.findRootId(ch.id);
+                        try self.recordClassUndo(ch_root);
                         try self.classes.items[ch_root.index()].addParent(self.allocator, cid);
                     }
                     new_nodes.appendAssumeCapacity(norm.shape);
