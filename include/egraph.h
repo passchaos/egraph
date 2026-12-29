@@ -808,6 +808,7 @@ int egraph_extract_branch_cut(
 #define EGRAPH_SOLVER_BNB 2
 #define EGRAPH_SOLVER_INCREMENTAL 3
 #define EGRAPH_SOLVER_HW_SCHEDULE 4
+#define EGRAPH_SOLVER_HYBRID 5
 
 typedef struct {
     double cost;
@@ -867,6 +868,48 @@ int egraph_rel_save_snapshot_parallel(
     size_t num_threads,
     uint8_t **out_bytes,
     size_t *out_len);
+
+/* G26 (v2.0.0): Hybrid Treewidth+ILP Extractor, Scoped Relational DB, & Parallel Merkle-SHA-256 EGRPH03 */
+typedef struct {
+    double cost;
+    size_t num_nodes;
+    size_t total_classes;
+    size_t active_separators;
+    size_t num_regions;
+    size_t corridor_regions_tw;
+    size_t pocket_regions_bc;
+    size_t fallback_regions_bnb;
+    uint64_t decompose_ns;
+    uint64_t solve_ns;
+    uint8_t is_exact;
+    uint8_t _pad[7];
+} EGraphHybridExtractReport;
+
+int egraph_extract_hybrid(
+    const EGraphHandle *handle,
+    const EGraphId *roots,
+    size_t num_roots,
+    const double *op_costs,
+    size_t num_ops,
+    size_t num_threads,
+    EGraphHybridExtractReport *out_report);
+
+int egraph_rel_scope_push(EGraphRelDb *db, size_t *out_depth);
+int egraph_rel_scope_pop(EGraphRelDb *db);
+size_t egraph_rel_scope_depth(const EGraphRelDb *db);
+
+int egraph_rel_save_snapshot_merkle_parallel(
+    const EGraphRelDb *db,
+    size_t num_threads,
+    uint8_t **out_bytes,
+    size_t *out_len);
+
+int egraph_rel_verify_snapshot_parallel(
+    const uint8_t *bytes,
+    size_t len,
+    size_t num_threads,
+    int *out_is_merkle,
+    uint32_t *out_total_rows);
 
 /* Standalone S-Expression DSL Evaluator (returns 0 on success, non-zero on error) */
 int egraph_dsl_eval(

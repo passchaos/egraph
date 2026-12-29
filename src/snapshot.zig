@@ -38,6 +38,10 @@ pub const delta_magic_bytes: [8]u8 = "EGRPH04\x00".*;
 pub const delta_format_version: u32 = 4;
 pub const flag_unified_has_db: u32 = 1 << 0;
 pub const flag_unified_has_egraph: u32 = 1 << 1;
+/// G26 (`v2.0.0`): Opt-in parallel chunked Merkle-SHA-256 integrity mode for `EGRPH03`.
+/// Keeps 100% wire-format compatibility with standard `EGRPH03` (same 32-byte header & 32-byte footer).
+pub const flag_unified_merkle_sha256: u32 = 1 << 2;
+pub const merkle_chunk_bytes: usize = 256 * 1024;
 pub const flag_delta_omit_subsumed: u32 = 1 << 0;
 pub const header_size: usize = 32;
 pub const checksum_size: usize = Sha256.digest_length;
@@ -1057,6 +1061,103 @@ pub fn databaseSnapshotByteSize(db: *const rel_mod.Database) SnapshotError!usize
     return dbEncodedByteSize(db, 0);
 }
 
+/// Zero-allocation deterministic chunked Merkle-SHA-256 digest over `payload`.
+/// Uses 256 KiB domain-separated leaf chunks computed in parallel across `pool`
+/// in bounded 256-chunk stack waves (`1T == 4T == 8T` bit-for-bit identical!).
+pub noinline fn computeMerkleSha256(payload: []const u8, pool: ?*ParallelPool) [checksum_size]u8 {
+    const leaf_domain = "EGRPH03M\x00";
+    const root_domain = "EGRPH03R\x00";
+    const num_chunks: usize = if (payload.len == 0) 1 else (payload.len + merkle_chunk_bytes - 1) / merkle_chunk_bytes;
+
+    var root_hasher = Sha256.init(.{});
+    root_hasher.update(root_domain);
+    var len_le: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_le, @intCast(payload.len), .little);
+    root_hasher.update(&len_le);
+    var cnt_le: [8]u8 = undefined;
+    std.mem.writeInt(u64, &cnt_le, @intCast(num_chunks), .little);
+    root_hasher.update(&cnt_le);
+
+    const hashOneLeaf = struct {
+        fn go(data: []const u8, chunk_idx: usize) [checksum_size]u8 {
+            const start = chunk_idx * merkle_chunk_bytes;
+            const end = @min(start + merkle_chunk_bytes, data.len);
+            const slice = if (start < data.len) data[start..end] else &[_]u8{};
+            var h = Sha256.init(.{});
+            h.update(leaf_domain);
+            var idx_le: [8]u8 = undefined;
+            std.mem.writeInt(u64, &idx_le, @intCast(chunk_idx), .little);
+            h.update(&idx_le);
+            var clen_le: [8]u8 = undefined;
+            std.mem.writeInt(u64, &clen_le, @intCast(slice.len), .little);
+            h.update(&clen_le);
+            h.update(slice);
+            var out_d: [checksum_size]u8 = undefined;
+            h.final(&out_d);
+            return out_d;
+        }
+    }.go;
+
+    const wave_cap: usize = 256;
+    if (pool != null and pool.?.num_workers > 1 and num_chunks > 1) {
+        var wave_leaves: [wave_cap][checksum_size]u8 = undefined;
+        var base: usize = 0;
+        while (base < num_chunks) {
+            const wave_len = @min(wave_cap, num_chunks - base);
+            const Ctx = struct {
+                data: []const u8,
+                base_idx: usize,
+                count: usize,
+                leaves: [][checksum_size]u8,
+                next: std.atomic.Value(usize),
+            };
+            var ctx = Ctx{
+                .data = payload,
+                .base_idx = base,
+                .count = wave_len,
+                .leaves = wave_leaves[0..wave_len],
+                .next = std.atomic.Value(usize).init(0),
+            };
+            const worker = struct {
+                fn run(raw: *anyopaque, _: usize, _: usize) void {
+                    const c: *Ctx = @ptrCast(@alignCast(raw));
+                    while (true) {
+                        const local = c.next.fetchAdd(1, .monotonic);
+                        if (local >= c.count) break;
+                        c.leaves[local] = hashOneLeaf(c.data, c.base_idx + local);
+                    }
+                }
+            }.run;
+            pool.?.dispatch(@ptrCast(&ctx), worker);
+            for (wave_leaves[0..wave_len]) |*leaf| {
+                root_hasher.update(leaf);
+            }
+            base += wave_len;
+        }
+    } else {
+        for (0..num_chunks) |ci| {
+            const leaf = hashOneLeaf(payload, ci);
+            root_hasher.update(&leaf);
+        }
+    }
+
+    var final_digest: [checksum_size]u8 = undefined;
+    root_hasher.final(&final_digest);
+    return final_digest;
+}
+
+/// Computes the exact `EGRPH03` trailing 32-byte digest for `payload` according to header `flags`
+/// (standard single-stream SHA-256 when `flag_unified_merkle_sha256` is clear, or parallel
+/// chunked Merkle-SHA-256 when set!).
+pub fn computeUnifiedDigest(payload: []const u8, flags: u32, pool: ?*ParallelPool) [checksum_size]u8 {
+    if ((flags & flag_unified_merkle_sha256) != 0) {
+        return computeMerkleSha256(payload, pool);
+    }
+    var digest: [checksum_size]u8 = undefined;
+    Sha256.hash(payload, &digest, .{});
+    return digest;
+}
+
 /// Encodes `db` directly into a caller-supplied pre-allocated / `mmap` buffer `out`
 /// across `pool` in parallel with zero buffer allocation/page-fault churn!
 pub noinline fn saveDatabaseSnapshotParallelInto(
@@ -1066,7 +1167,18 @@ pub noinline fn saveDatabaseSnapshotParallelInto(
     pool: ?*ParallelPool,
     compute_sha256: bool,
 ) SnapshotError!usize {
-    return encodeDatabaseIntoSliceParallel(allocator, db, null, out, pool, compute_sha256);
+    return encodeDatabaseIntoSliceParallel(allocator, db, null, out, pool, compute_sha256, false);
+}
+
+/// Encodes `db` into a caller-supplied pre-allocated / `mmap` buffer `out` across `pool`
+/// with parallel chunked Merkle-SHA-256 integrity (both SoA encode AND SHA-256 run in parallel!).
+pub noinline fn saveDatabaseSnapshotParallelMerkleInto(
+    allocator: Allocator,
+    db: *const rel_mod.Database,
+    out: []u8,
+    pool: ?*ParallelPool,
+) SnapshotError!usize {
+    return encodeDatabaseIntoSliceParallel(allocator, db, null, out, pool, true, true);
 }
 
 fn encodeDatabaseIntoBufferParallel(
@@ -1074,12 +1186,13 @@ fn encodeDatabaseIntoBufferParallel(
     db: *const rel_mod.Database,
     eg_bytes: ?[]const u8,
     pool: ?*ParallelPool,
+    use_merkle: bool,
 ) SnapshotError![]u8 {
     const eg_slice = eg_bytes orelse &[_]u8{};
     const exact_size = try dbEncodedByteSize(db, eg_slice.len);
     const out = try allocator.alloc(u8, exact_size);
     errdefer allocator.free(out);
-    _ = try encodeDatabaseIntoSliceParallel(allocator, db, eg_bytes, out, pool, true);
+    _ = try encodeDatabaseIntoSliceParallel(allocator, db, eg_bytes, out, pool, true, use_merkle);
     return out;
 }
 
@@ -1090,6 +1203,7 @@ fn encodeDatabaseIntoSliceParallel(
     out: []u8,
     pool: ?*ParallelPool,
     compute_sha256: bool,
+    use_merkle: bool,
 ) SnapshotError!usize {
     var total_rows: u64 = 0;
     for (db.tables.items) |*tbl| {
@@ -1109,7 +1223,9 @@ fn encodeDatabaseIntoSliceParallel(
     var tasks: std.ArrayList(CopyTask) = .empty;
     defer tasks.deinit(allocator);
 
-    const flags: u32 = flag_unified_has_db | (if (eg_bytes != null) flag_unified_has_egraph else 0);
+    const flags: u32 = flag_unified_has_db |
+        (if (eg_bytes != null) flag_unified_has_egraph else 0) |
+        (if (use_merkle) flag_unified_merkle_sha256 else 0);
     var pos: usize = 0;
     @memcpy(out[0..8], &unified_magic_bytes);
     pos = 8;
@@ -1231,8 +1347,7 @@ fn encodeDatabaseIntoSliceParallel(
     }
 
     if (compute_sha256) {
-        var digest: [checksum_size]u8 = undefined;
-        Sha256.hash(out[0..payload_end], &digest, .{});
+        const digest = computeUnifiedDigest(out[0..payload_end], flags, pool);
         @memcpy(out[payload_end..exact_size], &digest);
     } else {
         @memset(out[payload_end..exact_size], 0);
@@ -1249,7 +1364,18 @@ pub noinline fn saveDatabaseSnapshotParallel(
     db: *const rel_mod.Database,
     pool: ?*ParallelPool,
 ) SnapshotError![]u8 {
-    return encodeDatabaseIntoBufferParallel(allocator, db, null, pool);
+    return encodeDatabaseIntoBufferParallel(allocator, db, null, pool, false);
+}
+
+/// G26 (`v2.0.0`): Multi-threaded parallel `EGRPH03` snapshot writer with parallel
+/// chunked Merkle-SHA-256 integrity (`flag_unified_merkle_sha256`), scaling both SoA
+/// encoding AND SHA-256 integrity hashing across `pool` (`1T == 4T == 8T` bit-identical!).
+pub noinline fn saveDatabaseSnapshotParallelMerkle(
+    allocator: Allocator,
+    db: *const rel_mod.Database,
+    pool: ?*ParallelPool,
+) SnapshotError![]u8 {
+    return encodeDatabaseIntoBufferParallel(allocator, db, null, pool, true);
 }
 
 /// Multi-threaded parallel unified `EGRPH03` (`EGraph` + `Database`) snapshot writer,
@@ -1264,23 +1390,38 @@ pub noinline fn saveUnifiedSnapshotParallel(
 ) SnapshotError![]u8 {
     const eg_bytes = try saveSnapshot(Language, Analysis, allocator, eg);
     defer allocator.free(eg_bytes);
-    return encodeDatabaseIntoBufferParallel(allocator, db, eg_bytes, pool);
+    return encodeDatabaseIntoBufferParallel(allocator, db, eg_bytes, pool, false);
 }
 
-/// Verifies an `EGRPH03` snapshot's magic, version, and trailing SHA-256 digest
-/// in constant time without allocating any heap memory.
+/// G26 (`v2.0.0`): Multi-threaded parallel unified `EGRPH03` writer with parallel
+/// chunked Merkle-SHA-256 integrity (`1T == 4T == 8T` bit-identical!).
+pub noinline fn saveUnifiedSnapshotParallelMerkle(
+    comptime Language: type,
+    comptime Analysis: type,
+    allocator: Allocator,
+    eg: *const egraph_mod.EGraph(Language, Analysis),
+    db: *const rel_mod.Database,
+    pool: ?*ParallelPool,
+) SnapshotError![]u8 {
+    const eg_bytes = try saveSnapshot(Language, Analysis, allocator, eg);
+    defer allocator.free(eg_bytes);
+    return encodeDatabaseIntoBufferParallel(allocator, db, eg_bytes, pool, true);
+}
+
+/// Verifies an `EGRPH03` snapshot's magic, version, and trailing SHA-256 / Merkle-SHA-256
+/// digest in constant time without allocating any heap memory.
 pub fn verifyDatabaseSnapshot(bytes: []const u8) SnapshotError!UnifiedSnapshotHeader {
+    return verifyDatabaseSnapshotParallel(bytes, null);
+}
+
+/// G26 (`v2.0.0`): Parallel-capable `EGRPH03` integrity verifier (zero heap allocations!).
+/// Automatically detects standard SHA-256 vs `flag_unified_merkle_sha256` from header flags
+/// and hashes Merkle chunks concurrently across `pool` when enabled!
+pub noinline fn verifyDatabaseSnapshotParallel(bytes: []const u8, pool: ?*ParallelPool) SnapshotError!UnifiedSnapshotHeader {
     if (bytes.len < header_size + checksum_size) return error.TruncatedSnapshot;
     if (!std.mem.eql(u8, bytes[0..8], &unified_magic_bytes)) return error.InvalidMagic;
 
     const payload_end = bytes.len - checksum_size;
-    var computed: [checksum_size]u8 = undefined;
-    Sha256.hash(bytes[0..payload_end], &computed, .{});
-    const stored = bytes[payload_end..bytes.len];
-    if (!std.crypto.timing_safe.eql([checksum_size]u8, computed, stored[0..checksum_size].*)) {
-        return error.ChecksumMismatch;
-    }
-
     var r = ByteReader{ .data = bytes[8..payload_end] };
     const version = try r.readInt(u32);
     if (version != unified_format_version) return error.UnsupportedVersion;
@@ -1291,6 +1432,12 @@ pub fn verifyDatabaseSnapshot(bytes: []const u8) SnapshotError!UnifiedSnapshotHe
     const eg_bytes_len = try r.readInt(u32);
     if ((flags & flag_unified_has_db) == 0) return error.CorruptPayload;
     if (((flags & flag_unified_has_egraph) != 0) != (eg_bytes_len > 0)) return error.CorruptPayload;
+
+    const computed = computeUnifiedDigest(bytes[0..payload_end], flags, pool);
+    const stored = bytes[payload_end..bytes.len];
+    if (!std.crypto.timing_safe.eql([checksum_size]u8, computed, stored[0..checksum_size].*)) {
+        return error.ChecksumMismatch;
+    }
 
     return .{
         .version = version,

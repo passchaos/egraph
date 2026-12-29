@@ -1562,6 +1562,7 @@ pub const Database = struct {
         rebuild_cursor: usize,
         occ_pool_len: usize,
         occ_indexed_rows: u32,
+        version: u64,
     };
 
     const RowBitUndo = struct {
@@ -1721,6 +1722,7 @@ pub const Database = struct {
                 .rebuild_cursor = t.rebuild_cursor,
                 .occ_pool_len = t.occ_pool.items.len,
                 .occ_indexed_rows = t.occ_indexed_rows,
+                .version = t.version,
             };
         }
 
@@ -1904,7 +1906,10 @@ pub const Database = struct {
                     rel.occ_pool.shrinkRetainingCapacity(th.occ_pool_len);
                 }
                 rel.occ_indexed_rows = th.occ_indexed_rows;
-                rel.version +|= 1;
+                // Only bump version (invalidating cached tries) if this table was actually mutated!
+                if (rel.version != th.version or rel.num_rows != th.num_rows) {
+                    rel.version +|= 1;
+                }
             }
             self.epoch = cp.epoch;
 
@@ -3326,7 +3331,20 @@ pub const Database = struct {
         defer stratum_rules.deinit(self.allocator);
 
         _ = try self.rebuild();
-        if (self.epoch == 0) try self.advanceEpoch();
+        var has_unsealed = (self.epoch == 0);
+        if (!has_unsealed) {
+            for (self.tables.items) |*t| {
+                const sealed = if (self.epoch > 0 and self.epoch <= t.epoch_offsets.items.len)
+                    t.epoch_offsets.items[self.epoch - 1]
+                else
+                    0;
+                if (t.num_rows > sealed) {
+                    has_unsealed = true;
+                    break;
+                }
+            }
+        }
+        if (has_unsealed) try self.advanceEpoch();
 
         var total = StratifiedStats{
             .strata = max_stratum + 1,

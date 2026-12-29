@@ -34,6 +34,7 @@ const incr_mod = @import("extract_incremental.zig");
 const branch_cut_mod = @import("extract_branch_cut.zig");
 const ro_mod = @import("readonly_view.zig");
 const auto_mod = @import("extract_auto.zig");
+const hybrid_extract_mod = @import("extract_hybrid.zig");
 const free_join_mod = @import("free_join.zig");
 const optimal_mod = @import("optimal_extract.zig");
 const stream_mod = @import("stream_extract.zig");
@@ -3268,6 +3269,7 @@ pub export fn egraph_extract_exact_auto(
         0 => .treewidth,
         1 => .branch_cut,
         2 => .branch_and_bound,
+        5 => .hybrid,
         else => return EGRAPH_ERR_INVALID_ARGS,
     };
 
@@ -3418,5 +3420,152 @@ pub export fn egraph_rel_save_snapshot_parallel(
     };
     ob.* = if (bytes.len > 0) bytes.ptr else null;
     ol.* = bytes.len;
+    return EGRAPH_OK;
+}
+
+// ============================================================================
+// G26 (v2.0.0): Hybrid Treewidth+ILP Extractor, Scoped Relational DB, & Parallel Merkle-SHA-256 EGRPH03
+// ============================================================================
+
+pub const EGraphHybridExtractReport = extern struct {
+    cost: f64 = 0.0,
+    num_nodes: usize = 0,
+    total_classes: usize = 0,
+    active_separators: usize = 0,
+    num_regions: usize = 0,
+    corridor_regions_tw: usize = 0,
+    pocket_regions_bc: usize = 0,
+    fallback_regions_bnb: usize = 0,
+    decompose_ns: u64 = 0,
+    solve_ns: u64 = 0,
+    is_exact: u8 = 0,
+    _pad: [7]u8 = .{0} ** 7,
+};
+
+pub export fn egraph_extract_hybrid(
+    handle: ?*const EGraphHandle,
+    roots: ?[*]const u32,
+    num_roots: usize,
+    op_costs: ?[*]const f64,
+    num_ops: usize,
+    num_threads: usize,
+    out_report: ?*EGraphHybridExtractReport,
+) callconv(.c) c_int {
+    const h = handle orelse return EGRAPH_ERR_INVALID_ARGS;
+    const rep = out_report orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (num_roots == 0 or roots == null or (num_ops > 0 and op_costs == null)) return EGRAPH_ERR_INVALID_ARGS;
+
+    const alloc = defaultAllocator();
+    const id_roots = alloc.alloc(Id, num_roots) catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    defer alloc.free(id_roots);
+    for (roots.?[0..num_roots], 0..) |r, i| {
+        if (r >= h.egraph.slab_len) return EGRAPH_ERR_INVALID_ARGS;
+        id_roots[i] = @enumFromInt(r);
+    }
+
+    var pool_opt: ?*parallel_mod.ParallelPool = null;
+    if (num_threads > 1) {
+        pool_opt = parallel_mod.ParallelPool.init(alloc, num_threads) catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    }
+    defer if (pool_opt) |p| p.deinit();
+
+    const cf = TableCost{ .costs = if (num_ops > 0) op_costs.?[0..num_ops] else &.{} };
+    var res = hybrid_extract_mod.extractHybridTreewidthIlp(
+        DynNode,
+        NoAnalysis,
+        TableCost,
+        alloc,
+        &h.egraph,
+        &cf,
+        id_roots,
+        .{ .pool = pool_opt },
+    ) catch |err| return switch (err) {
+        error.OutOfMemory => EGRAPH_ERR_OUT_OF_MEMORY,
+        error.EGraphNotClean, error.NoAcyclicExtraction, error.InvalidGraph => EGRAPH_ERR_INVALID_ARGS,
+        else => EGRAPH_ERR_INTERNAL,
+    };
+    defer res.deinit(alloc);
+
+    rep.* = .{
+        .cost = res.cost,
+        .num_nodes = res.dag.nodes.items.len,
+        .total_classes = res.stats.total_classes,
+        .active_separators = res.stats.active_separators,
+        .num_regions = res.stats.num_regions,
+        .corridor_regions_tw = res.stats.corridor_regions_tw,
+        .pocket_regions_bc = res.stats.pocket_regions_bc,
+        .fallback_regions_bnb = res.stats.fallback_regions_bnb,
+        .decompose_ns = res.stats.decompose_ns,
+        .solve_ns = res.stats.solve_ns,
+        .is_exact = if (res.is_exact) 1 else 0,
+    };
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_rel_scope_push(db: ?*EGraphRelDb, out_depth: ?*usize) callconv(.c) c_int {
+    const h = db orelse return EGRAPH_ERR_INVALID_ARGS;
+    _ = h.db.rebuild() catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    const tok = h.db.checkpoint() catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    if (out_depth) |od| od.* = tok.depth;
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_rel_scope_pop(db: ?*EGraphRelDb) callconv(.c) c_int {
+    const h = db orelse return EGRAPH_ERR_INVALID_ARGS;
+    const d = h.db.checkpointDepth();
+    if (d == 0) return EGRAPH_ERR_INVALID_ARGS;
+    h.db.rollback(.{ .depth = d }) catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_rel_scope_depth(db: ?*const EGraphRelDb) callconv(.c) usize {
+    const h = db orelse return 0;
+    return h.db.checkpointDepth();
+}
+
+pub export fn egraph_rel_save_snapshot_merkle_parallel(
+    db: ?*const EGraphRelDb,
+    num_threads: usize,
+    out_bytes: ?*?[*]u8,
+    out_len: ?*usize,
+) callconv(.c) c_int {
+    const h = db orelse return EGRAPH_ERR_INVALID_ARGS;
+    const ob = out_bytes orelse return EGRAPH_ERR_INVALID_ARGS;
+    const ol = out_len orelse return EGRAPH_ERR_INVALID_ARGS;
+    const alloc = defaultAllocator();
+
+    var pool_opt: ?*parallel_mod.ParallelPool = null;
+    if (num_threads > 1) {
+        pool_opt = parallel_mod.ParallelPool.init(alloc, num_threads) catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    }
+    defer if (pool_opt) |p| p.deinit();
+
+    const bytes = snap.saveDatabaseSnapshotParallelMerkle(alloc, &h.db, pool_opt) catch |err| return switch (err) {
+        error.OutOfMemory => EGRAPH_ERR_OUT_OF_MEMORY,
+        else => EGRAPH_ERR_INVALID_SNAPSHOT,
+    };
+    ob.* = if (bytes.len > 0) bytes.ptr else null;
+    ol.* = bytes.len;
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_rel_verify_snapshot_parallel(
+    bytes: ?[*]const u8,
+    len: usize,
+    num_threads: usize,
+    out_is_merkle: ?*c_int,
+    out_total_rows: ?*u32,
+) callconv(.c) c_int {
+    if (bytes == null or len == 0) return EGRAPH_ERR_INVALID_ARGS;
+    const alloc = defaultAllocator();
+    var pool_opt: ?*parallel_mod.ParallelPool = null;
+    if (num_threads > 1) {
+        pool_opt = parallel_mod.ParallelPool.init(alloc, num_threads) catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    }
+    defer if (pool_opt) |p| p.deinit();
+
+    const hdr = snap.verifyDatabaseSnapshotParallel(bytes.?[0..len], pool_opt) catch return EGRAPH_ERR_INVALID_SNAPSHOT;
+    if (out_is_merkle) |om| om.* = if ((hdr.flags & snap.flag_unified_merkle_sha256) != 0) 1 else 0;
+    if (out_total_rows) |orows| orows.* = hdr.total_rows;
     return EGRAPH_OK;
 }

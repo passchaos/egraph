@@ -22,6 +22,7 @@ const egraph_mod = @import("egraph.zig");
 const extract_mod = @import("extract.zig");
 const treewidth_mod = @import("treewidth.zig");
 const branch_cut_mod = @import("extract_branch_cut.zig");
+const hybrid_extract_mod = @import("extract_hybrid.zig");
 const incremental_mod = @import("extract_incremental.zig");
 const schedule_mod = @import("extract_schedule.zig");
 const ParallelPool = @import("parallel.zig").ParallelPool;
@@ -36,6 +37,7 @@ pub const SolverKind = enum(u8) {
     branch_and_bound = 2,
     incremental = 3,
     hardware_schedule = 4,
+    hybrid = 5,
 };
 
 pub const GraphProfile = struct {
@@ -131,7 +133,18 @@ pub fn chooseSolver(profile: GraphProfile, config: AutoExtractConfig) SolverKind
         return .treewidth;
     }
 
-    // 2. Dense cyclic or high-treewidth low-cut meshes (e.g., 2D meshes, cross-attention rings):
+    // 2. G26 Hybrid Treewidth + Local ILP Branch-and-Cut Decomposition:
+    //    Large graphs or pipelines with localized dense/cyclic pockets separated by articulation
+    //    cuts decompose cleanly into sparse Treewidth corridors + independent Branch-and-Cut pockets!
+    if (profile.articulation_cuts > 0 and
+        (profile.has_cycles or profile.treewidth_bound > config.max_treewidth_dp) and
+        (profile.num_classes > config.max_branch_cut_classes or
+            (profile.articulation_cuts >= 2 and profile.num_classes > 24 and profile.cyclic_classes < profile.num_classes)))
+    {
+        return .hybrid;
+    }
+
+    // 3. Dense cyclic or high-treewidth low-cut meshes (e.g., 2D meshes, cross-attention rings):
     //    `BranchCutDagExtractor` (LP relaxation + GMI + cycle-elimination cuts) dominates naive BnB!
     if (profile.num_classes <= config.max_branch_cut_classes) {
         if (profile.has_cycles) {
@@ -544,6 +557,34 @@ pub noinline fn extractExactAuto(
                     };
                 },
             }
+        },
+        .hybrid => {
+            const h_cfg = hybrid_extract_mod.HybridExtractConfig{
+                .max_treewidth_dp = config.max_treewidth_dp,
+                .max_branch_cut_classes = config.max_branch_cut_classes,
+                .pool = config.pool,
+                .tw_config = config.tw_config,
+                .bc_config = config.bc_config,
+                .bnb_config = config.bnb_config,
+            };
+            const h_res = try hybrid_extract_mod.extractHybridTreewidthIlp(
+                Language,
+                Analysis,
+                CostFn,
+                allocator,
+                egraph,
+                cost_fn,
+                roots,
+                h_cfg,
+            );
+            return .{
+                .dag = h_res.dag,
+                .cost = h_res.cost,
+                .is_exact = h_res.is_exact,
+                .chosen_solver = .hybrid,
+                .profile = profile,
+                .solve_ns = monotonicNs() - t0,
+            };
         },
         .branch_and_bound, .incremental, .hardware_schedule => {
             const bnb_res = try extract_mod.extractMultiRootOptimal(Language, Analysis, CostFn, allocator, egraph, cost_fn, roots, config.bnb_config);

@@ -24,9 +24,11 @@ pub const max_inline_tables: usize = 16;
 pub const dyn_node_wire_stride: usize = 2 + 8 + (DynNode.max_arity * 4) + 1;
 
 pub const OpenOptions = struct {
-    /// When true (default), verifies trailing 32-byte SHA-256 digest before exposing data.
+    /// When true (default), verifies trailing 32-byte SHA-256 or Merkle-SHA-256 digest before exposing data.
     /// Set to `false` when the host build cache already verified the file digest for sub-µs `O(1)` open!
     verify_sha256: bool = true,
+    /// Optional worker pool used when verifying parallel Merkle-SHA-256 `EGRPH03` snapshots!
+    pool: ?*@import("parallel.zig").ParallelPool = null,
 };
 
 pub const ViewFormat = enum(u8) {
@@ -529,19 +531,18 @@ pub const ReadOnlyView = struct {
         if (!std.mem.eql(u8, bytes[0..8], &snap.unified_magic_bytes)) return error.InvalidMagic;
 
         const payload_end = bytes.len - snap.checksum_size;
+        const version = readU32(bytes, 8);
+        if (version != snap.unified_format_version) return error.UnsupportedVersion;
+        const flags = readU32(bytes, 12);
+
         var digest: [snap.checksum_size]u8 = undefined;
         @memcpy(&digest, bytes[payload_end..bytes.len]);
         if (opts.verify_sha256) {
-            var computed: [snap.checksum_size]u8 = undefined;
-            Sha256.hash(bytes[0..payload_end], &computed, .{});
+            const computed = snap.computeUnifiedDigest(bytes[0..payload_end], flags, opts.pool);
             if (!std.crypto.timing_safe.eql([snap.checksum_size]u8, computed, digest)) {
                 return error.ChecksumMismatch;
             }
         }
-
-        const version = readU32(bytes, 8);
-        if (version != snap.unified_format_version) return error.UnsupportedVersion;
-        const flags = readU32(bytes, 12);
         const num_tables: usize = readU32(bytes, 16);
         const total_rows = readU32(bytes, 20);
         const hdr_uf_len = readU32(bytes, 24);

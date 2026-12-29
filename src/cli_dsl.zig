@@ -47,6 +47,7 @@ const branch_cut_mod = @import("extract_branch_cut.zig");
 const adaptive_mod = @import("adaptive_runner.zig");
 const ro_mod = @import("readonly_view.zig");
 const auto_mod = @import("extract_auto.zig");
+const hybrid_extract_mod = @import("extract_hybrid.zig");
 
 /// Compact pure-value dynamic AST e-node compatible with `DefaultCodec` (`EGRPH01` snapshots),
 /// `FlatHashcons`, `CompiledProgram` E-Machine, and `TreeExtractor`/`DagExtractor`.
@@ -534,6 +535,26 @@ pub const DslSession = struct {
         } else if (std.mem.eql(u8, head, "ro-join")) {
             if (list.len != 6) return error.ArityMismatch;
             return self.cmdRoJoin(list[1..], out_buf);
+        } else if (std.mem.eql(u8, head, "extract-hybrid")) {
+            return self.cmdExtractHybrid(list[1..], out_buf);
+        } else if (std.mem.eql(u8, head, "db-scope-push")) {
+            if (list.len != 2) return error.ArityMismatch;
+            const label = switch (list[1]) {
+                .str => |s| s,
+                .sym => |s| s,
+                else => return error.SyntaxError,
+            };
+            return self.cmdDbScopePush(label, out_buf);
+        } else if (std.mem.eql(u8, head, "db-scope-pop")) {
+            if (list.len != 1) return error.ArityMismatch;
+            return self.cmdDbScopePop(out_buf);
+        } else if (std.mem.eql(u8, head, "save-db-merkle")) {
+            if (list.len != 2) return error.ArityMismatch;
+            const path = switch (list[1]) {
+                .str => |s| s,
+                else => return error.SyntaxError,
+            };
+            return self.cmdSaveDbMerkle(path, out_buf);
         } else if (std.mem.eql(u8, head, "extract-budget") or std.mem.eql(u8, head, "extract-multi-budget")) {
             return self.cmdExtractBudget(list[1..], out_buf);
         } else if (std.mem.eql(u8, head, "peak-extract")) {
@@ -1572,6 +1593,55 @@ pub const DslSession = struct {
         var join = ro_mod.ReadOnlyEquiJoin2.init(f1.view, c1, f2.view, c2);
         const hits = join.countAll();
         try out_buf.print(self.allocator, "ok ro-join hits={d}\n", .{hits});
+    }
+
+    noinline fn cmdExtractHybrid(self: *DslSession, args: []const SExpr, out_buf: *std.ArrayList(u8)) DslError!void {
+        if (args.len != 1) return error.ArityMismatch;
+        const roots = try self.evalRoots(args[0]);
+        defer self.allocator.free(roots);
+        if (!self.egraph.clean) _ = try self.egraph.rebuild();
+        const cf = DslCostFn{ .ctors = self.ctors.items };
+        var res = try hybrid_extract_mod.extractHybridTreewidthIlp(
+            DynNode,
+            NoAnalysis,
+            DslCostFn,
+            self.allocator,
+            &self.egraph,
+            &cf,
+            roots,
+            .{},
+        );
+        defer res.deinit(self.allocator);
+        try out_buf.print(self.allocator, "hybrid cost={d:.3} regions={d} seps={d} tw_regs={d} bc_regs={d} exact={s} nodes={d}\n", .{
+            res.cost,
+            res.stats.num_regions,
+            res.stats.active_separators,
+            res.stats.corridor_regions_tw,
+            res.stats.pocket_regions_bc,
+            if (res.is_exact) "true" else "false",
+            res.dag.nodes.items.len,
+        });
+    }
+
+    noinline fn cmdDbScopePush(self: *DslSession, label: []const u8, out_buf: *std.ArrayList(u8)) DslError!void {
+        _ = try self.db.rebuild();
+        const tok = try self.db.checkpoint();
+        try out_buf.print(self.allocator, "ok db-scope-push label={s} depth={d}\n", .{ label, tok.depth });
+    }
+
+    noinline fn cmdDbScopePop(self: *DslSession, out_buf: *std.ArrayList(u8)) DslError!void {
+        const d = self.db.checkpointDepth();
+        if (d == 0) return error.InvalidArguments;
+        try self.db.rollback(.{ .depth = d });
+        try out_buf.print(self.allocator, "ok db-scope-pop depth={d}\n", .{self.db.checkpointDepth()});
+    }
+
+    noinline fn cmdSaveDbMerkle(self: *DslSession, path: []const u8, out_buf: *std.ArrayList(u8)) DslError!void {
+        _ = try self.db.rebuild();
+        const bytes = try snap.saveDatabaseSnapshotParallelMerkle(self.allocator, &self.db, null);
+        const blen = bytes.len;
+        try self.writeSnapBytes(path, bytes);
+        try out_buf.print(self.allocator, "ok save-db-merkle bytes={d}\n", .{blen});
     }
 
     noinline fn cmdExtractTreewidth(self: *DslSession, args: []const SExpr, out_buf: *std.ArrayList(u8)) DslError!void {

@@ -876,6 +876,44 @@ Comparing standalone ReleaseFast Zig G25 (`bench/g25.zig` modes `g25a`, `g25b`, 
 - **Strict C99 dynamic link:** `cc -std=c99 -O2 -Wall -Wextra -Werror` passes all **11/11** suites: `bench/c99_g14.c` through `bench/c99_g25.c` (`C99_G25_AUTO_SCOPED_ROJOIN_OK`).
 - **CLI v1.9.0 checks:** `--version` (`1.9.0`), **15/15** `bench/dsl/*.eg` scripts (incl. `g25_v19_showcase.eg`), `--format json` positive & negative error JSON (`SnapshotIoError`, exit `1`).
 
+---
+
+## G26 (`v2.0.0`): Hybrid Treewidth+ILP Decomposition, `ScopedDatabase`, and Parallel Merkle-SHA-256 `EGRPH03`
+
+G26 delivers landmark **`egraph v2.0.0`** (zero external dependencies in `build.zig.zon`, Zig `0.16.0`, 100% consumer API compatibility for `Axiom`/`Forge`/`Elen`, `src/proof_verifier.zig` completely untouched at **248 lines < 250**):
+
+1. **Hybrid Treewidth-Decomposition + Local ILP Branch-and-Cut Exact Extractor (`src/extract_hybrid.zig`, wired into `src/extract_auto.zig`):**
+   - Discovers undirected articulation points & biconnected blocks via iterative Tarjan DFS, verifies strict global mandatory-dominator status via bottom-up acyclic Horn-SAT (`G \ {a}`), and checks strict unidirectional orientation (zero cross-cut cycles).
+   - Splits active dense/cyclic pocket boundary separators `a` into `(a_src, a_sink)` where `a_sink` is a `0`-cost exit leaf in upper region(s), decomposing `128L–512L` pipelines with embedded dense cyclic pockets into independent sparse corridors (`TreewidthDagExtractor`) + dense pockets (`BranchCutDagExtractor`) solved concurrently across `ParallelPool` (`1T == 4T` bit-exact) and stitched into a globally optimal `DagExpr(Language)` (`exact = true`).
+   - Wired directly into `extractExactAuto` (`SolverKind.hybrid = 5`), C99 `egraph_extract_hybrid`, and CLI `(extract-hybrid expr)`.
+2. **CFG Dominator-Tree Scoped Relational `ScopedDatabase` + Symmetric `ScopedDRedSession` + `EGPRF02` (`src/scoped_db.zig`, `src/relational.zig`):**
+   - Extends `Database.checkpoint()`/`rollback()` to preserve `.version` on untouched tables across `O(delta)` rollback (`src/relational.zig`), keeping `TrieCache` hot (`100%` hit rate on unchanged relations across all CFG blocks -> `6.1×` speedup & `3.7×` lower Peak RSS!).
+   - `ScopedDatabase` pushes branch-local facts, semilattice merges (`min`/`max`/`bit_or`/`bit_and`/`interval_*`), equality unions, deletes, and subsumptions down arbitrary CFG dominator trees (`optimizeDominatorTree`), runs `runRulesBatchAdaptive` or `O(delta)` `runRulesFromEpoch`, exports per-block `EGPRF02` certificates verified by the untouched 248-line `ProofVerifier`, and restores parent state cleanly on `popBlock()`.
+   - `ScopedDRedSession` applies exact symmetric inverse base-fact insertions/retractions on `pushBlock`/`popBlock` over live `DRedMaintenance` sessions so negated branches retract & rederive alternative supports incrementally without rebuilding provenance indices.
+   - Wired into C99 (`egraph_rel_scope_push`/`pop`/`depth`) and CLI `(db-scope-push/pop)`.
+3. **Parallel Merkle-Chunked SHA-256 `EGRPH03` Persistence (`src/snapshot.zig`, `src/readonly_view.zig`):**
+   - Opt-in `flag_unified_merkle_sha256` (`1 << 2`) hashes `256 KiB` domain-separated leaf chunks concurrently across `ParallelPool` in zero-allocation 256-chunk stack waves (`computeMerkleSha256`), storing the 32-byte Merkle root in the exact same `EGRPH03` trailing footer (`100%` backward compatible with standard `EGRPH03`, `1T == 4T == 8T` bit-identical!).
+   - Seamless support in `verifyDatabaseSnapshot`, `verifyDatabaseSnapshotParallel`, `loadDatabaseSnapshot`, `ReadOnlyView.open` (with optional `OpenOptions.pool`), C99 (`egraph_rel_save_snapshot_merkle_parallel`, `egraph_rel_verify_snapshot_parallel`), and CLI `(save-db-merkle "path")`.
+
+### 1. Paired Head-to-Head Results (3 Linux `wait4` Trials)
+
+Comparing standalone ReleaseFast Zig G26 (`bench/g26.zig` modes `g26a`, `g26b`, `g26c`) against unmodified Rust `egglog 3.0.0` (`04249aea`, `--release`) via [`bench/egg_egglog_g26_v20_platform.rs`](bench/egg_egglog_g26_v20_platform.rs):
+
+| Workload (3 paired `wait4` trials) | **Zig `egraph v2.0.0` ReleaseFast** | Paired Baseline / Unmodified Rust `egglog 3.0.0` | Speedup & Exactness |
+| --- | ---: | ---: | --- |
+| **G26a. Hybrid `64L + 1×(6×4 Cyc)` (`91` cls)** | **19.743–20.370 ms** (`regs=3 [tw=2,bc=1]`, `seps=2`, `auto=hybrid`, `cost=202.5`) | Global BnB: **90.915–99.092 ms** (`cost=202.5`) | **`4.5×–4.9×` faster**, bit-exact (`exact=true`) |
+| **G26a. Hybrid `256L + 4×(6×4 Cyc)` (`362` cls)** | **1T: 75.968–79.710 ms · 4T: 26.161–26.408 ms** (`regs=9 [tw=5,bc=4]`, `cost=809.0`) | Pure TW fails (`CycleDetected`); global BC > cap | **`2.90×–3.04×` 4T speedup**, proven `exact=true` |
+| **G26b. `ScopedDatabase` 63-Blk DomTree (`5k` facts)** | **0.662–0.666 ms** (`fast_sum=258, cost_sum=1293, restored=true`, RSS **`7.57 MiB`**) | Rust `egglog 3.0.0` `EGraph::clone`: **14.991–17.025 ms** (`fast_sum=258, cost_sum=1293`, RSS `19.22 MiB`) | **`22.6×–25.7×` faster & `2.54×` less RSS** |
+| **G26c. Merkle-SHA-256 `EGRPH03` (`2M` rows, `15.5 MiB`)** | **save: `1.52 ms` (8T) / `2.92–3.24 ms` (4T) · verify: `1.35–1.36 ms` (8T) / `2.68–2.85 ms` (4T)** (`det=true`, RSS `67.21 MiB`) | Standard serial SHA-256: **save `11.16–11.21 ms` · verify `10.32–10.41 ms`** | **`7.36×–7.38×` save · `7.62×–7.67×` verify (8T)** |
+
+### 2. Final G26 (`v2.0.0`) Validation & Reproducible Commands
+
+- **Debug & ReleaseSafe full suite:** **200/200 passed** (0 leaks), including brute-force enumerator oracle parity, per-block `EGPRF02` zero-trust proofs, `ScopedDRedSession`, tamper rejection, and exhaustive `checkAllAllocationFailures` OOM across all 3 G26 pillars.
+- **Standalone `ProofVerifier` size:** **248 lines** (`< 250` lines, completely untouched).
+- **ReleaseSafe build:** **8/8 steps** (`zig-out/bin/egraph` v2.0.0, `libegraph.a`, `libegraph.so`, `include/egraph.h`).
+- **Strict C99 dynamic link:** `cc -std=c99 -O2 -Wall -Wextra -Werror` passes all **12/12** suites: `bench/c99_g14.c` through `bench/c99_g26.c` (`C99_G26_HYBRID_SCOPED_MERKLE_OK`).
+- **CLI v2.0.0 checks:** `--version` (`2.0.0`), **16/16** `bench/dsl/*.eg` scripts (incl. `g26_v20_showcase.eg`), `--format json` positive & negative error JSON (`SnapshotIoError`, exit `1`).
+
 ```bash
 cd /home/passchaos/project-z/egraph
 ZIG=/nav_env/tmp/opencode/zig-aarch64-linux-0.16.0/zig

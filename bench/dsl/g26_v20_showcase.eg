@@ -1,0 +1,43 @@
+; egraph v2.0.0 (G26) Showcase: Hybrid Treewidth+ILP Extraction, Scoped Relational DB & Merkle-SHA-256 EGRPH03
+
+(datatype Expr
+  (Var i64)
+  (Add Expr Expr)
+  (Mul Expr Expr)
+  (Loop Expr))
+(set-cost Var 1)
+(set-cost Add 2)
+(set-cost Mul 3)
+(set-cost Loop 1)
+
+; Build a sequential corridor -> localized cyclic pocket -> sequential corridor!
+(let base (Add (Var 1) (Var 2)))
+(let mid1 (Add base (Var 3)))
+(let mid2 (Mul mid1 base))
+(let cyc (Loop mid2))
+(union mid2 cyc)
+(let out1 (Add mid2 (Var 4)))
+(let top (Mul out1 (Var 5)))
+
+; Pillar 1: Hybrid Treewidth + Local ILP Branch-and-Cut Decomposition
+(extract-hybrid top)
+
+; Pillar 2: Scoped Relational Database O(delta) CFG dominator push/pop
+(relation Edge (i64 i64))
+(relation Path (i64 i64))
+(Edge 1 2)
+(Edge 2 3)
+(rule ((Edge x y)) ((Path x y)))
+(rule ((Path x y) (Edge y z)) ((Path x z)))
+(run 8)
+
+(db-scope-push "B1_extra_edge")
+(Edge 3 4)
+(run 8)
+(check (Path 1 4))
+(db-scope-pop)
+
+; Pillar 3: Merkle-SHA-256 EGRPH03 persistence + zero-copy ReadOnlyView join!
+(save-db-merkle "/tmp/egraph_g26_cli_merkle.egdb")
+(ro-inspect "/tmp/egraph_g26_cli_merkle.egdb")
+(ro-join "/tmp/egraph_g26_cli_merkle.egdb" Edge 1 Path 0)
