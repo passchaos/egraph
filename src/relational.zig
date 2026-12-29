@@ -1935,6 +1935,10 @@ pub const Database = struct {
     // ------------------------------------------------------------------------
 
     /// Enables opt-in rule-indexed congruence & `EGPRF02` proof tracking on this `Database`.
+    pub inline fn proofsEnabled(self: *const Database) bool {
+        return self.proof_forest != null;
+    }
+
     pub fn enableProofs(self: *Database) Allocator.Error!void {
         if (self.proof_forest != null) return;
         const pf = try self.allocator.create(RelProofForest);
@@ -3102,6 +3106,16 @@ pub const Database = struct {
         max_iters: usize,
     ) Allocator.Error!RunStats {
         return self.runRulesWithPool(rules, max_iters, null);
+    }
+
+    /// G22: Adaptive multi-query Free-Join batch runner sharing version-validated tries,
+    /// SIMD probe filters, and NEON pre-filtered inverted prefix dispatch across rule batches.
+    pub fn runRulesBatchAdaptive(
+        self: *Database,
+        rules: []const RelationalRule,
+        config: @import("free_join.zig").AdaptiveBatchConfig,
+    ) Allocator.Error!@import("free_join.zig").AdaptiveBatchStats {
+        return @import("free_join.zig").runRulesBatchAdaptive(self, rules, config);
     }
 
     /// Begins authoritative-base-fact maintenance. Initialize before saturation,

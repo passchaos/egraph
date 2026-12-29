@@ -39,6 +39,7 @@ const slotted_mod = @import("slotted.zig");
 const treewidth_mod = @import("treewidth.zig");
 const optimal_mod = @import("optimal_extract.zig");
 const stream_mod = @import("stream_extract.zig");
+const hw_sched = @import("extract_schedule.zig");
 const dred_mod = @import("relational_dred.zig");
 const proof_cert_mod = @import("proof_cert.zig");
 const proof_verifier_mod = @import("proof_verifier.zig");
@@ -225,6 +226,9 @@ const CtorInfo = struct {
     output_bytes: u64 = 0,
     scratch_bytes: u64 = 0,
     alias_input: ?u32 = null,
+    output_regs: u32 = 0,
+    scratch_regs: u32 = 0,
+    stream_mask: u8 = 0xff,
 };
 
 pub const DslTelemetry = struct {
@@ -235,6 +239,7 @@ pub const DslTelemetry = struct {
     dred_rederived: usize = 0,
     peak_extractions: usize = 0,
     stream_extractions: usize = 0,
+    hw_schedule_extractions: usize = 0,
     proofs_verified: usize = 0,
 };
 
@@ -482,6 +487,8 @@ pub const DslSession = struct {
             return self.cmdSetResource(list[1..]);
         } else if (std.mem.eql(u8, head, "set-memory")) {
             return self.cmdSetMemory(list[1..]);
+        } else if (std.mem.eql(u8, head, "set-hw")) {
+            return self.cmdSetHw(list[1..]);
         } else if (std.mem.eql(u8, head, "extract")) {
             if (list.len != 2) return error.ArityMismatch;
             return self.cmdExtract(list[1], out_buf);
@@ -493,6 +500,8 @@ pub const DslSession = struct {
             return self.cmdPeakExtract(list[1..], out_buf);
         } else if (std.mem.eql(u8, head, "stream-extract")) {
             return self.cmdStreamExtract(list[1..], out_buf);
+        } else if (std.mem.eql(u8, head, "hw-schedule-extract")) {
+            return self.cmdHwScheduleExtract(list[1..], out_buf);
         } else if (std.mem.eql(u8, head, "slotted-add")) {
             return self.cmdSlottedAdd(list[1..]);
         } else if (std.mem.eql(u8, head, "slotted-union")) {
@@ -608,6 +617,12 @@ pub const DslSession = struct {
             try self.db.rollback(.{ .depth = d });
             try out_buf.print(self.allocator, "ok rollback depth={d}\n", .{d - 1});
             return;
+        } else if (std.mem.eql(u8, head, "sync-egraph-to-db")) {
+            if (list.len != 1) return error.ArityMismatch;
+            return self.cmdSyncEGraphToDb(out_buf);
+        } else if (std.mem.eql(u8, head, "sync-db-to-egraph")) {
+            if (list.len != 2) return error.ArityMismatch;
+            return self.cmdSyncDbToEGraph(list[1], out_buf);
         } else if (std.mem.eql(u8, head, "verify-snapshot")) {
             if (list.len != 2) return error.ArityMismatch;
             const path = switch (list[1]) {
@@ -1576,6 +1591,181 @@ pub const DslSession = struct {
             try self.formatRecExpr(res.dag.nodes.items, root.index(), out_buf);
             try out_buf.append(self.allocator, '\n');
         }
+    }
+
+    fn cmdSetHw(self: *DslSession, args: []const SExpr) DslError!void {
+        // `(set-hw Ctor output_regs [scratch_regs [stream_mask]])`
+        if (args.len < 2 or args.len > 4) return error.ArityMismatch;
+        const cname = switch (args[0]) {
+            .sym => |s| s,
+            else => return error.SyntaxError,
+        };
+        const ci = self.ctor_by_name.get(cname) orelse return error.UnknownSymbol;
+        const out_r = switch (args[1]) {
+            .int => |v| v,
+            else => return error.SyntaxError,
+        };
+        if (out_r < 0 or out_r > std.math.maxInt(u32)) return error.SyntaxError;
+        self.ctors.items[ci].output_regs = @intCast(out_r);
+        if (args.len >= 3) {
+            const scr_r = switch (args[2]) {
+                .int => |v| v,
+                else => return error.SyntaxError,
+            };
+            if (scr_r < 0 or scr_r > std.math.maxInt(u32)) return error.SyntaxError;
+            self.ctors.items[ci].scratch_regs = @intCast(scr_r);
+        }
+        if (args.len >= 4) {
+            const sm = switch (args[3]) {
+                .int => |v| v,
+                else => return error.SyntaxError,
+            };
+            if (sm < 1 or sm > 255) return error.SyntaxError;
+            self.ctors.items[ci].stream_mask = @intCast(sm);
+        }
+    }
+
+    const DslHwCost = struct {
+        ctors: []const CtorInfo,
+        all_mask: u8,
+        pub fn nodeCost(self: *const @This(), n: *const DynNode) f64 {
+            if (n.op < DynNode.op_ctor_base) return 0.0;
+            const ci: usize = n.op - DynNode.op_ctor_base;
+            return if (ci < self.ctors.len) self.ctors[ci].cost else 1.0;
+        }
+        pub fn outputBytes(self: *const @This(), n: *const DynNode) u64 {
+            if (n.op < DynNode.op_ctor_base) return 0;
+            const ci: usize = n.op - DynNode.op_ctor_base;
+            return if (ci < self.ctors.len) self.ctors[ci].output_bytes else 0;
+        }
+        pub fn scratchBytes(self: *const @This(), n: *const DynNode) u64 {
+            if (n.op < DynNode.op_ctor_base) return 0;
+            const ci: usize = n.op - DynNode.op_ctor_base;
+            return if (ci < self.ctors.len) self.ctors[ci].scratch_bytes else 0;
+        }
+        pub fn outputRegs(self: *const @This(), n: *const DynNode) u32 {
+            if (n.op < DynNode.op_ctor_base) return 0;
+            const ci: usize = n.op - DynNode.op_ctor_base;
+            return if (ci < self.ctors.len) self.ctors[ci].output_regs else 0;
+        }
+        pub fn scratchRegs(self: *const @This(), n: *const DynNode) u32 {
+            if (n.op < DynNode.op_ctor_base) return 0;
+            const ci: usize = n.op - DynNode.op_ctor_base;
+            return if (ci < self.ctors.len) self.ctors[ci].scratch_regs else 0;
+        }
+        pub fn streamMask(self: *const @This(), n: *const DynNode) u8 {
+            if (n.op < DynNode.op_ctor_base) return self.all_mask;
+            const ci: usize = n.op - DynNode.op_ctor_base;
+            if (ci < self.ctors.len) {
+                const m = self.ctors[ci].stream_mask & self.all_mask;
+                if (m != 0) return m;
+            }
+            return self.all_mask;
+        }
+        pub fn aliasInput(self: *const @This(), n: *const DynNode) ?u32 {
+            if (n.op < DynNode.op_ctor_base) return null;
+            const ci: usize = n.op - DynNode.op_ctor_base;
+            return if (ci < self.ctors.len) self.ctors[ci].alias_input else null;
+        }
+    };
+
+    fn cmdHwScheduleExtract(self: *DslSession, args: []const SExpr, out_buf: *std.ArrayList(u8)) DslError!void {
+        // `(hw-schedule-extract expr mem_budget reg_budget num_streams)`
+        if (args.len != 4) return error.ArityMismatch;
+        const roots = try self.evalRoots(args[0]);
+        defer self.allocator.free(roots);
+        const mem_i = switch (args[1]) {
+            .int => |v| v,
+            else => return error.SyntaxError,
+        };
+        const reg_i = switch (args[2]) {
+            .int => |v| v,
+            else => return error.SyntaxError,
+        };
+        const streams_i = switch (args[3]) {
+            .int => |v| v,
+            else => return error.SyntaxError,
+        };
+        if (mem_i < 0 or reg_i < 0 or reg_i > std.math.maxInt(u32) or streams_i < 1 or streams_i > 8) {
+            return error.SyntaxError;
+        }
+        if (!self.egraph.clean) _ = try self.egraph.rebuild();
+        const cf = DslHwCost{
+            .ctors = self.ctors.items,
+            .all_mask = @intCast((@as(u16, 1) << @as(u4, @intCast(streams_i))) - 1),
+        };
+        var res = hw_sched.extractHardwareScheduleOptimal(
+            DynNode,
+            NoAnalysis,
+            DslHwCost,
+            self.allocator,
+            &self.egraph,
+            &cf,
+            roots,
+            .{
+                .num_streams = @intCast(streams_i),
+                .memory_budget = @intCast(mem_i),
+                .register_budget = @intCast(reg_i),
+                .allow_in_place = true,
+            },
+        ) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.CheckFailed,
+        };
+        defer res.deinit(self.allocator);
+        self.telemetry.hw_schedule_extractions += 1;
+        try out_buf.print(
+            self.allocator,
+            "(hw-schedule makespan {d:.3} cost {d:.3} peak-bytes {d} peak-regs {d} live-vals {d} exact {s})\n",
+            .{ res.makespan, res.cost, res.peak_bytes, res.peak_regs, res.peak_live_values, if (res.is_exact) "true" else "false" },
+        );
+    }
+
+    fn cmdSyncEGraphToDb(self: *DslSession, out_buf: *std.ArrayList(u8)) DslError!void {
+        if (!self.egraph.clean) _ = try self.egraph.rebuild();
+        const tid = if (self.rel_by_name.get("EGraphNode")) |ex|
+            ex
+        else blk: {
+            const name_owned = try self.allocator.dupe(u8, "EGraphNode");
+            errdefer self.allocator.free(name_owned);
+            const t = try self.db.addTable(.{ .name = name_owned, .arity = 5, .n_keys = 5 });
+            try self.rel_names.append(self.allocator, name_owned);
+            try self.rel_by_name.put(self.allocator, name_owned, t);
+            break :blk t;
+        };
+        var projected: usize = 0;
+        for (self.egraph.classIds(), self.egraph.classValues()) |cid, eclass| {
+            for (eclass.nodes.items) |*node| {
+                const ch = node.children();
+                const c0: u32 = if (ch.len > 0) self.egraph.find(ch[0]).raw() else std.math.maxInt(u32);
+                const c1: u32 = if (ch.len > 1) self.egraph.find(ch[1]).raw() else std.math.maxInt(u32);
+                const pay: u32 = @truncate(@as(u64, @bitCast(node.payload)));
+                if (try self.db.insert(tid, &.{ node.op, pay, c0, c1, cid.raw() })) projected += 1;
+            }
+        }
+        _ = try self.db.rebuild();
+        try out_buf.print(self.allocator, "ok sync-egraph-to-db projected={d}\n", .{projected});
+    }
+
+    fn cmdSyncDbToEGraph(self: *DslSession, rel_expr: SExpr, out_buf: *std.ArrayList(u8)) DslError!void {
+        const rname = switch (rel_expr) {
+            .sym => |s| s,
+            else => return error.SyntaxError,
+        };
+        const tid = self.rel_by_name.get(rname) orelse return error.UnknownSymbol;
+        const tbl = self.db.getTable(tid);
+        if (tbl.spec.arity < 2) return error.ArityMismatch;
+        var imported: usize = 0;
+        var ri: u32 = 0;
+        while (ri < tbl.num_rows) : (ri += 1) {
+            if (!tbl.isAlive(ri)) continue;
+            const a = tbl.cols[0].items[ri];
+            const b = tbl.cols[1].items[ri];
+            if (a >= self.egraph.slab_len or b >= self.egraph.slab_len) continue;
+            if (try self.egraph.union_(@enumFromInt(a), @enumFromInt(b))) imported += 1;
+        }
+        if (imported > 0) _ = try self.egraph.rebuild();
+        try out_buf.print(self.allocator, "ok sync-db-to-egraph imported={d}\n", .{imported});
     }
 
     fn cmdStreamExtract(self: *DslSession, args: []const SExpr, out_buf: *std.ArrayList(u8)) DslError!void {

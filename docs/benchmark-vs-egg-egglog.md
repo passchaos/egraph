@@ -683,3 +683,52 @@ git diff --check
 "$ZIG" build bench -Doptimize=ReleaseFast
 "$ZIG" build bench-vs -Doptimize=ReleaseFast
 ```
+
+---
+
+## G22 (`v1.6.0`): Hybrid Term-Graph Relational Bridge, Hardware Dual-Stream/0-Spill Extractor, and Adaptive Multi-Query Batch Matcher
+
+G22 bumps `egraph` to `v1.6.0` (zero external dependencies, 100% consumer API compatible, `src/proof_verifier.zig` unchanged at **234 lines < 250**) with three next-generation compiler-backend upgrades:
+
+1. **Cross-Boundary Bidirectional Hybrid Bridge (`src/hybrid.zig`: `HybridEngine`, `AcHybridBridge`, `SlottedHybridBridge`):**
+   - Unifies fast native `EGraph` / `AcEGraph` / `SlottedEGraph` term rewriting with columnar WCOJ `FreeJoin` Datalog + semilattice + `DRed` analyses in one transactional loop: bulk/incremental forward projection (including `Analysis` lattice rows & automatic leaf-payload + `RelProofForest` registration), reverse equivalence & semilattice import, cross-boundary `EGPRF02` proof export verified by the **234-line zero-trust `ProofVerifier`**, and atomic O(delta) `checkpoint()` / `commitCheckpoint()` / `rollback()` spanning BOTH engines simultaneously.
+2. **Exact Hardware-Aware Multi-Stream & Register-Pressure DAG Extractor (`src/extract_schedule.zig`: `extractHardwareScheduleOptimal`, `extractHardwareSchedulePareto`, `verifyHardwareSchedule`):**
+   - Models heterogeneous `1..8`-stream execution affinity (`streamMask`: e.g. Blackwell SM110 Stream 0 = TMA async copy / Stream 1 = TensorCore compute), simultaneous hard ceilings on `memory_budget` (SMEM/VRAM bytes), `register_budget` (live value regs + active kernel scratch regs, e.g. `<= 128` 0-spill occupancy), and `max_live_values`, plus destructive last-use in-place buffer & register aliasing. Uses Birkhoff order-ideal compact frontier memoization (`O(|ready| + |active| + |live|)`) + individually-feasible critical-path & per-stream lower bounds — verified bit-exact against an exhaustive brute-force enumerator oracle AND solving `64L–256L` dual-stream 0-spill pipelines in linear `5·L` states (`0.48–2.77 ms`, `10.50 MiB` Peak RSS!).
+3. **Adaptive Multi-Query Shared-Index Batch Free-Join Matcher (`src/free_join.zig`: `SharedBatchCache`, `TrieProbeFilter`, `compileBatchAdaptive`, `runRulesBatchAdaptive`):**
+   - Combines G18 cardinality-guided variable ordering (`planQueryOrder`), persistent per-table version-validated `SharedBatchCache` tries + L1 256-byte `TrieProbeFilter`s, NEON `@Vector(4, u32)` pre-filtered inverted key->rule CSR prefix dispatch, stratified `not_in` anti-join checks, semi-naive clean-table rule skipping, and deterministic `ParallelPool` multi-core execution (`1T == 4T == 8T`).
+
+### 1. Paired Head-to-Head Results (3 Linux `wait4` Trials)
+
+Comparing standalone ReleaseFast Zig G22 (`bench/g22.zig`) against unmodified Rust `egglog 3.0.0` (`04249aea`, `bench/egg_egglog_g22_hybrid_batch.rs`, `--release`):
+
+| Workload (3 paired trials) | **Zig `egraph v1.6.0` ReleaseFast** | Unmodified Rust `egglog 3.0.0` / Baseline | Speedup & Exactness |
+| --- | ---: | ---: | --- |
+| **G22a. `HybridEngine` Chain-32 (sat / `EGPRF02`+verify / O(δ) rb)** | **44.58–46.49 / 34.43–38.56 / 56.06–62.65 µs** (`2,113 B`, `32` cong) | N/A in `egg` / `egglog` | RSS **`10.38–10.50 MiB`**, zero-trust verified |
+| **G22b. Exact `64L` Dual-Stream TMA+TC `0`-Spill Schedule** | **0.481–0.524 ms** (`320` states, `makespan=646` vs `1024`, `128/128` regs) | N/A in `egg` / `egglog` | **`1.59×` overlap**, `exact=true`, brute-force verified |
+| **G22b. Exact `128L` Dual-Stream TMA+TC `0`-Spill Schedule** | **0.911–1.029 ms** (`640` states, `makespan=1286` vs `2048`, `128/128` regs) | N/A in `egg` / `egglog` | **`1.59×` overlap**, exact linear `5·L` scaling |
+| **G22b. Exact `256L` Dual-Stream TMA+TC `0`-Spill Schedule** | **2.389–2.769 ms** (`1,280` states, `makespan=2566` vs `4096`, `128/128` regs) | N/A in `egg` / `egglog` | **`1.60×` overlap**, Peak RSS **`10.50 MiB`** |
+| **G22c. 32-Rule Compiler Batch (`2,048` rows exact)** | **1.409–1.429 ms** (1T, RSS **`10.50 MiB`**) | **6.093–6.438 ms** (RSS `45.25–50.51 MiB`) | **`4.26×–4.56×` faster** · **`4.3×–4.8×` lower RSS** |
+| **G22c. 64-Rule Compiler Batch (`4,096` rows exact)** | **1.867–2.181 (1T) / 1.792–2.040 ms (4T)** (RSS **`10.50 MiB`**) | **9.761–9.851 ms** (RSS `48.37–48.50 MiB`) | **`4.50×–5.45×` faster** · **`4.6×` lower RSS** |
+| **G22c. 64-Rule Multi-Epoch Pass (`1,536` rows exact)** | **1.661–1.953 ms** (1T, RSS **`10.50 MiB`**, `96` clean skips) | **8.034–8.799 ms** (RSS `46.52–46.53 MiB`) | **`4.26×–5.30×` faster** · **`4.4×` lower RSS** |
+
+### 2. Final G22 (`v1.6.0`) Validation & Reproducible Commands
+
+- **Debug & ReleaseSafe full suite:** **174/174 passed**, 0 leaks, brute-force schedule oracle + exhaustive `checkAllAllocationFailures` OOM across `HybridEngine`, `HardwareScheduleExtractor` + C99 ABI, and `AdaptiveCompiledBatch`.
+- **Standalone `ProofVerifier` size:** **234 lines** (`< 250` lines, zero `EGraph`/`AcEGraph`/`SlottedEGraph`/`Database`/`HybridEngine`/`UnionFind` imports).
+- **ReleaseSafe build:** **8/8 steps** (`zig-out/bin/egraph` v1.6.0, `libegraph.a`, `libegraph.so`, `include/egraph.h`).
+- **Strict C99 dynamic link:** `cc -std=c99 -O2 -Wall -Wextra -Werror` passes all 8 suites: `bench/c99_g14.c` through `bench/c99_g22.c` (`C99_G22_HYBRID_HWSCHED_BATCH_OK`).
+- **CLI v1.6.0 checks:** `--version` (`1.6.0`), **12/12** `bench/dsl/*.eg` scripts (incl. `g22_v16_showcase.eg`), `--format json` positive (`extractions.hw_schedule == 2`) & negative error JSON.
+
+```bash
+cd /home/passchaos/project-z/egraph
+ZIG=/nav_env/tmp/opencode/zig-aarch64-linux-0.16.0/zig
+wc -l src/proof_verifier.zig
+"$ZIG" fmt --check src/ bench/ build.zig build.zig.zon
+rustfmt --check bench/*.rs
+git diff --check
+"$ZIG" build test --summary all
+"$ZIG" build test -Doptimize=ReleaseSafe --summary all
+"$ZIG" build -Doptimize=ReleaseSafe --summary all
+"$ZIG" build bench -Doptimize=ReleaseFast
+"$ZIG" build bench-vs -Doptimize=ReleaseFast
+```

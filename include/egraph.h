@@ -620,6 +620,82 @@ int egraph_rel_export_proof(
     uint8_t **out_bytes,
     size_t *out_len);
 
+/* G22: Exact Hardware-Aware Multi-Stream & Register-Pressure Schedule Extractor */
+typedef struct {
+    size_t num_streams;       /* 1..8 concurrent non-preemptive streams */
+    uint64_t memory_budget;   /* UINT64_MAX => unbounded */
+    uint32_t register_budget; /* UINT32_MAX => unbounded */
+    uint32_t max_live_values; /* UINT32_MAX => unbounded */
+    int allow_in_place;       /* 1 => honor op_alias_inputs hints */
+    size_t max_states;
+    size_t max_choice_branches;
+    size_t max_vertices;
+} EGraphHwScheduleConfig;
+
+typedef struct {
+    EGraphNode *nodes;
+    size_t num_nodes;
+    EGraphId *roots;
+    size_t num_roots;
+    EGraphId *schedule;
+    double *starts;
+    double *finishes;
+    uint8_t *streams;
+    int32_t *alias_inputs; /* -1 => out-of-place, >=0 => child arg index */
+    double makespan;
+    double cost;
+    uint64_t peak_bytes;
+    uint32_t peak_regs;
+    uint32_t peak_live_values;
+    size_t treewidth;
+    size_t search_states;
+    size_t choice_branches;
+    int is_exact;
+} EGraphHwScheduleResult;
+
+void egraph_hw_schedule_config_default(EGraphHwScheduleConfig *out_config);
+
+int egraph_extract_hw_schedule(
+    const EGraphHandle *handle,
+    const EGraphId *roots,
+    size_t num_roots,
+    const double *op_costs,
+    const uint64_t *op_output_bytes,
+    const uint64_t *op_scratch_bytes, /* NULL => all zero */
+    const uint32_t *op_output_regs,   /* NULL => all zero */
+    const uint32_t *op_scratch_regs,  /* NULL => all zero */
+    const uint8_t *op_stream_masks,   /* NULL => all streams permitted */
+    const int32_t *op_alias_inputs,   /* NULL => no in-place hints */
+    size_t num_ops,
+    const EGraphHwScheduleConfig *config, /* NULL => default */
+    EGraphHwScheduleResult *out_result);
+
+void egraph_hw_schedule_result_free(EGraphHwScheduleResult *result);
+
+/* G22: Adaptive Shared-Index Multi-Query Free-Join Batch Runner */
+int egraph_rel_run_batch_adaptive(
+    EGraphRelDb *db,
+    const EGraphRelRule *rules,
+    size_t num_rules,
+    size_t max_iters,
+    int *out_saturated,
+    size_t *out_iters,
+    size_t *out_total_matches,
+    size_t *out_cache_hits);
+
+/* G22: Cross-Boundary Bidirectional EGraph <-> Database Sync */
+int egraph_hybrid_sync_to_db(
+    EGraphHandle *egraph,
+    EGraphRelDb *db,
+    uint32_t *out_node_table_id, /* receives (op, payload_lo, arity, c0, c1, class_id) table id */
+    size_t *out_nodes_projected);
+
+int egraph_hybrid_sync_from_db(
+    EGraphHandle *egraph,
+    EGraphRelDb *db,
+    uint32_t equiv_table_id, /* 2-col table of (class_a, class_b) pairs to merge into EGraph */
+    size_t *out_unions_imported);
+
 /* Standalone S-Expression DSL Evaluator (returns 0 on success, non-zero on error) */
 int egraph_dsl_eval(
     const char *src,

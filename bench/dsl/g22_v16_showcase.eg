@@ -1,0 +1,39 @@
+; G22 v1.6.0 Showcase: Blackwell Dual-Stream TMA+TensorCore 0-Spill Schedule + Hybrid Sync
+(datatype Kernel
+  (Input i64)
+  (Tma Kernel)
+  (TcFast Kernel Kernel)
+  (TcBal Kernel Kernel)
+  (Epilogue Kernel))
+
+(set-cost Input 0)    (set-memory Input 64 0 -1)    (set-hw Input 16 0 3)
+(set-cost Tma 6)      (set-memory Tma 64 0 -1)      (set-hw Tma 8 8 1)
+(set-cost TcFast 8)   (set-memory TcFast 64 128 -1) (set-hw TcFast 32 128 2)
+(set-cost TcBal 10)   (set-memory TcBal 64 64 -1)   (set-hw TcBal 32 40 2)
+(set-cost Epilogue 2) (set-memory Epilogue 64 0 0)  (set-hw Epilogue 32 16 3)
+
+(let x (Input 0))
+(let t0 (Tma x))
+(let t1 (Tma t0))
+(let c0f (TcFast t0 x))
+(let c0b (TcBal t0 x))
+(union c0f c0b)
+(let c1f (TcFast t1 c0f))
+(let c1b (TcBal t1 c0f))
+(union c1f c1b)
+(let root (Epilogue c1f))
+(run 1)
+
+; 1. Unconstrained dual-stream overlap (makespan=24) vs 128-reg 0-spill ceiling (makespan=28)!
+(hw-schedule-extract root 512 512 2)
+(hw-schedule-extract root 384 128 2)
+
+; 2. Bidirectional EGraph <-> Database hybrid sync
+(sync-egraph-to-db)
+(relation EquivPair (i64 i64))
+(rule ((EGraphNode op pay c0 c1 cid1) (EGraphNode op pay c0 c1 cid2) (!= cid1 cid2))
+      ((EquivPair cid1 cid2)))
+(run 1)
+(sync-db-to-egraph EquivPair)
+(check (= c0f c0b))
+(check (= c1f c1b))

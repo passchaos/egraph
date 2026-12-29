@@ -1489,3 +1489,1319 @@ pub fn runRulesBatchCompiled(
     }
     return total;
 }
+
+// ============================================================================
+// G22 (`v1.6.0`): Adaptive Worst-Case Optimal Multi-Query Shared-Index Batch Matcher
+// ============================================================================
+
+/// Compact L1-resident (256-byte bloom + range) fast-reject filter for a `PackedTrie`'s
+/// level-0 keys. Allows multi-rule prefix dispatch and cursor probes to reject non-matching
+/// keys in ~4 instructions before touching the trie's key array.
+pub const TrieProbeFilter = struct {
+    min_key: u32 = std.math.maxInt(u32),
+    max_key: u32 = 0,
+    key_count: u32 = 0,
+    bloom: [32]u64 = .{0} ** 32,
+
+    pub fn build(trie: *const rel.PackedTrie) TrieProbeFilter {
+        var f = TrieProbeFilter{};
+        if (trie.is_empty or trie.depth == 0) return f;
+        const lo0 = trie.offsets[0][0];
+        const hi0 = trie.offsets[0][1];
+        const keys = trie.keys[0][lo0..hi0];
+        if (keys.len == 0) return f;
+        f.min_key = keys[0];
+        f.max_key = keys[keys.len - 1];
+        f.key_count = @intCast(keys.len);
+        for (keys) |k| {
+            const h1: u32 = (k *% 0x9e3779b1) >> 21; // 11 bits -> 0..2047
+            const h2: u32 = (k *% 0x85ebca77) >> 21;
+            f.bloom[h1 >> 6] |= (@as(u64, 1) << @as(u6, @intCast(h1 & 63)));
+            f.bloom[h2 >> 6] |= (@as(u64, 1) << @as(u6, @intCast(h2 & 63)));
+        }
+        return f;
+    }
+
+    pub inline fn mayContain(self: *const TrieProbeFilter, k: u32) bool {
+        if (self.key_count == 0 or k < self.min_key or k > self.max_key) return false;
+        const h1: u32 = (k *% 0x9e3779b1) >> 21;
+        const h2: u32 = (k *% 0x85ebca77) >> 21;
+        const b1 = (self.bloom[h1 >> 6] & (@as(u64, 1) << @as(u6, @intCast(h1 & 63)))) != 0;
+        const b2 = (self.bloom[h2 >> 6] & (@as(u64, 1) << @as(u6, @intCast(h2 & 63)))) != 0;
+        return b1 and b2;
+    }
+};
+
+/// Persistent version-validated trie + SIMD probe-filter cache shared across rules AND
+/// across saturation epochs. Uses per-table arenas reset cleanly whenever a table's
+/// `.version` advances, keeping Peak RSS tight while avoiding redundant rebuilds of
+/// unchanged base tables across 20–100+ compiler rewrite rules.
+pub const SharedBatchCache = struct {
+    const TableSlot = struct {
+        version: u64 = std.math.maxInt(u64),
+        arena: std.heap.ArenaAllocator,
+    };
+
+    pub const CachedEntry = struct {
+        trie: rel.PackedTrie,
+        filter: TrieProbeFilter,
+    };
+
+    allocator: Allocator,
+    slots: std.ArrayList(TableSlot) = .empty,
+    entries: std.AutoHashMapUnmanaged(semi_naive.TrieCacheKey, CachedEntry) = .empty,
+    scratch: std.heap.ArenaAllocator,
+    hits: usize = 0,
+    misses: usize = 0,
+
+    pub fn init(allocator: Allocator) SharedBatchCache {
+        return .{
+            .allocator = allocator,
+            .scratch = std.heap.ArenaAllocator.init(allocator),
+        };
+    }
+
+    pub fn deinit(self: *SharedBatchCache) void {
+        self.entries.deinit(self.allocator);
+        for (self.slots.items) |*s| s.arena.deinit();
+        self.slots.deinit(self.allocator);
+        self.scratch.deinit();
+        self.* = undefined;
+    }
+
+    /// Evicts stale entries for any table whose `.version` has changed since the last epoch.
+    pub fn syncTableVersions(self: *SharedBatchCache, db: *const rel.Database) Allocator.Error!void {
+        const n = db.tables.items.len;
+        while (self.slots.items.len < n) {
+            try self.slots.append(self.allocator, .{
+                .version = std.math.maxInt(u64),
+                .arena = std.heap.ArenaAllocator.init(self.allocator),
+            });
+        }
+        var any_stale = false;
+        for (0..n) |ti| {
+            const ver = db.tables.items[ti].version;
+            if (self.slots.items[ti].version != ver) {
+                _ = self.slots.items[ti].arena.reset(.retain_capacity);
+                self.slots.items[ti].version = ver;
+                any_stale = true;
+            }
+        }
+        if (any_stale and self.entries.count() > 0) {
+            var stale_keys: std.ArrayList(semi_naive.TrieCacheKey) = .empty;
+            defer stale_keys.deinit(self.allocator);
+            var it = self.entries.keyIterator();
+            while (it.next()) |kp| {
+                const ti = kp.table_id;
+                if (ti >= n or kp.table_version != self.slots.items[ti].version) {
+                    try stale_keys.append(self.allocator, kp.*);
+                }
+            }
+            for (stale_keys.items) |k| _ = self.entries.remove(k);
+        }
+    }
+
+    fn cloneTrieInto(dst_alloc: Allocator, src: rel.PackedTrie) Allocator.Error!rel.PackedTrie {
+        var out = rel.PackedTrie{ .depth = src.depth, .is_empty = src.is_empty };
+        if (src.is_empty or src.depth == 0) return out;
+        for (0..src.depth) |d| {
+            out.keys[d] = try dst_alloc.dupe(rel.Value, src.keys[d]);
+            out.offsets[d] = try dst_alloc.dupe(u32, src.offsets[d]);
+        }
+        return out;
+    }
+
+    pub fn getOrBuild(
+        self: *SharedBatchCache,
+        db: *const rel.Database,
+        table_id: rel.TableId,
+        proj_cols: []const u8,
+        const_cols: []const u8,
+        const_vals: []const rel.Value,
+        same_pairs: []const [2]u8,
+    ) Allocator.Error!CachedEntry {
+        const ti = table_id.index();
+        const table = db.getTable(table_id);
+        while (self.slots.items.len <= ti) {
+            try self.slots.append(self.allocator, .{
+                .version = std.math.maxInt(u64),
+                .arena = std.heap.ArenaAllocator.init(self.allocator),
+            });
+        }
+        if (self.slots.items[ti].version != table.version) {
+            _ = self.slots.items[ti].arena.reset(.retain_capacity);
+            self.slots.items[ti].version = table.version;
+        }
+        const tkey = computeAtomKey(table_id, table.version, proj_cols, const_cols, const_vals, same_pairs);
+        if (tkey) |tk| {
+            if (self.entries.get(tk)) |hit| {
+                self.hits += 1;
+                return hit;
+            }
+        }
+        self.misses += 1;
+        _ = self.scratch.reset(.retain_capacity);
+        const tmp = try rel.buildPackedTrie(
+            self.scratch.allocator(),
+            table,
+            proj_cols,
+            const_cols,
+            const_vals,
+            same_pairs,
+            .all,
+        );
+        const persisted = try cloneTrieInto(self.slots.items[ti].arena.allocator(), tmp);
+        const entry = CachedEntry{
+            .trie = persisted,
+            .filter = TrieProbeFilter.build(&persisted),
+        };
+        if (tkey) |tk| {
+            try self.entries.put(self.allocator, tk, entry);
+        }
+        return entry;
+    }
+};
+
+pub const AdaptiveBatchConfig = struct {
+    /// Use G18 cardinality-guided variable ordering per rule (recommended!).
+    use_adaptive_order: bool = true,
+    /// Pre-intersect shared prefix root keys against each sibling rule's most selective
+    /// secondary trie via NEON `@Vector(4, u32)` SIMD into a flat inverted CSR dispatch table!
+    use_simd_prefix_dispatch: bool = true,
+    /// Skip rules whose referenced tables all kept identical `.version` since the previous epoch.
+    semi_naive_table_skip: bool = true,
+    /// Maximum fixpoint iterations for `runRulesBatchAdaptive`.
+    max_iters: usize = 32,
+    /// Optional worker pool for deterministic multi-core batch execution (`1T == 4T == 8T`).
+    pool: ?*parallel_mod.ParallelPool = null,
+};
+
+pub const AdaptiveBatchStats = struct {
+    rules_compiled: usize = 0,
+    rules_skipped_clean: usize = 0,
+    unique_tries_built: usize = 0,
+    cache_trie_hits: usize = 0,
+    shared_trie_reuses: usize = 0,
+    prefix_groups: usize = 0,
+    fused_prefix_rules: usize = 0,
+    simd_pre_intersections: usize = 0,
+    simd_dispatched_pairs: usize = 0,
+    total_matches: usize = 0,
+    iterations: usize = 0,
+    saturated: bool = false,
+};
+
+const CompiledNegAtom = struct {
+    trie_idx: usize,
+    /// Variable IDs in `trie` level order (`0..n_levels`).
+    level_vars: [rel.max_arity]u8 = .{0} ** rel.max_arity,
+    n_levels: u8 = 0,
+    /// Ground negative atom (0 variables): match rejected iff trie is non-empty.
+    ground_nonempty: bool = false,
+};
+
+const AdaptiveRule = struct {
+    rule_idx: usize,
+    rule: rel.RelationalRule,
+    num_vars: usize,
+    max_var_idx: usize,
+    var_order: [rel.max_vars]u8 = .{0} ** rel.max_vars,
+    var_rank: [rel.max_vars]u8 = .{255} ** rel.max_vars,
+    atoms: []CompiledAtom,
+    neg_atoms: []CompiledNegAtom,
+    atoms_at_depth: [rel.max_vars][]u16 = [_][]u16{&.{}} ** rel.max_vars,
+    filters_at_depth: [rel.max_vars][]rel.Filter = [_][]rel.Filter{&.{}} ** rel.max_vars,
+    driver_ai: u16 = 0,
+    prefix_sig: ?PrefixSignature = null,
+    shared_prefix_vars: u8 = 0,
+};
+
+const DispatchEntry = struct {
+    rule_local_idx: u32,
+    sec_atom_idx: u16,
+    sec_cursor: u32,
+};
+
+const PrefixGroupV2 = struct {
+    sig: PrefixSignature,
+    shared_trie_idx: usize,
+    /// Member rules that have no secondary constraint on `k0` (always dispatched for every `b0`).
+    always_rules: []u32,
+    /// CSR over `b0 in 0..keys0.len`: ONLY rules whose secondary trie matched `keys0[b0]` via NEON SIMD!
+    b0_offsets: []u32,
+    b0_dispatch: []DispatchEntry,
+    /// Total rules in this prefix group.
+    total_rules: usize,
+};
+
+/// Adaptive multi-query compiled batch combining:
+/// 1. Cardinality-guided Free-Join variable ordering (`planQueryOrder`),
+/// 2. Persistent version-validated `SharedBatchCache` tries + L1 `TrieProbeFilter`s,
+/// 3. NEON `@Vector(4, u32)` pre-filtered inverted key->rule CSR prefix dispatch,
+/// 4. Stratified `not_in` anti-join checks.
+pub const AdaptiveCompiledBatch = struct {
+    arena: std.heap.ArenaAllocator,
+    tries: []rel.PackedTrie,
+    filters: []TrieProbeFilter,
+    rules: []AdaptiveRule,
+    prefix_groups: []PrefixGroupV2,
+    standalone_rules: []usize,
+    stats: AdaptiveBatchStats,
+
+    pub fn deinit(self: *AdaptiveCompiledBatch) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
+fn checkNegAtoms(
+    tries: []const rel.PackedTrie,
+    filters: []const TrieProbeFilter,
+    neg_atoms: []const CompiledNegAtom,
+    bindings: *const [rel.max_vars]rel.Value,
+) bool {
+    for (neg_atoms) |na| {
+        if (na.n_levels == 0) {
+            if (na.ground_nonempty) return false;
+            continue;
+        }
+        const trie = &tries[na.trie_idx];
+        if (trie.is_empty) continue;
+        const k0 = bindings[na.level_vars[0]];
+        if (!filters[na.trie_idx].mayContain(k0)) continue;
+        var cur_b: u32 = 0;
+        var matched = true;
+        for (0..na.n_levels) |lv| {
+            const val = bindings[na.level_vars[lv]];
+            const lo = trie.offsets[lv][cur_b];
+            const hi = trie.offsets[lv][cur_b + 1];
+            const pos = sortedFindSimd(trie.keys[lv][lo..hi], val) orelse {
+                matched = false;
+                break;
+            };
+            cur_b = @intCast(lo + pos);
+        }
+        if (matched) return false;
+    }
+    return true;
+}
+
+fn syncAdaptivePrefixCursors(
+    tries: []const rel.PackedTrie,
+    filters: []const TrieProbeFilter,
+    cr: *const AdaptiveRule,
+    prefix_vars: usize,
+    pre_sec_ai: ?u16,
+    pre_sec_cursor: u32,
+    bindings: *const [rel.max_vars]rel.Value,
+    cursors: *[rel.max_arity]u32,
+) bool {
+    for (cr.atoms, 0..) |ca, ai| {
+        if (ai == cr.driver_ai) continue;
+        var cur_b: u32 = 0;
+        var lv: usize = 0;
+        while (lv < ca.n_levels and ca.level_var_rank[lv] < prefix_vars) : (lv += 1) {
+            if (lv == 0 and pre_sec_ai != null and pre_sec_ai.? == ai) {
+                cur_b = pre_sec_cursor;
+                continue;
+            }
+            const val = bindings[cr.var_order[ca.level_var_rank[lv]]];
+            if (lv == 0 and !filters[ca.trie_idx].mayContain(val)) return false;
+            const trie = &tries[ca.trie_idx];
+            const lo = trie.offsets[lv][cur_b];
+            const hi = trie.offsets[lv][cur_b + 1];
+            const pos = sortedFindSimd(trie.keys[lv][lo..hi], val) orelse return false;
+            cur_b = @intCast(lo + pos);
+        }
+        cursors[ai] = cur_b;
+    }
+    return true;
+}
+
+fn evalAdaptiveSuffix(
+    tries: []const rel.PackedTrie,
+    filters: []const TrieProbeFilter,
+    cr: *const AdaptiveRule,
+    depth: usize,
+    bindings: *[rel.max_vars]rel.Value,
+    cursors: *[rel.max_arity]u32,
+    ctx: *anyopaque,
+    cb: BatchMatchCallback,
+) Allocator.Error!void {
+    if (depth == cr.num_vars) {
+        if (cr.neg_atoms.len != 0 and !checkNegAtoms(tries, filters, cr.neg_atoms, bindings)) return;
+        return cb(ctx, cr.rule_idx, bindings[0..cr.max_var_idx]);
+    }
+    const v = cr.var_order[depth];
+    const part = cr.atoms_at_depth[depth];
+    const flts = cr.filters_at_depth[depth];
+
+    if (part.len == 1) {
+        const ai = part[0];
+        const ca = cr.atoms[ai];
+        const lv = ca.depth_to_level[depth];
+        const trie = &tries[ca.trie_idx];
+        const parent_b = if (lv == 0) 0 else cursors[ai];
+        const lo = trie.offsets[lv][parent_b];
+        const hi = trie.offsets[lv][parent_b + 1];
+        const keys = trie.keys[lv][lo..hi];
+        const saved = cursors[ai];
+        for (keys, lo..) |val, abs_idx| {
+            bindings[v] = val;
+            if (flts.len != 0 and !checkFilters(flts, bindings)) continue;
+            cursors[ai] = @intCast(abs_idx);
+            try evalAdaptiveSuffix(tries, filters, cr, depth + 1, bindings, cursors, ctx, cb);
+        }
+        cursors[ai] = saved;
+        return;
+    }
+
+    if (part.len == 2) {
+        const ai0 = part[0];
+        const ai1 = part[1];
+        const ca0 = cr.atoms[ai0];
+        const ca1 = cr.atoms[ai1];
+        const lv0 = ca0.depth_to_level[depth];
+        const lv1 = ca1.depth_to_level[depth];
+        const t0 = &tries[ca0.trie_idx];
+        const t1 = &tries[ca1.trie_idx];
+        const lo0 = t0.offsets[lv0][if (lv0 == 0) 0 else cursors[ai0]];
+        const hi0 = t0.offsets[lv0][(if (lv0 == 0) 0 else cursors[ai0]) + 1];
+        const lo1 = t1.offsets[lv1][if (lv1 == 0) 0 else cursors[ai1]];
+        const hi1 = t1.offsets[lv1][(if (lv1 == 0) 0 else cursors[ai1]) + 1];
+        const s0 = t0.keys[lv0][lo0..hi0];
+        const s1 = t1.keys[lv1][lo1..hi1];
+        if (s0.len == 0 or s1.len == 0) return;
+
+        const saved0 = cursors[ai0];
+        const saved1 = cursors[ai1];
+        const min_len = @min(s0.len, s1.len);
+        const max_len = @max(s0.len, s1.len);
+
+        if (min_len <= 1024 and max_len <= 8192) {
+            var stack_buf: [1024]PairMatch = undefined;
+            var pa: usize = 0;
+            var pb: usize = 0;
+            while (pa < s0.len and pb < s1.len) {
+                const n = intersectPairSimd(s0, s1, &stack_buf, &pa, &pb);
+                for (stack_buf[0..n]) |pm| {
+                    bindings[v] = pm.val;
+                    if (flts.len != 0 and !checkFilters(flts, bindings)) continue;
+                    cursors[ai0] = lo0 + pm.idx0;
+                    cursors[ai1] = lo1 + pm.idx1;
+                    try evalAdaptiveSuffix(tries, filters, cr, depth + 1, bindings, cursors, ctx, cb);
+                }
+            }
+        } else {
+            const small_first = s0.len <= s1.len;
+            const driver = if (small_first) s0 else s1;
+            const other = if (small_first) s1 else s0;
+            const other_f = if (small_first and lv1 == 0) &filters[ca1.trie_idx] else if (!small_first and lv0 == 0) &filters[ca0.trie_idx] else null;
+            for (driver, 0..) |val, di| {
+                if (other_f) |of| if (!of.mayContain(val)) continue;
+                const pos = sortedFindSimd(other, val) orelse continue;
+                bindings[v] = val;
+                if (flts.len != 0 and !checkFilters(flts, bindings)) continue;
+                if (small_first) {
+                    cursors[ai0] = @intCast(lo0 + di);
+                    cursors[ai1] = @intCast(lo1 + pos);
+                } else {
+                    cursors[ai0] = @intCast(lo0 + pos);
+                    cursors[ai1] = @intCast(lo1 + di);
+                }
+                try evalAdaptiveSuffix(tries, filters, cr, depth + 1, bindings, cursors, ctx, cb);
+            }
+        }
+        cursors[ai0] = saved0;
+        cursors[ai1] = saved1;
+        return;
+    }
+
+    var driver_idx: usize = 0;
+    var driver_len: usize = std.math.maxInt(usize);
+    var slices: [rel.max_arity][]const rel.Value = undefined;
+    var los: [rel.max_arity]u32 = undefined;
+    var saved: [rel.max_arity]u32 = undefined;
+    for (part, 0..) |ai, k| {
+        const ca = cr.atoms[ai];
+        const lv = ca.depth_to_level[depth];
+        const t = &tries[ca.trie_idx];
+        const pb = if (lv == 0) 0 else cursors[ai];
+        los[k] = t.offsets[lv][pb];
+        slices[k] = t.keys[lv][los[k]..t.offsets[lv][pb + 1]];
+        saved[k] = cursors[ai];
+        if (slices[k].len == 0) return;
+        if (slices[k].len < driver_len) {
+            driver_len = slices[k].len;
+            driver_idx = k;
+        }
+    }
+    for (slices[driver_idx], 0..) |val, di| {
+        var all_ok = true;
+        for (part, 0..) |ai, k| {
+            if (k == driver_idx) {
+                cursors[ai] = @intCast(los[k] + di);
+            } else {
+                const ca = cr.atoms[ai];
+                if (ca.depth_to_level[depth] == 0 and !filters[ca.trie_idx].mayContain(val)) {
+                    all_ok = false;
+                    break;
+                }
+                const pos = sortedFindSimd(slices[k], val) orelse {
+                    all_ok = false;
+                    break;
+                };
+                cursors[ai] = @intCast(los[k] + pos);
+            }
+        }
+        if (!all_ok) continue;
+        bindings[v] = val;
+        if (flts.len != 0 and !checkFilters(flts, bindings)) continue;
+        try evalAdaptiveSuffix(tries, filters, cr, depth + 1, bindings, cursors, ctx, cb);
+    }
+    for (part, 0..) |ai, k| cursors[ai] = saved[k];
+}
+
+/// Compiles a batch of relational rules using adaptive cardinality-guided variable
+/// ordering (`planQueryOrder`), persistent `SharedBatchCache` tries + `TrieProbeFilter`s,
+/// optional semi-naive clean-table rule skipping (`prev_table_versions`), and NEON SIMD
+/// pre-filtered inverted key->rule CSR dispatch across shared prefix groups!
+pub fn compileBatchAdaptive(
+    allocator: Allocator,
+    db: *const rel.Database,
+    rules: []const rel.RelationalRule,
+    cache: *SharedBatchCache,
+    prev_table_versions: ?[]const u64,
+    config: AdaptiveBatchConfig,
+) Allocator.Error!AdaptiveCompiledBatch {
+    try cache.syncTableVersions(db);
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const aa = arena.allocator();
+
+    var tries_list: std.ArrayList(rel.PackedTrie) = .empty;
+    var filters_list: std.ArrayList(TrieProbeFilter) = .empty;
+    var local_trie_map: std.AutoHashMapUnmanaged(semi_naive.TrieCacheKey, usize) = .empty;
+    var compiled_rules: std.ArrayList(AdaptiveRule) = .empty;
+    var stats = AdaptiveBatchStats{};
+
+    const hits_before = cache.hits;
+    const misses_before = cache.misses;
+
+    for (rules, 0..) |rule, r_idx| {
+        const q = rule.query;
+        if (q.atoms.len == 0) continue;
+
+        // Semi-naive clean-table skip: if ALL tables referenced by this rule kept their
+        // exact `.version` since the previous iteration, no new matches can arise!
+        if (config.semi_naive_table_skip) {
+            if (prev_table_versions) |prev_vers| {
+                var dirty = false;
+                for (q.atoms) |atom| {
+                    const ti = atom.table.index();
+                    if (ti >= prev_vers.len or db.getTable(atom.table).version != prev_vers[ti]) {
+                        dirty = true;
+                        break;
+                    }
+                }
+                if (!dirty) {
+                    for (q.not_in) |na| {
+                        const ti = na.table.index();
+                        if (ti >= prev_vers.len or db.getTable(na.table).version != prev_vers[ti]) {
+                            dirty = true;
+                            break;
+                        }
+                    }
+                }
+                if (!dirty) {
+                    stats.rules_skipped_clean += 1;
+                    continue;
+                }
+            }
+        }
+
+        // Fast empty-table skip before planning!
+        var any_empty = false;
+        for (q.atoms) |atom| {
+            if (db.getTable(atom.table).rowCount() == 0) {
+                any_empty = true;
+                break;
+            }
+        }
+        if (any_empty) continue;
+
+        // Adaptive cardinality-guided variable order (or static order when disabled).
+        var var_order: [rel.max_vars]u8 = .{0} ** rel.max_vars;
+        var var_rank: [rel.max_vars]u8 = .{255} ** rel.max_vars;
+        var num_vars: usize = 0;
+        var max_var_idx: usize = 0;
+
+        if (config.use_adaptive_order) {
+            const plan = planQueryOrder(db, q);
+            num_vars = plan.num_vars;
+            for (0..num_vars) |rk| {
+                const v = plan.var_order[rk];
+                var_order[rk] = v;
+                var_rank[v] = @intCast(rk);
+                if (@as(usize, v) + 1 > max_var_idx) max_var_idx = @as(usize, v) + 1;
+            }
+        } else {
+            var present: [rel.max_vars]bool = .{false} ** rel.max_vars;
+            for (q.atoms) |atom| {
+                for (atom.terms) |t| {
+                    switch (t) {
+                        .variable => |v| {
+                            if (!present[v]) {
+                                present[v] = true;
+                                var_rank[v] = @intCast(num_vars);
+                                var_order[num_vars] = v;
+                                num_vars += 1;
+                            }
+                            if (@as(usize, v) + 1 > max_var_idx) max_var_idx = @as(usize, v) + 1;
+                        },
+                        .constant => {},
+                    }
+                }
+            }
+        }
+        if (num_vars == 0) continue;
+
+        const c_atoms = try aa.alloc(CompiledAtom, q.atoms.len);
+        var depth_lists: [rel.max_vars]std.ArrayList(u16) = [_]std.ArrayList(u16){.empty} ** rel.max_vars;
+        var best_driver_ai: u16 = 0;
+        var best_driver_rows: usize = std.math.maxInt(usize);
+        var prefix_sig: ?PrefixSignature = null;
+        var prefix_vars: u8 = 0;
+
+        for (q.atoms, 0..) |atom, ai| {
+            const table = db.getTable(atom.table);
+            var const_cols: [rel.max_arity]u8 = undefined;
+            var const_vals: [rel.max_arity]rel.Value = undefined;
+            var n_const: usize = 0;
+
+            const VarCol = struct { rank: u8, col: u8 };
+            var av: [rel.max_arity]VarCol = undefined;
+            var n_av: usize = 0;
+            var same_pairs: [rel.max_arity][2]u8 = undefined;
+            var n_same: usize = 0;
+
+            for (atom.terms, 0..) |t, col| {
+                switch (t) {
+                    .constant => |c| {
+                        const_cols[n_const] = @intCast(col);
+                        const_vals[n_const] = c;
+                        n_const += 1;
+                    },
+                    .variable => |v| {
+                        const rk = var_rank[v];
+                        var dup = false;
+                        for (av[0..n_av]) |prev| {
+                            if (prev.rank == rk) {
+                                same_pairs[n_same] = .{ prev.col, @intCast(col) };
+                                n_same += 1;
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (!dup) {
+                            av[n_av] = .{ .rank = rk, .col = @intCast(col) };
+                            n_av += 1;
+                        }
+                    },
+                }
+            }
+            var ii: usize = 1;
+            while (ii < n_av) : (ii += 1) {
+                const key_vc = av[ii];
+                var jj = ii;
+                while (jj > 0 and av[jj - 1].rank > key_vc.rank) : (jj -= 1) {
+                    av[jj] = av[jj - 1];
+                }
+                av[jj] = key_vc;
+            }
+
+            var proj_cols: [rel.max_arity]u8 = undefined;
+            var ca = CompiledAtom{ .table = atom.table, .trie_idx = 0, .n_levels = @intCast(n_av) };
+            for (0..n_av) |k| {
+                proj_cols[k] = av[k].col;
+                ca.level_var_rank[k] = av[k].rank;
+                ca.depth_to_level[av[k].rank] = @intCast(k);
+                try depth_lists[av[k].rank].append(aa, @intCast(ai));
+            }
+
+            const tkey = computeAtomKey(
+                atom.table,
+                table.version,
+                proj_cols[0..n_av],
+                const_cols[0..n_const],
+                const_vals[0..n_const],
+                same_pairs[0..n_same],
+            );
+            const trie_idx = if (tkey != null and local_trie_map.get(tkey.?) != null) blk: {
+                stats.shared_trie_reuses += 1;
+                break :blk local_trie_map.get(tkey.?).?;
+            } else blk: {
+                const cached = try cache.getOrBuild(
+                    db,
+                    atom.table,
+                    proj_cols[0..n_av],
+                    const_cols[0..n_const],
+                    const_vals[0..n_const],
+                    same_pairs[0..n_same],
+                );
+                const idx = tries_list.items.len;
+                try tries_list.append(aa, cached.trie);
+                try filters_list.append(aa, cached.filter);
+                if (tkey) |tk| try local_trie_map.put(aa, tk, idx);
+                break :blk idx;
+            };
+
+            ca.trie_idx = trie_idx;
+            c_atoms[ai] = ca;
+            if (tries_list.items[trie_idx].is_empty) {
+                any_empty = true;
+                break;
+            }
+
+            // Pick the tightest driver atom covering rank 0 (or ranks 0..1) for prefix fusion!
+            if (n_av >= 1 and n_av <= 2 and n_same == 0 and av[0].rank == 0 and (n_av == 1 or av[1].rank == 1)) {
+                const root_keys = tries_list.items[trie_idx].offsets[0][1] - tries_list.items[trie_idx].offsets[0][0];
+                if (root_keys < best_driver_rows) {
+                    best_driver_rows = root_keys;
+                    best_driver_ai = @intCast(ai);
+                    var ch: u64 = 0xcbf29ce484222325;
+                    for (0..n_const) |ci| {
+                        ch ^= const_cols[ci];
+                        ch *%= 0x100000001b3;
+                        ch ^= const_vals[ci];
+                        ch *%= 0x100000001b3;
+                    }
+                    prefix_sig = .{
+                        .table = @intFromEnum(atom.table),
+                        .col0 = proj_cols[0],
+                        .col1 = if (n_av == 2) proj_cols[1] else 255,
+                        .arity_vars = @intCast(n_av),
+                        .const_hash = ch,
+                    };
+                    prefix_vars = @intCast(n_av);
+                }
+            }
+        }
+        if (any_empty) continue;
+
+        // Compile optional stratified `not_in` anti-join atoms using the SAME shared trie cache!
+        const c_negs = try aa.alloc(CompiledNegAtom, q.not_in.len);
+        var impossible_neg = false;
+        for (q.not_in, 0..) |na, ni| {
+            const table = db.getTable(na.table);
+            var const_cols: [rel.max_arity]u8 = undefined;
+            var const_vals: [rel.max_arity]rel.Value = undefined;
+            var n_const: usize = 0;
+            var proj_cols: [rel.max_arity]u8 = undefined;
+            var level_vars: [rel.max_arity]u8 = .{0} ** rel.max_arity;
+            var n_av: usize = 0;
+            var same_pairs: [rel.max_arity][2]u8 = undefined;
+            var n_same: usize = 0;
+
+            for (na.terms, 0..) |t, col| {
+                switch (t) {
+                    .constant => |c| {
+                        const_cols[n_const] = @intCast(col);
+                        const_vals[n_const] = c;
+                        n_const += 1;
+                    },
+                    .variable => |v| {
+                        var dup = false;
+                        for (0..n_av) |pk| {
+                            if (level_vars[pk] == v) {
+                                same_pairs[n_same] = .{ proj_cols[pk], @intCast(col) };
+                                n_same += 1;
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (!dup) {
+                            proj_cols[n_av] = @intCast(col);
+                            level_vars[n_av] = v;
+                            n_av += 1;
+                        }
+                    },
+                }
+            }
+            const tkey = computeAtomKey(
+                na.table,
+                table.version,
+                proj_cols[0..n_av],
+                const_cols[0..n_const],
+                const_vals[0..n_const],
+                same_pairs[0..n_same],
+            );
+            const trie_idx = if (tkey != null and local_trie_map.get(tkey.?) != null) blk: {
+                stats.shared_trie_reuses += 1;
+                break :blk local_trie_map.get(tkey.?).?;
+            } else blk: {
+                const cached = try cache.getOrBuild(
+                    db,
+                    na.table,
+                    proj_cols[0..n_av],
+                    const_cols[0..n_const],
+                    const_vals[0..n_const],
+                    same_pairs[0..n_same],
+                );
+                const idx = tries_list.items.len;
+                try tries_list.append(aa, cached.trie);
+                try filters_list.append(aa, cached.filter);
+                if (tkey) |tk| try local_trie_map.put(aa, tk, idx);
+                break :blk idx;
+            };
+            const ground_nonempty = (n_av == 0 and !tries_list.items[trie_idx].is_empty);
+            if (ground_nonempty) {
+                impossible_neg = true;
+                break;
+            }
+            c_negs[ni] = .{
+                .trie_idx = trie_idx,
+                .level_vars = level_vars,
+                .n_levels = @intCast(n_av),
+                .ground_nonempty = ground_nonempty,
+            };
+        }
+        if (impossible_neg) continue;
+
+        if (prefix_sig != null) {
+            for (q.filters) |f| {
+                const fd = @max(var_rank[f.lhs_var], var_rank[f.rhs_var]);
+                if (fd < prefix_vars) {
+                    prefix_sig = null;
+                    prefix_vars = 0;
+                    break;
+                }
+            }
+        }
+
+        var cr = AdaptiveRule{
+            .rule_idx = r_idx,
+            .rule = rule,
+            .num_vars = num_vars,
+            .max_var_idx = max_var_idx,
+            .var_order = var_order,
+            .var_rank = var_rank,
+            .atoms = c_atoms,
+            .neg_atoms = c_negs,
+            .driver_ai = best_driver_ai,
+            .prefix_sig = prefix_sig,
+            .shared_prefix_vars = prefix_vars,
+        };
+        for (0..num_vars) |d| cr.atoms_at_depth[d] = depth_lists[d].items;
+        var filter_lists: [rel.max_vars]std.ArrayList(rel.Filter) = [_]std.ArrayList(rel.Filter){.empty} ** rel.max_vars;
+        for (q.filters) |f| {
+            const fd = @max(var_rank[f.lhs_var], var_rank[f.rhs_var]);
+            if (fd < num_vars) try filter_lists[fd].append(aa, f);
+        }
+        for (0..num_vars) |d| cr.filters_at_depth[d] = filter_lists[d].items;
+
+        try compiled_rules.append(aa, cr);
+        stats.rules_compiled += 1;
+    }
+
+    stats.cache_trie_hits = cache.hits - hits_before;
+    stats.unique_tries_built = cache.misses - misses_before;
+
+    // Group rules with matching adaptive prefix signatures & build NEON SIMD inverted CSR dispatch!
+    const assigned = try aa.alloc(bool, compiled_rules.items.len);
+    @memset(assigned, false);
+    var groups_list: std.ArrayList(PrefixGroupV2) = .empty;
+    var standalone_list: std.ArrayList(usize) = .empty;
+
+    const SecIntersect = struct {
+        matches: []PairMatch,
+    };
+
+    for (compiled_rules.items, 0..) |cr, i| {
+        if (assigned[i]) continue;
+        if (cr.prefix_sig) |sig| {
+            var members: std.ArrayList(u32) = .empty;
+            try members.append(aa, @intCast(i));
+            for (compiled_rules.items[i + 1 ..], i + 1..) |other, j| {
+                if (!assigned[j] and other.prefix_sig != null and sig.eql(other.prefix_sig.?)) {
+                    try members.append(aa, @intCast(j));
+                }
+            }
+            if (members.items.len >= 2) {
+                for (members.items) |m| assigned[m] = true;
+                const shared_trie_idx = cr.atoms[cr.driver_ai].trie_idx;
+                const p_trie = &tries_list.items[shared_trie_idx];
+                const lo0 = p_trie.offsets[0][0];
+                const hi0 = p_trie.offsets[0][1];
+                const p_keys = p_trie.keys[0][lo0..hi0];
+
+                var always_list: std.ArrayList(u32) = .empty;
+                var b0_offsets = try aa.alloc(u32, p_keys.len + 1);
+                @memset(b0_offsets, 0);
+                var b0_dispatch: []DispatchEntry = &.{};
+
+                if (config.use_simd_prefix_dispatch and p_keys.len > 0) {
+                    const RuleSec = struct { rule_local_idx: u32, sec_ai: u16, sec_trie_idx: usize };
+                    var sec_rules: std.ArrayList(RuleSec) = .empty;
+                    var sec_cache: std.AutoHashMapUnmanaged(usize, SecIntersect) = .empty;
+
+                    for (members.items) |ri| {
+                        const mr = &compiled_rules.items[ri];
+                        // Pick the smallest secondary atom whose level-0 variable is rank 0 (`k0`).
+                        var best_ai: ?u16 = null;
+                        var best_cnt: usize = std.math.maxInt(usize);
+                        for (mr.atoms, 0..) |ca, ai| {
+                            if (ai == mr.driver_ai) continue;
+                            if (ca.n_levels > 0 and ca.level_var_rank[0] == 0) {
+                                const cnt = filters_list.items[ca.trie_idx].key_count;
+                                if (cnt < best_cnt) {
+                                    best_cnt = cnt;
+                                    best_ai = @intCast(ai);
+                                }
+                            }
+                        }
+                        if (best_ai) |sai| {
+                            const st_idx = mr.atoms[sai].trie_idx;
+                            try sec_rules.append(aa, .{ .rule_local_idx = ri, .sec_ai = sai, .sec_trie_idx = st_idx });
+                            if (!sec_cache.contains(st_idx)) {
+                                const st = &tries_list.items[st_idx];
+                                const slo = st.offsets[0][0];
+                                const shi = st.offsets[0][1];
+                                const s_keys = st.keys[0][slo..shi];
+                                const cap = @min(p_keys.len, s_keys.len);
+                                const buf = try aa.alloc(PairMatch, cap);
+                                var pa: usize = 0;
+                                var pb: usize = 0;
+                                var n_hit: usize = 0;
+                                while (pa < p_keys.len and pb < s_keys.len and n_hit < cap) {
+                                    n_hit += intersectPairSimd(p_keys, s_keys, buf[n_hit..], &pa, &pb);
+                                }
+                                stats.simd_pre_intersections += 1;
+                                try sec_cache.put(aa, st_idx, .{ .matches = buf[0..n_hit] });
+                            }
+                        } else {
+                            try always_list.append(aa, ri);
+                        }
+                    }
+
+                    // Pass 1: count surviving rule dispatches per `b0` slot!
+                    var total_disp: usize = 0;
+                    for (sec_rules.items) |sr| {
+                        const hits = sec_cache.get(sr.sec_trie_idx).?.matches;
+                        for (hits) |pm| {
+                            b0_offsets[pm.idx0] += 1;
+                        }
+                        total_disp += hits.len;
+                    }
+                    // Prefix sum into `b0_offsets` and fill `b0_dispatch`.
+                    var acc: u32 = 0;
+                    for (0..p_keys.len) |bi| {
+                        const c = b0_offsets[bi];
+                        b0_offsets[bi] = acc;
+                        acc += c;
+                    }
+                    b0_offsets[p_keys.len] = acc;
+                    b0_dispatch = try aa.alloc(DispatchEntry, total_disp);
+                    const curs = try aa.dupe(u32, b0_offsets[0..p_keys.len]);
+                    for (sec_rules.items) |sr| {
+                        const hits = sec_cache.get(sr.sec_trie_idx).?.matches;
+                        const slo = tries_list.items[sr.sec_trie_idx].offsets[0][0];
+                        for (hits) |pm| {
+                            const pos = curs[pm.idx0];
+                            curs[pm.idx0] = pos + 1;
+                            b0_dispatch[pos] = .{
+                                .rule_local_idx = sr.rule_local_idx,
+                                .sec_atom_idx = sr.sec_ai,
+                                .sec_cursor = slo + pm.idx1,
+                            };
+                        }
+                    }
+                    stats.simd_dispatched_pairs += total_disp;
+                } else {
+                    try always_list.appendSlice(aa, members.items);
+                }
+
+                try groups_list.append(aa, .{
+                    .sig = sig,
+                    .shared_trie_idx = shared_trie_idx,
+                    .always_rules = always_list.items,
+                    .b0_offsets = b0_offsets,
+                    .b0_dispatch = b0_dispatch,
+                    .total_rules = members.items.len,
+                });
+                stats.prefix_groups += 1;
+                stats.fused_prefix_rules += members.items.len;
+                continue;
+            }
+        }
+        assigned[i] = true;
+        try standalone_list.append(aa, i);
+    }
+
+    return .{
+        .arena = arena,
+        .tries = tries_list.items,
+        .filters = filters_list.items,
+        .rules = compiled_rules.items,
+        .prefix_groups = groups_list.items,
+        .standalone_rules = standalone_list.items,
+        .stats = stats,
+    };
+}
+
+inline fn dispatchPrefixRule1(
+    batch: *const AdaptiveCompiledBatch,
+    ri: u32,
+    k0: rel.Value,
+    b0: u32,
+    pre_sec_ai: ?u16,
+    pre_sec_cursor: u32,
+    ctx: *anyopaque,
+    cb: BatchMatchCallback,
+) Allocator.Error!void {
+    const cr = &batch.rules[ri];
+    var bindings: [rel.max_vars]rel.Value = .{0} ** rel.max_vars;
+    var cursors: [rel.max_arity]u32 = .{0} ** rel.max_arity;
+    bindings[cr.var_order[0]] = k0;
+    cursors[cr.driver_ai] = b0;
+    if (!syncAdaptivePrefixCursors(batch.tries, batch.filters, cr, 1, pre_sec_ai, pre_sec_cursor, &bindings, &cursors)) return;
+    try evalAdaptiveSuffix(batch.tries, batch.filters, cr, 1, &bindings, &cursors, ctx, cb);
+}
+
+inline fn dispatchPrefixRule2(
+    batch: *const AdaptiveCompiledBatch,
+    trie: *const rel.PackedTrie,
+    ri: u32,
+    k0: rel.Value,
+    b0: u32,
+    pre_sec_ai: ?u16,
+    pre_sec_cursor: u32,
+    ctx: *anyopaque,
+    cb: BatchMatchCallback,
+) Allocator.Error!void {
+    const cr = &batch.rules[ri];
+    const lo1 = trie.offsets[1][b0];
+    const hi1 = trie.offsets[1][b0 + 1];
+    for (trie.keys[1][lo1..hi1], lo1..) |k1, b1| {
+        var bindings: [rel.max_vars]rel.Value = .{0} ** rel.max_vars;
+        var cursors: [rel.max_arity]u32 = .{0} ** rel.max_arity;
+        bindings[cr.var_order[0]] = k0;
+        bindings[cr.var_order[1]] = k1;
+        cursors[cr.driver_ai] = @intCast(b1);
+        if (!syncAdaptivePrefixCursors(batch.tries, batch.filters, cr, 2, pre_sec_ai, pre_sec_cursor, &bindings, &cursors)) continue;
+        try evalAdaptiveSuffix(batch.tries, batch.filters, cr, 2, &bindings, &cursors, ctx, cb);
+    }
+}
+
+/// Executes an `AdaptiveCompiledBatch` serially, dispatching each prefix root key `b0`
+/// directly to ONLY the sibling rules that survived NEON SIMD pre-intersection!
+pub fn executeBatchAdaptive(
+    batch: *const AdaptiveCompiledBatch,
+    ctx: *anyopaque,
+    cb: BatchMatchCallback,
+) Allocator.Error!void {
+    for (batch.prefix_groups) |*grp| {
+        const trie = &batch.tries[grp.shared_trie_idx];
+        const lo0 = trie.offsets[0][0];
+        const hi0 = trie.offsets[0][1];
+        const keys0 = trie.keys[0][lo0..hi0];
+        const is_arity1 = grp.sig.arity_vars == 1;
+
+        for (keys0, 0..) |k0, off| {
+            const b0: u32 = lo0 + @as(u32, @intCast(off));
+            for (grp.always_rules) |ri| {
+                if (is_arity1) {
+                    try dispatchPrefixRule1(batch, ri, k0, b0, null, 0, ctx, cb);
+                } else {
+                    try dispatchPrefixRule2(batch, trie, ri, k0, b0, null, 0, ctx, cb);
+                }
+            }
+            const d_lo = grp.b0_offsets[off];
+            const d_hi = grp.b0_offsets[off + 1];
+            for (grp.b0_dispatch[d_lo..d_hi]) |de| {
+                if (is_arity1) {
+                    try dispatchPrefixRule1(batch, de.rule_local_idx, k0, b0, de.sec_atom_idx, de.sec_cursor, ctx, cb);
+                } else {
+                    try dispatchPrefixRule2(batch, trie, de.rule_local_idx, k0, b0, de.sec_atom_idx, de.sec_cursor, ctx, cb);
+                }
+            }
+        }
+    }
+
+    for (batch.standalone_rules) |ri| {
+        const cr = &batch.rules[ri];
+        var bindings: [rel.max_vars]rel.Value = .{0} ** rel.max_vars;
+        var cursors: [rel.max_arity]u32 = .{0} ** rel.max_arity;
+        try evalAdaptiveSuffix(batch.tries, batch.filters, cr, 0, &bindings, &cursors, ctx, cb);
+    }
+}
+
+/// Deterministic multi-core execution of an `AdaptiveCompiledBatch` (`1T == 4T == 8T`).
+pub fn executeBatchAdaptiveParallel(
+    allocator: Allocator,
+    batch: *const AdaptiveCompiledBatch,
+    pool: ?*parallel_mod.ParallelPool,
+    ctx: *anyopaque,
+    cb: BatchMatchCallback,
+) Allocator.Error!void {
+    const p = pool orelse return executeBatchAdaptive(batch, ctx, cb);
+    if (p.num_workers <= 1) return executeBatchAdaptive(batch, ctx, cb);
+
+    const MatchHeader = struct { rule_idx: u16, len: u16 };
+    const WorkerBuf = struct {
+        allocator: Allocator,
+        headers: std.ArrayList(MatchHeader) = .empty,
+        vals: std.ArrayList(rel.Value) = .empty,
+        err: ?Allocator.Error = null,
+        fn appendCb(raw: *anyopaque, rule_idx: usize, bindings: []const rel.Value) Allocator.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.headers.append(self.allocator, .{
+                .rule_idx = @intCast(rule_idx),
+                .len = @intCast(bindings.len),
+            });
+            try self.vals.appendSlice(self.allocator, bindings);
+        }
+    };
+
+    const nw = p.num_workers;
+    const bufs = try allocator.alloc(WorkerBuf, nw);
+    defer {
+        for (bufs) |*b| {
+            b.headers.deinit(allocator);
+            b.vals.deinit(allocator);
+        }
+        allocator.free(bufs);
+    }
+    for (bufs) |*b| b.* = .{ .allocator = allocator };
+
+    for (batch.prefix_groups) |*grp| {
+        const trie = &batch.tries[grp.shared_trie_idx];
+        const lo0 = trie.offsets[0][0];
+        const hi0 = trie.offsets[0][1];
+        const total = hi0 - lo0;
+        if (total == 0) continue;
+        for (bufs) |*b| {
+            b.headers.clearRetainingCapacity();
+            b.vals.clearRetainingCapacity();
+            b.err = null;
+        }
+        const Task = struct {
+            batch: *const AdaptiveCompiledBatch,
+            grp: *const PrefixGroupV2,
+            bufs: []WorkerBuf,
+            lo0: u32,
+            total: u32,
+            nw: usize,
+            fn run(raw: *anyopaque, tid: usize, _: usize) void {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                const chunk = (self.total + self.nw - 1) / self.nw;
+                const start = @min(self.total, tid * chunk);
+                const end = @min(self.total, start + chunk);
+                if (start >= end) return;
+                const t = &self.batch.tries[self.grp.shared_trie_idx];
+                const is_arity1 = self.grp.sig.arity_vars == 1;
+                const b = &self.bufs[tid];
+                for (start..end) |off| {
+                    const b0: u32 = self.lo0 + @as(u32, @intCast(off));
+                    const k0 = t.keys[0][b0];
+                    for (self.grp.always_rules) |ri| {
+                        const r = if (is_arity1)
+                            dispatchPrefixRule1(self.batch, ri, k0, b0, null, 0, b, WorkerBuf.appendCb)
+                        else
+                            dispatchPrefixRule2(self.batch, t, ri, k0, b0, null, 0, b, WorkerBuf.appendCb);
+                        r catch |e| {
+                            b.err = e;
+                            return;
+                        };
+                    }
+                    const d_lo = self.grp.b0_offsets[off];
+                    const d_hi = self.grp.b0_offsets[off + 1];
+                    for (self.grp.b0_dispatch[d_lo..d_hi]) |de| {
+                        const r = if (is_arity1)
+                            dispatchPrefixRule1(self.batch, de.rule_local_idx, k0, b0, de.sec_atom_idx, de.sec_cursor, b, WorkerBuf.appendCb)
+                        else
+                            dispatchPrefixRule2(self.batch, t, de.rule_local_idx, k0, b0, de.sec_atom_idx, de.sec_cursor, b, WorkerBuf.appendCb);
+                        r catch |e| {
+                            b.err = e;
+                            return;
+                        };
+                    }
+                }
+            }
+        };
+        var task = Task{ .batch = batch, .grp = grp, .bufs = bufs, .lo0 = lo0, .total = total, .nw = nw };
+        p.dispatch(&task, Task.run);
+        for (bufs) |*b| {
+            if (b.err) |e| return e;
+            var off: usize = 0;
+            for (b.headers.items) |h| {
+                const next = off + h.len;
+                try cb(ctx, h.rule_idx, b.vals.items[off..next]);
+                off = next;
+            }
+        }
+    }
+
+    for (batch.standalone_rules) |ri| {
+        const cr = &batch.rules[ri];
+        var bindings: [rel.max_vars]rel.Value = .{0} ** rel.max_vars;
+        var cursors: [rel.max_arity]u32 = .{0} ** rel.max_arity;
+        try evalAdaptiveSuffix(batch.tries, batch.filters, cr, 0, &bindings, &cursors, ctx, cb);
+    }
+}
+
+/// Runs a batch of relational rules (including `not_in` anti-joins, semilattice merges,
+/// and proof-producing rule-indexed unions!) to fixpoint using `SharedBatchCache` +
+/// `compileBatchAdaptive` + NEON SIMD pre-filtered prefix dispatch.
+pub fn runRulesBatchAdaptive(
+    db: *rel.Database,
+    rules: []const rel.RelationalRule,
+    config: AdaptiveBatchConfig,
+) Allocator.Error!AdaptiveBatchStats {
+    var total = AdaptiveBatchStats{};
+    _ = try db.rebuild();
+    if (db.epoch == 0) try db.advanceEpoch();
+
+    var cache = SharedBatchCache.init(db.allocator);
+    defer cache.deinit();
+
+    var prev_vers: std.ArrayList(u64) = .empty;
+    defer prev_vers.deinit(db.allocator);
+
+    const StagedInsert = struct { table: rel.TableId, arity: u8, vals: [rel.max_arity]rel.Value };
+    const StagedUnion = struct { a: rel.Value, b: rel.Value, rule_idx: usize };
+    const StagedKeyOp = struct { table: rel.TableId, arity: u8, vals: [rel.max_arity]rel.Value, is_delete: bool };
+    const Stage = struct {
+        db: *rel.Database,
+        rules: []const rel.RelationalRule,
+        inserts: std.ArrayList(StagedInsert) = .empty,
+        unions: std.ArrayList(StagedUnion) = .empty,
+        key_ops: std.ArrayList(StagedKeyOp) = .empty,
+        matches: usize = 0,
+        fn evalArg(db_: *rel.Database, arg: rel.ActionTerm, bindings: []const rel.Value) Allocator.Error!rel.Value {
+            return switch (arg) {
+                .variable => |v| bindings[v],
+                .constant => |c| c,
+                .add_vars => |vs| bindings[vs[0]] +| bindings[vs[1]],
+                .add_var_const => |vc| bindings[vc.variable] +| vc.delta,
+                .min_vars => |vs| @min(bindings[vs[0]], bindings[vs[1]]),
+                .max_vars => |vs| @max(bindings[vs[0]], bindings[vs[1]]),
+                .bit_or_vars => |vs| bindings[vs[0]] | bindings[vs[1]],
+                .bit_and_vars => |vs| bindings[vs[0]] & bindings[vs[1]],
+                .interval_join_vars => |vs| rel.intervalJoin(bindings[vs[0]], bindings[vs[1]]),
+                .interval_meet_vars => |vs| rel.intervalMeet(bindings[vs[0]], bindings[vs[1]]),
+                .interval_add_vars => |vs| rel.intervalAdd(bindings[vs[0]], bindings[vs[1]]),
+                .fresh_id => try db_.makeId(),
+            };
+        }
+        fn onMatch(raw: *anyopaque, rule_idx: usize, bindings: []const rel.Value) Allocator.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.matches += 1;
+            for (self.rules[rule_idx].actions) |act| {
+                switch (act) {
+                    .insert => |ins| {
+                        var row: [rel.max_arity]rel.Value = .{0} ** rel.max_arity;
+                        for (ins.args, 0..) |arg, idx| row[idx] = try evalArg(self.db, arg, bindings);
+                        try self.inserts.append(self.db.allocator, .{
+                            .table = ins.table,
+                            .arity = @intCast(ins.args.len),
+                            .vals = row,
+                        });
+                    },
+                    .union_vars => |uv| {
+                        try self.unions.append(self.db.allocator, .{
+                            .a = bindings[uv[0]],
+                            .b = bindings[uv[1]],
+                            .rule_idx = rule_idx,
+                        });
+                    },
+                    .delete => |del| {
+                        var row: [rel.max_arity]rel.Value = .{0} ** rel.max_arity;
+                        for (del.keys, 0..) |arg, idx| row[idx] = try evalArg(self.db, arg, bindings);
+                        try self.key_ops.append(self.db.allocator, .{
+                            .table = del.table,
+                            .arity = @intCast(del.keys.len),
+                            .vals = row,
+                            .is_delete = true,
+                        });
+                    },
+                    .subsume => |sub| {
+                        var row: [rel.max_arity]rel.Value = .{0} ** rel.max_arity;
+                        for (sub.keys, 0..) |arg, idx| row[idx] = try evalArg(self.db, arg, bindings);
+                        try self.key_ops.append(self.db.allocator, .{
+                            .table = sub.table,
+                            .arity = @intCast(sub.keys.len),
+                            .vals = row,
+                            .is_delete = false,
+                        });
+                    },
+                    .custom => {},
+                }
+            }
+        }
+    };
+
+    var stage = Stage{ .db = db, .rules = rules };
+    defer stage.inserts.deinit(db.allocator);
+    defer stage.unions.deinit(db.allocator);
+    defer stage.key_ops.deinit(db.allocator);
+
+    for (0..config.max_iters) |iter| {
+        stage.inserts.clearRetainingCapacity();
+        stage.unions.clearRetainingCapacity();
+        stage.key_ops.clearRetainingCapacity();
+        stage.matches = 0;
+
+        const prev_slice: ?[]const u64 = if (iter == 0) null else prev_vers.items;
+        var batch = try compileBatchAdaptive(db.allocator, db, rules, &cache, prev_slice, config);
+        defer batch.deinit();
+
+        // Snapshot current table versions BEFORE applying this epoch's actions so next
+        // epoch knows exactly which tables actually changed!
+        try prev_vers.resize(db.allocator, db.tables.items.len);
+        for (db.tables.items, 0..) |*t, ti| prev_vers.items[ti] = t.version;
+
+        total.rules_compiled += batch.stats.rules_compiled;
+        total.rules_skipped_clean += batch.stats.rules_skipped_clean;
+        total.unique_tries_built += batch.stats.unique_tries_built;
+        total.cache_trie_hits += batch.stats.cache_trie_hits;
+        total.shared_trie_reuses += batch.stats.shared_trie_reuses;
+        total.prefix_groups = batch.stats.prefix_groups;
+        total.fused_prefix_rules = batch.stats.fused_prefix_rules;
+        total.simd_pre_intersections += batch.stats.simd_pre_intersections;
+        total.simd_dispatched_pairs += batch.stats.simd_dispatched_pairs;
+
+        try executeBatchAdaptiveParallel(db.allocator, &batch, config.pool, &stage, Stage.onMatch);
+        total.total_matches += stage.matches;
+
+        var mutated = false;
+        const record_proofs = db.proofsEnabled();
+        for (stage.unions.items) |u| {
+            const did = if (record_proofs)
+                try db.unionWithRule(u.a, u.b, rules[u.rule_idx].name)
+            else
+                try db.union_(u.a, u.b);
+            if (did) mutated = true;
+        }
+        for (stage.inserts.items) |ins| {
+            if (try db.insert(ins.table, ins.vals[0..ins.arity])) mutated = true;
+        }
+        for (stage.key_ops.items) |ko| {
+            const did = if (ko.is_delete)
+                db.deleteKey(ko.table, ko.vals[0..ko.arity])
+            else
+                try db.subsumeKey(ko.table, ko.vals[0..ko.arity]);
+            if (did) mutated = true;
+        }
+        if (try db.rebuild()) mutated = true;
+        try db.advanceEpoch();
+
+        total.iterations = iter + 1;
+        if (!mutated) {
+            total.saturated = true;
+            break;
+        }
+    }
+    return total;
+}

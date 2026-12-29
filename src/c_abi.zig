@@ -29,6 +29,8 @@ const proof_verifier_mod = @import("proof_verifier.zig");
 const rel_mod = @import("relational.zig");
 const rel_ext_mod = @import("relational_extract.zig");
 const pareto_mod = @import("extract_pareto.zig");
+const hw_sched_mod = @import("extract_schedule.zig");
+const free_join_mod = @import("free_join.zig");
 const optimal_mod = @import("optimal_extract.zig");
 const stream_mod = @import("stream_extract.zig");
 const parallel_mod = @import("parallel.zig");
@@ -2459,5 +2461,412 @@ pub export fn egraph_rel_export_proof(
     };
     ob.* = if (bytes.len > 0) bytes.ptr else null;
     ol.* = bytes.len;
+    return EGRAPH_OK;
+}
+
+// ============================================================================
+// G22 (`v1.6.0`): Hardware Multi-Stream/Register Schedule ABI, Adaptive Batch
+//                 Free-Join ABI, and Cross-Boundary EGraph <-> Database Sync
+// ============================================================================
+
+pub const EGraphHwScheduleConfig = extern struct {
+    num_streams: usize = 2,
+    memory_budget: u64 = std.math.maxInt(u64),
+    register_budget: u32 = std.math.maxInt(u32),
+    max_live_values: u32 = std.math.maxInt(u32),
+    allow_in_place: c_int = 1,
+    max_states: usize = 250_000,
+    max_choice_branches: usize = 100_000,
+    max_vertices: usize = 4096,
+};
+
+pub const EGraphHwScheduleResult = extern struct {
+    nodes: ?[*]EGraphNode = null,
+    num_nodes: usize = 0,
+    roots: ?[*]u32 = null,
+    num_roots: usize = 0,
+    schedule: ?[*]u32 = null,
+    starts: ?[*]f64 = null,
+    finishes: ?[*]f64 = null,
+    streams: ?[*]u8 = null,
+    alias_inputs: ?[*]i32 = null,
+    makespan: f64 = 0.0,
+    cost: f64 = 0.0,
+    peak_bytes: u64 = 0,
+    peak_regs: u32 = 0,
+    peak_live_values: u32 = 0,
+    treewidth: usize = 0,
+    search_states: usize = 0,
+    choice_branches: usize = 0,
+    is_exact: c_int = 0,
+};
+
+const HwTableCost = struct {
+    costs: []const f64,
+    outputs: []const u64,
+    scratches: []const u64,
+    out_regs: []const u32,
+    scr_regs: []const u32,
+    stream_masks: []const u8,
+    aliases: []const i32,
+    all_mask: u8,
+
+    pub fn nodeCost(self: *const @This(), n: *const DynNode) f64 {
+        return if (n.op < self.costs.len) self.costs[n.op] else 1.0;
+    }
+    pub fn outputBytes(self: *const @This(), n: *const DynNode) u64 {
+        return if (n.op < self.outputs.len) self.outputs[n.op] else 0;
+    }
+    pub fn scratchBytes(self: *const @This(), n: *const DynNode) u64 {
+        return if (n.op < self.scratches.len) self.scratches[n.op] else 0;
+    }
+    pub fn outputRegs(self: *const @This(), n: *const DynNode) u32 {
+        return if (n.op < self.out_regs.len) self.out_regs[n.op] else 0;
+    }
+    pub fn scratchRegs(self: *const @This(), n: *const DynNode) u32 {
+        return if (n.op < self.scr_regs.len) self.scr_regs[n.op] else 0;
+    }
+    pub fn streamMask(self: *const @This(), n: *const DynNode) u8 {
+        if (n.op < self.stream_masks.len and self.stream_masks[n.op] != 0) return self.stream_masks[n.op];
+        return self.all_mask;
+    }
+    pub fn aliasInput(self: *const @This(), n: *const DynNode) ?u32 {
+        if (n.op < self.aliases.len and self.aliases[n.op] >= 0) return @intCast(self.aliases[n.op]);
+        return null;
+    }
+};
+
+pub fn freeHwScheduleResultWithAllocator(allocator: Allocator, r: *EGraphHwScheduleResult) void {
+    if (r.nodes) |p| if (r.num_nodes > 0) allocator.free(p[0..r.num_nodes]);
+    if (r.roots) |p| if (r.num_roots > 0) allocator.free(p[0..r.num_roots]);
+    if (r.schedule) |p| if (r.num_nodes > 0) allocator.free(p[0..r.num_nodes]);
+    if (r.starts) |p| if (r.num_nodes > 0) allocator.free(p[0..r.num_nodes]);
+    if (r.finishes) |p| if (r.num_nodes > 0) allocator.free(p[0..r.num_nodes]);
+    if (r.streams) |p| if (r.num_nodes > 0) allocator.free(p[0..r.num_nodes]);
+    if (r.alias_inputs) |p| if (r.num_nodes > 0) allocator.free(p[0..r.num_nodes]);
+    r.* = .{};
+}
+
+pub fn extractHwScheduleWithAllocator(
+    allocator: Allocator,
+    h: *const EGraphHandle,
+    roots: []const u32,
+    op_costs: []const f64,
+    op_output_bytes: []const u64,
+    op_scratch_bytes: []const u64,
+    op_output_regs: []const u32,
+    op_scratch_regs: []const u32,
+    op_stream_masks: []const u8,
+    op_alias_inputs: []const i32,
+    config: EGraphHwScheduleConfig,
+) !EGraphHwScheduleResult {
+    if (roots.len == 0 or config.num_streams == 0 or config.num_streams > 8) return error.InvalidArgs;
+    if (op_costs.len != op_output_bytes.len) return error.InvalidArgs;
+    if (op_scratch_bytes.len != 0 and op_scratch_bytes.len != op_costs.len) return error.InvalidArgs;
+    if (op_output_regs.len != 0 and op_output_regs.len != op_costs.len) return error.InvalidArgs;
+    if (op_scratch_regs.len != 0 and op_scratch_regs.len != op_costs.len) return error.InvalidArgs;
+    if (op_stream_masks.len != 0 and op_stream_masks.len != op_costs.len) return error.InvalidArgs;
+    if (op_alias_inputs.len != 0 and op_alias_inputs.len != op_costs.len) return error.InvalidArgs;
+    for (op_costs) |c| if (!std.math.isFinite(c) or c < 0) return error.InvalidArgs;
+    for (op_alias_inputs) |a| if (a < -1 or a >= @as(i32, DynNode.max_arity)) return error.InvalidArgs;
+
+    const id_roots = try allocator.alloc(Id, roots.len);
+    defer allocator.free(id_roots);
+    for (roots, 0..) |r, i| {
+        if (r >= h.egraph.slab_len) return error.InvalidArgs;
+        id_roots[i] = @enumFromInt(r);
+    }
+
+    const cf = HwTableCost{
+        .costs = op_costs,
+        .outputs = op_output_bytes,
+        .scratches = op_scratch_bytes,
+        .out_regs = op_output_regs,
+        .scr_regs = op_scratch_regs,
+        .stream_masks = op_stream_masks,
+        .aliases = op_alias_inputs,
+        .all_mask = @intCast((@as(u16, 1) << @as(u4, @intCast(config.num_streams))) - 1),
+    };
+    var res = try hw_sched_mod.extractHardwareScheduleOptimal(
+        DynNode,
+        NoAnalysis,
+        HwTableCost,
+        allocator,
+        &h.egraph,
+        &cf,
+        id_roots,
+        .{
+            .num_streams = config.num_streams,
+            .memory_budget = config.memory_budget,
+            .register_budget = config.register_budget,
+            .max_live_values = config.max_live_values,
+            .allow_in_place = config.allow_in_place != 0,
+            .max_states = config.max_states,
+            .max_choice_branches = config.max_choice_branches,
+            .max_vertices = config.max_vertices,
+        },
+    );
+    defer res.deinit(allocator);
+
+    const n = res.dag.nodes.items.len;
+    const packed_dag = try packDagNodesAndRoots(allocator, &res.dag);
+    errdefer {
+        if (packed_dag.nodes) |p| if (packed_dag.num_nodes > 0) allocator.free(p[0..packed_dag.num_nodes]);
+        if (packed_dag.roots) |p| if (packed_dag.num_roots > 0) allocator.free(p[0..packed_dag.num_roots]);
+    }
+    const sched: []u32 = if (n > 0) try allocator.alloc(u32, n) else &.{};
+    errdefer if (n > 0) allocator.free(sched);
+    for (res.schedule, 0..) |sid, i| sched[i] = @intFromEnum(sid);
+
+    const starts: []f64 = if (n > 0) try allocator.dupe(f64, res.starts) else &.{};
+    errdefer if (n > 0) allocator.free(starts);
+    const finishes: []f64 = if (n > 0) try allocator.dupe(f64, res.finishes) else &.{};
+    errdefer if (n > 0) allocator.free(finishes);
+    const streams: []u8 = if (n > 0) try allocator.dupe(u8, res.streams) else &.{};
+    errdefer if (n > 0) allocator.free(streams);
+    const aliases: []i32 = if (n > 0) try allocator.alloc(i32, n) else &.{};
+    errdefer if (n > 0) allocator.free(aliases);
+    for (res.alias_inputs, 0..) |opt, i| aliases[i] = if (opt) |v| @intCast(v) else -1;
+
+    return .{
+        .nodes = packed_dag.nodes,
+        .num_nodes = packed_dag.num_nodes,
+        .roots = packed_dag.roots,
+        .num_roots = packed_dag.num_roots,
+        .schedule = if (n > 0) sched.ptr else null,
+        .starts = if (n > 0) starts.ptr else null,
+        .finishes = if (n > 0) finishes.ptr else null,
+        .streams = if (n > 0) streams.ptr else null,
+        .alias_inputs = if (n > 0) aliases.ptr else null,
+        .makespan = res.makespan,
+        .cost = res.cost,
+        .peak_bytes = res.peak_bytes,
+        .peak_regs = res.peak_regs,
+        .peak_live_values = res.peak_live_values,
+        .treewidth = res.treewidth,
+        .search_states = res.search_states,
+        .choice_branches = res.choice_branches,
+        .is_exact = if (res.is_exact) 1 else 0,
+    };
+}
+
+pub export fn egraph_hw_schedule_config_default(out: ?*EGraphHwScheduleConfig) callconv(.c) void {
+    if (out) |p| p.* = .{};
+}
+
+pub export fn egraph_extract_hw_schedule(
+    handle: ?*const EGraphHandle,
+    roots: ?[*]const u32,
+    num_roots: usize,
+    op_costs: ?[*]const f64,
+    op_output_bytes: ?[*]const u64,
+    op_scratch_bytes: ?[*]const u64,
+    op_output_regs: ?[*]const u32,
+    op_scratch_regs: ?[*]const u32,
+    op_stream_masks: ?[*]const u8,
+    op_alias_inputs: ?[*]const i32,
+    num_ops: usize,
+    config: ?*const EGraphHwScheduleConfig,
+    out_result: ?*EGraphHwScheduleResult,
+) callconv(.c) c_int {
+    const h = handle orelse return EGRAPH_ERR_INVALID_ARGS;
+    const out = out_result orelse return EGRAPH_ERR_INVALID_ARGS;
+    out.* = .{};
+    if (num_roots == 0 or roots == null) return EGRAPH_ERR_INVALID_ARGS;
+    if (num_ops != 0 and (op_costs == null or op_output_bytes == null)) return EGRAPH_ERR_INVALID_ARGS;
+    out.* = extractHwScheduleWithAllocator(
+        defaultAllocator(),
+        h,
+        roots.?[0..num_roots],
+        if (op_costs) |p| p[0..num_ops] else &.{},
+        if (op_output_bytes) |p| p[0..num_ops] else &.{},
+        if (op_scratch_bytes) |p| p[0..num_ops] else &.{},
+        if (op_output_regs) |p| p[0..num_ops] else &.{},
+        if (op_scratch_regs) |p| p[0..num_ops] else &.{},
+        if (op_stream_masks) |p| p[0..num_ops] else &.{},
+        if (op_alias_inputs) |p| p[0..num_ops] else &.{},
+        if (config) |c| c.* else .{},
+    ) catch |err| return switch (err) {
+        error.InvalidArgs, error.InvalidGraph, error.InvalidCost, error.InvalidMemoryModel, error.InvalidSchedule, error.InvalidStreams, error.InvalidRegisterModel => EGRAPH_ERR_INVALID_ARGS,
+        error.InfeasibleBudget => EGRAPH_ERR_INFEASIBLE_BUDGET,
+        error.SearchLimitExceeded => EGRAPH_ERR_SEARCH_LIMIT,
+        error.OutOfMemory => EGRAPH_ERR_OUT_OF_MEMORY,
+        else => EGRAPH_ERR_INTERNAL,
+    };
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_hw_schedule_result_free(result: ?*EGraphHwScheduleResult) callconv(.c) void {
+    const r = result orelse return;
+    freeHwScheduleResultWithAllocator(defaultAllocator(), r);
+}
+
+pub fn relRunBatchAdaptiveWithAllocator(
+    h: *EGraphRelDb,
+    c_rules: []const EGraphRelRule,
+    max_iters: usize,
+) !free_join_mod.AdaptiveBatchStats {
+    var arena = std.heap.ArenaAllocator.init(h.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const z_rules = try aa.alloc(rel_mod.RelationalRule, c_rules.len);
+    for (c_rules, 0..) |cr, ri| {
+        if (cr.num_atoms == 0 or cr.atoms == null) return error.InvalidArgs;
+        if (cr.num_filters > 0 and cr.filters == null) return error.InvalidArgs;
+        if (cr.num_not_in > 0 and cr.not_in == null) return error.InvalidArgs;
+        if (cr.target_table >= h.db.tables.items.len) return error.InvalidArgs;
+        const target = h.db.getTable(@enumFromInt(cr.target_table));
+        if (cr.num_args != target.spec.arity or (cr.num_args > 0 and cr.args == null)) return error.InvalidArgs;
+
+        const z_atoms = try decodeRelAtoms(&h.db, aa, cr.atoms.?[0..cr.num_atoms]);
+        const z_filters = if (cr.num_filters > 0) try decodeRelFilters(aa, cr.filters.?[0..cr.num_filters]) else &[_]rel_mod.Filter{};
+        const z_not_in = if (cr.num_not_in > 0) try decodeRelNegAtoms(&h.db, aa, cr.not_in.?[0..cr.num_not_in]) else &[_]rel_mod.NegatedAtom{};
+        const z_args = try aa.alloc(rel_mod.ActionTerm, cr.num_args);
+        for (cr.args.?[0..cr.num_args], 0..) |ca, ai| {
+            z_args[ai] = switch (ca.kind) {
+                0 => blk: {
+                    if (ca.v0 >= rel_mod.max_vars) return error.InvalidArgs;
+                    break :blk .{ .variable = ca.v0 };
+                },
+                1 => .{ .constant = ca.const_val },
+                2 => blk: {
+                    if (ca.v0 >= rel_mod.max_vars or ca.v1 >= rel_mod.max_vars) return error.InvalidArgs;
+                    break :blk .{ .add_vars = .{ ca.v0, ca.v1 } };
+                },
+                3 => blk: {
+                    if (ca.v0 >= rel_mod.max_vars) return error.InvalidArgs;
+                    break :blk .{ .add_var_const = .{ .variable = ca.v0, .delta = ca.const_val } };
+                },
+                4 => blk: {
+                    if (ca.v0 >= rel_mod.max_vars or ca.v1 >= rel_mod.max_vars) return error.InvalidArgs;
+                    break :blk .{ .min_vars = .{ ca.v0, ca.v1 } };
+                },
+                5 => blk: {
+                    if (ca.v0 >= rel_mod.max_vars or ca.v1 >= rel_mod.max_vars) return error.InvalidArgs;
+                    break :blk .{ .max_vars = .{ ca.v0, ca.v1 } };
+                },
+                6 => blk: {
+                    if (ca.v0 >= rel_mod.max_vars or ca.v1 >= rel_mod.max_vars) return error.InvalidArgs;
+                    break :blk .{ .bit_or_vars = .{ ca.v0, ca.v1 } };
+                },
+                7 => blk: {
+                    if (ca.v0 >= rel_mod.max_vars or ca.v1 >= rel_mod.max_vars) return error.InvalidArgs;
+                    break :blk .{ .bit_and_vars = .{ ca.v0, ca.v1 } };
+                },
+                8 => blk: {
+                    if (ca.v0 >= rel_mod.max_vars or ca.v1 >= rel_mod.max_vars) return error.InvalidArgs;
+                    break :blk .{ .interval_join_vars = .{ ca.v0, ca.v1 } };
+                },
+                9 => blk: {
+                    if (ca.v0 >= rel_mod.max_vars or ca.v1 >= rel_mod.max_vars) return error.InvalidArgs;
+                    break :blk .{ .interval_meet_vars = .{ ca.v0, ca.v1 } };
+                },
+                10 => blk: {
+                    if (ca.v0 >= rel_mod.max_vars or ca.v1 >= rel_mod.max_vars) return error.InvalidArgs;
+                    break :blk .{ .interval_add_vars = .{ ca.v0, ca.v1 } };
+                },
+                else => return error.InvalidArgs,
+            };
+        }
+        const z_acts = try aa.alloc(rel_mod.RuleAction, 1);
+        z_acts[0] = .{ .insert = .{ .table = @enumFromInt(cr.target_table), .args = z_args } };
+        z_rules[ri] = .{
+            .name = "c_batch_rule",
+            .query = .{ .atoms = z_atoms, .filters = z_filters, .not_in = z_not_in },
+            .actions = z_acts,
+        };
+    }
+
+    return free_join_mod.runRulesBatchAdaptive(&h.db, z_rules, .{ .max_iters = max_iters });
+}
+
+pub export fn egraph_rel_run_batch_adaptive(
+    db: ?*EGraphRelDb,
+    rules: ?[*]const EGraphRelRule,
+    num_rules: usize,
+    max_iters: usize,
+    out_saturated: ?*c_int,
+    out_iters: ?*usize,
+    out_total_matches: ?*usize,
+    out_cache_hits: ?*usize,
+) callconv(.c) c_int {
+    const h = db orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (num_rules > 0 and rules == null) return EGRAPH_ERR_INVALID_ARGS;
+    const st = relRunBatchAdaptiveWithAllocator(
+        h,
+        if (num_rules > 0) rules.?[0..num_rules] else &.{},
+        max_iters,
+    ) catch |err| return switch (err) {
+        error.InvalidArgs => EGRAPH_ERR_INVALID_ARGS,
+        error.OutOfMemory => EGRAPH_ERR_OUT_OF_MEMORY,
+    };
+    if (out_saturated) |s| s.* = if (st.saturated) 1 else 0;
+    if (out_iters) |it| it.* = st.iterations;
+    if (out_total_matches) |tm| tm.* = st.total_matches;
+    if (out_cache_hits) |ch| ch.* = st.cache_trie_hits;
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_hybrid_sync_to_db(
+    egraph: ?*EGraphHandle,
+    db: ?*EGraphRelDb,
+    out_node_table_id: ?*u32,
+    out_nodes_projected: ?*usize,
+) callconv(.c) c_int {
+    const eg_h = egraph orelse return EGRAPH_ERR_INVALID_ARGS;
+    const db_h = db orelse return EGRAPH_ERR_INVALID_ARGS;
+    _ = eg_h.egraph.rebuild() catch return EGRAPH_ERR_OUT_OF_MEMORY;
+
+    const tid = db_h.db.addTable(.{
+        .name = "EGraphNode",
+        .arity = 6,
+        .n_keys = 6,
+    }) catch return EGRAPH_ERR_OUT_OF_MEMORY;
+
+    var projected: usize = 0;
+    for (eg_h.egraph.classIds(), eg_h.egraph.classValues()) |cid, eclass| {
+        for (eclass.nodes.items) |*node| {
+            const ch = node.children();
+            const c0: u32 = if (ch.len > 0) eg_h.egraph.find(ch[0]).raw() else EGRAPH_INVALID_ID;
+            const c1: u32 = if (ch.len > 1) eg_h.egraph.find(ch[1]).raw() else EGRAPH_INVALID_ID;
+            const pay_lo: u32 = @truncate(@as(u64, @bitCast(node.payload)));
+            const row = [_]u32{ node.op, pay_lo, @intCast(ch.len), c0, c1, cid.raw() };
+            const inserted = db_h.db.insert(tid, &row) catch return EGRAPH_ERR_OUT_OF_MEMORY;
+            if (inserted) projected += 1;
+        }
+    }
+    _ = db_h.db.rebuild() catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    if (out_node_table_id) |o| o.* = @intFromEnum(tid);
+    if (out_nodes_projected) |p| p.* = projected;
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_hybrid_sync_from_db(
+    egraph: ?*EGraphHandle,
+    db: ?*EGraphRelDb,
+    equiv_table_id: u32,
+    out_unions_imported: ?*usize,
+) callconv(.c) c_int {
+    const eg_h = egraph orelse return EGRAPH_ERR_INVALID_ARGS;
+    const db_h = db orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (equiv_table_id >= db_h.db.tables.items.len) return EGRAPH_ERR_INVALID_ARGS;
+    const tbl = db_h.db.getTable(@enumFromInt(equiv_table_id));
+    if (tbl.spec.arity < 2) return EGRAPH_ERR_INVALID_ARGS;
+
+    var imported: usize = 0;
+    var ri: u32 = 0;
+    while (ri < tbl.num_rows) : (ri += 1) {
+        if (!tbl.isAlive(ri)) continue;
+        const a = tbl.cols[0].items[ri];
+        const b = tbl.cols[1].items[ri];
+        if (a >= eg_h.egraph.slab_len or b >= eg_h.egraph.slab_len) continue;
+        const merged = eg_h.egraph.union_(@enumFromInt(a), @enumFromInt(b)) catch return EGRAPH_ERR_OUT_OF_MEMORY;
+        if (merged) imported += 1;
+    }
+    if (imported > 0) {
+        _ = eg_h.egraph.rebuild() catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    }
+    if (out_unions_imported) |o| o.* = imported;
     return EGRAPH_OK;
 }
