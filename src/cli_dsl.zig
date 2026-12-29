@@ -11,7 +11,13 @@
 //! - `(extract expr)` — optimal `TreeExtractor` extraction formatted as S-expression
 //! - `(query (Rel ...))` — Free-Join relational query output
 //! - `(check (= e1 e2))` & `(check (Rel v1 ...))` — assertion checks (`error.CheckFailed` on mismatch)
-//! - `(save-snapshot "path")` & `(load-snapshot "path")` — G8 SHA-256 `EGRPH01` binary persistence!
+//! - `(set-cost Ctor latency)` & `(set-resource Ctor dim amount)` — nonnegative cost/resource tables
+//! - `(extract-treewidth expr [max_tw])` & `(extract-budget expr (totals...) [(node_caps...)])`
+//!   — exact shared-DAG extraction; `(roots e1 e2 ...)` selects multiple outputs
+//! - `(slotted-add name op (binders...) (slots...) (children...))`, `(slotted-union a b)`,
+//!   `(slotted-check-equiv a b)` — slot-mapped tensor/lambda graph construction
+//! - `(save-snapshot "path" [:slotted])`, `(load-snapshot "path")`, `(verify-snapshot "path")`
+//!   — SHA-256 `EGRPH01`/`EGRPH02` binary persistence (schemas/names stay in the session)
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -29,6 +35,8 @@ const AstSize = extract_mod.AstSize;
 const TreeExtractor = extract_mod.TreeExtractor;
 const rel = @import("relational.zig");
 const snap = @import("snapshot.zig");
+const slotted_mod = @import("slotted.zig");
+const treewidth_mod = @import("treewidth.zig");
 
 /// Compact pure-value dynamic AST e-node compatible with `DefaultCodec` (`EGRPH01` snapshots),
 /// `FlatHashcons`, `CompiledProgram` E-Machine, and `TreeExtractor`/`DagExtractor`.
@@ -70,7 +78,7 @@ pub const DynNode = struct {
     }
 };
 
-pub const DslError = Allocator.Error || snap.SnapshotError || rel.StratificationError || extract_mod.ExtractError || error{
+pub const DslError = Allocator.Error || snap.SnapshotError || rel.StratificationError || extract_mod.ExtractError || extract_mod.ConstrainedExtractError || treewidth_mod.TreewidthError || error{
     SyntaxError,
     UnknownCommand,
     UnknownSymbol,
@@ -207,6 +215,8 @@ const CtorInfo = struct {
     name: []u8,
     op: u16,
     arity: u8,
+    cost: f64 = 1.0,
+    resources: [4]f64 = .{ 0.0, 0.0, 0.0, 0.0 },
 };
 
 const StoredRewrite = struct {
@@ -267,11 +277,13 @@ pub const FileHooks = struct {
     readFile: *const fn (ctx: ?*anyopaque, allocator: Allocator, path: []const u8) anyerror![]u8,
 };
 
-/// Stateful `egglog`-style DSL evaluator combining `EGraph(DynNode, NoAnalysis)`,
-/// `relational.Database`, and G8 `EGRPH01` SHA-256 binary snapshots.
+/// Stateful `egglog`-style evaluator combining classic/slotted e-graphs, relational
+/// queries, exact treewidth/multi-budget extraction, and `EGRPH01`/`EGRPH02` snapshots.
 pub const DslSession = struct {
     allocator: Allocator,
     egraph: EGraph(DynNode, NoAnalysis),
+    slotted: slotted_mod.SlottedEGraph,
+    slotted_bindings: std.StringHashMapUnmanaged(slotted_mod.AppliedId) = .empty,
     db: rel.Database,
     ctors: std.ArrayList(CtorInfo) = .empty,
     ctor_by_name: std.StringHashMapUnmanaged(usize) = .empty,
@@ -290,6 +302,7 @@ pub const DslSession = struct {
         return .{
             .allocator = allocator,
             .egraph = EGraph(DynNode, NoAnalysis).init(allocator),
+            .slotted = slotted_mod.SlottedEGraph.init(allocator),
             .db = rel.Database.init(allocator),
         };
     }
@@ -302,6 +315,13 @@ pub const DslSession = struct {
 
     pub fn deinit(self: *DslSession) void {
         self.egraph.deinit();
+        var sbit = self.slotted_bindings.iterator();
+        while (sbit.next()) |e| {
+            self.allocator.free(e.key_ptr.*);
+            e.value_ptr.deinit(self.allocator);
+        }
+        self.slotted_bindings.deinit(self.allocator);
+        self.slotted.deinit();
         self.db.deinit();
 
         for (self.ctors.items) |c| self.allocator.free(c.name);
@@ -435,9 +455,23 @@ pub const DslSession = struct {
                 else => return error.SyntaxError,
             } else 1;
             return self.cmdRun(iters);
+        } else if (std.mem.eql(u8, head, "set-cost")) {
+            return self.cmdSetCost(list[1..]);
+        } else if (std.mem.eql(u8, head, "set-resource")) {
+            return self.cmdSetResource(list[1..]);
         } else if (std.mem.eql(u8, head, "extract")) {
             if (list.len != 2) return error.ArityMismatch;
             return self.cmdExtract(list[1], out_buf);
+        } else if (std.mem.eql(u8, head, "extract-treewidth")) {
+            return self.cmdExtractTreewidth(list[1..], out_buf);
+        } else if (std.mem.eql(u8, head, "extract-budget") or std.mem.eql(u8, head, "extract-multi-budget")) {
+            return self.cmdExtractBudget(list[1..], out_buf);
+        } else if (std.mem.eql(u8, head, "slotted-add")) {
+            return self.cmdSlottedAdd(list[1..]);
+        } else if (std.mem.eql(u8, head, "slotted-union")) {
+            return self.cmdSlottedUnion(list[1..]);
+        } else if (std.mem.eql(u8, head, "slotted-check-equiv")) {
+            return self.cmdSlottedCheckEquiv(list[1..]);
         } else if (std.mem.eql(u8, head, "query")) {
             if (list.len != 2) return error.ArityMismatch;
             return self.cmdQuery(list[1], out_buf);
@@ -445,19 +479,49 @@ pub const DslSession = struct {
             if (list.len != 2) return error.ArityMismatch;
             return self.cmdCheck(list[1]);
         } else if (std.mem.eql(u8, head, "save-snapshot")) {
+            if (list.len != 2 and list.len != 3) return error.ArityMismatch;
+            const path = switch (list[1]) {
+                .str => |s| s,
+                else => return error.SyntaxError,
+            };
+            var is_slotted = false;
+            if (list.len == 3) {
+                const tag = switch (list[2]) {
+                    .sym => |s| s,
+                    else => return error.SyntaxError,
+                };
+                if (!std.mem.eql(u8, tag, ":slotted")) return error.SyntaxError;
+                is_slotted = true;
+            }
+            return self.cmdSaveSnapshot(path, is_slotted);
+        } else if (std.mem.eql(u8, head, "save-slotted-snapshot")) {
             if (list.len != 2) return error.ArityMismatch;
             const path = switch (list[1]) {
                 .str => |s| s,
                 else => return error.SyntaxError,
             };
-            return self.cmdSaveSnapshot(path);
+            return self.cmdSaveSnapshot(path, true);
         } else if (std.mem.eql(u8, head, "load-snapshot")) {
             if (list.len != 2) return error.ArityMismatch;
             const path = switch (list[1]) {
                 .str => |s| s,
                 else => return error.SyntaxError,
             };
-            return self.cmdLoadSnapshot(path);
+            return self.cmdLoadSnapshot(path, false);
+        } else if (std.mem.eql(u8, head, "load-slotted-snapshot")) {
+            if (list.len != 2) return error.ArityMismatch;
+            const path = switch (list[1]) {
+                .str => |s| s,
+                else => return error.SyntaxError,
+            };
+            return self.cmdLoadSnapshot(path, true);
+        } else if (std.mem.eql(u8, head, "verify-snapshot")) {
+            if (list.len != 2) return error.ArityMismatch;
+            const path = switch (list[1]) {
+                .str => |s| s,
+                else => return error.SyntaxError,
+            };
+            return self.cmdVerifySnapshot(path, out_buf);
         } else if (self.rel_by_name.get(head)) |tid| {
             // Bare relation fact insertion: `(Edge 1 2)`!
             var row_buf: [16]rel.Value = undefined;
@@ -1118,9 +1182,309 @@ pub const DslSession = struct {
         }
     }
 
-    fn cmdSaveSnapshot(self: *DslSession, path: []const u8) DslError!void {
+    fn parseNumberF64(expr: SExpr) DslError!f64 {
+        const value: f64 = switch (expr) {
+            .int => |v| @floatFromInt(v),
+            .sym => |s| std.fmt.parseFloat(f64, s) catch return error.SyntaxError,
+            else => return error.SyntaxError,
+        };
+        // Exact cost/resource solvers require nonnegative, finite weights and ceilings.
+        if (!std.math.isFinite(value) or value < 0.0) return error.SyntaxError;
+        return value;
+    }
+
+    fn parseSlottedSlot(self: *DslSession, expr: SExpr) DslError!slotted_mod.Slot {
+        return switch (expr) {
+            .int => |v| blk: {
+                if (v < 0 or v >= slotted_mod.Slot.binder_base) return error.SyntaxError;
+                break :blk slotted_mod.Slot.fromIndex(@intCast(v));
+            },
+            .sym => |s| slotted_mod.Slot.fromIndex(try self.internSymbol(s)),
+            else => error.SyntaxError,
+        };
+    }
+
+    fn slottedBinding(self: *const DslSession, name: []const u8) DslError!slotted_mod.AppliedId {
+        const app = self.slotted_bindings.get(name) orelse return error.UnknownSymbol;
+        // Loading an earlier snapshot can invalidate bindings added after it was saved.
+        if (app.id.index() >= self.slotted.classes.items.len) return error.UnknownSymbol;
+        return app;
+    }
+
+    fn evalRoots(self: *DslSession, expr: SExpr) DslError![]Id {
+        if (expr == .list and expr.list.len > 0 and expr.list[0] == .sym and
+            std.mem.eql(u8, expr.list[0].sym, "roots"))
+        {
+            if (expr.list.len == 1) return error.ArityMismatch;
+            const roots = try self.allocator.alloc(Id, expr.list.len - 1);
+            errdefer self.allocator.free(roots);
+            for (expr.list[1..], 0..) |item, i| roots[i] = try self.evalExpr(item);
+            return roots;
+        }
+        const roots = try self.allocator.alloc(Id, 1);
+        errdefer self.allocator.free(roots);
+        roots[0] = try self.evalExpr(expr);
+        return roots;
+    }
+
+    fn cmdSetCost(self: *DslSession, args: []const SExpr) DslError!void {
+        if (args.len != 2) return error.ArityMismatch;
+        const cname = switch (args[0]) {
+            .sym => |s| s,
+            else => return error.SyntaxError,
+        };
+        const ci = self.ctor_by_name.get(cname) orelse return error.UnknownSymbol;
+        self.ctors.items[ci].cost = try parseNumberF64(args[1]);
+    }
+
+    fn cmdSetResource(self: *DslSession, args: []const SExpr) DslError!void {
+        if (args.len != 3) return error.ArityMismatch;
+        const cname = switch (args[0]) {
+            .sym => |s| s,
+            else => return error.SyntaxError,
+        };
+        const dim_i = switch (args[1]) {
+            .int => |v| v,
+            else => return error.SyntaxError,
+        };
+        if (dim_i < 0 or dim_i >= 4) return error.SyntaxError;
+        const ci = self.ctor_by_name.get(cname) orelse return error.UnknownSymbol;
+        self.ctors.items[ci].resources[@intCast(dim_i)] = try parseNumberF64(args[2]);
+    }
+
+    const DslCostFn = struct {
+        pub const Cost = f64;
+        ctors: []const CtorInfo,
+        pub fn nodeCost(self: *const @This(), n: *const DynNode) f64 {
+            if (n.op < DynNode.op_ctor_base) return 0.0;
+            const ci: usize = n.op - DynNode.op_ctor_base;
+            return if (ci < self.ctors.len) self.ctors[ci].cost else 1.0;
+        }
+    };
+
+    fn cmdExtractTreewidth(self: *DslSession, args: []const SExpr, out_buf: *std.ArrayList(u8)) DslError!void {
+        if (args.len < 1 or args.len > 2) return error.ArityMismatch;
+        const roots = try self.evalRoots(args[0]);
+        defer self.allocator.free(roots);
         if (!self.egraph.clean) _ = try self.egraph.rebuild();
-        const bytes = try snap.saveSnapshot(DynNode, NoAnalysis, self.allocator, &self.egraph);
+        const max_tw: u8 = if (args.len == 2) blk: {
+            const v = switch (args[1]) {
+                .int => |n| n,
+                else => return error.SyntaxError,
+            };
+            if (v < 0 or v > 11) return error.SyntaxError;
+            break :blk @intCast(v);
+        } else 10;
+
+        const cf = DslCostFn{ .ctors = self.ctors.items };
+        var res = try treewidth_mod.extractTreewidthOptimal(
+            DynNode,
+            NoAnalysis,
+            DslCostFn,
+            self.allocator,
+            &self.egraph,
+            &cf,
+            roots,
+            .{ .max_treewidth = max_tw },
+        );
+        defer res.deinit(self.allocator);
+        for (res.dag.roots.items) |root| {
+            try self.formatRecExpr(res.dag.nodes.items, root.index(), out_buf);
+            try out_buf.append(self.allocator, '\n');
+        }
+    }
+
+    fn runMultiBudgetDim(
+        self: *DslSession,
+        comptime K: usize,
+        roots: []const Id,
+        caps: []const f64,
+        node_caps: ?[]const f64,
+        out_buf: *std.ArrayList(u8),
+    ) DslError!void {
+        const MultiCost = struct {
+            ctors: []const CtorInfo,
+            pub fn nodeCost(mc: *const @This(), n: *const DynNode) f64 {
+                if (n.op < DynNode.op_ctor_base) return 0.0;
+                const ci: usize = n.op - DynNode.op_ctor_base;
+                return if (ci < mc.ctors.len) mc.ctors[ci].cost else 1.0;
+            }
+            pub fn nodeResources(mc: *const @This(), n: *const DynNode) [K]f64 {
+                var out: [K]f64 = .{0.0} ** K;
+                if (n.op < DynNode.op_ctor_base) return out;
+                const ci: usize = n.op - DynNode.op_ctor_base;
+                if (ci < mc.ctors.len) {
+                    for (0..K) |d| out[d] = mc.ctors[ci].resources[d];
+                }
+                return out;
+            }
+        };
+        const cf = MultiCost{ .ctors = self.ctors.items };
+        var budget = extract_mod.MultiResourceBudget(K){
+            .max_total = .{std.math.inf(f64)} ** K,
+            .max_node = .{std.math.inf(f64)} ** K,
+        };
+        for (0..K) |d| {
+            budget.max_total[d] = caps[d];
+            if (node_caps) |nc| budget.max_node[d] = nc[d];
+        }
+        var res = try extract_mod.extractMultiBudgetOptimal(
+            DynNode,
+            NoAnalysis,
+            MultiCost,
+            K,
+            self.allocator,
+            &self.egraph,
+            &cf,
+            roots,
+            budget,
+        );
+        defer res.deinit(self.allocator);
+        for (res.dag.roots.items) |root| {
+            try self.formatRecExpr(res.dag.nodes.items, root.index(), out_buf);
+            try out_buf.append(self.allocator, '\n');
+        }
+    }
+
+    fn cmdExtractBudget(self: *DslSession, args: []const SExpr, out_buf: *std.ArrayList(u8)) DslError!void {
+        if (args.len < 2 or args.len > 3) return error.ArityMismatch;
+        const roots = try self.evalRoots(args[0]);
+        defer self.allocator.free(roots);
+        if (!self.egraph.clean) _ = try self.egraph.rebuild();
+
+        const cap_list = switch (args[1]) {
+            .list => |l| l,
+            else => return error.SyntaxError,
+        };
+        if (cap_list.len < 1 or cap_list.len > 4) return error.ArityMismatch;
+        var caps: [4]f64 = .{ 0, 0, 0, 0 };
+        for (cap_list, 0..) |item, i| caps[i] = try parseNumberF64(item);
+
+        var node_caps_buf: [4]f64 = .{ 0, 0, 0, 0 };
+        const node_caps: ?[]const f64 = if (args.len == 3) blk: {
+            const nl = switch (args[2]) {
+                .list => |l| l,
+                else => return error.SyntaxError,
+            };
+            if (nl.len != cap_list.len) return error.ArityMismatch;
+            for (nl, 0..) |item, i| node_caps_buf[i] = try parseNumberF64(item);
+            break :blk node_caps_buf[0..nl.len];
+        } else null;
+
+        switch (cap_list.len) {
+            1 => try self.runMultiBudgetDim(1, roots, caps[0..1], node_caps, out_buf),
+            2 => try self.runMultiBudgetDim(2, roots, caps[0..2], node_caps, out_buf),
+            3 => try self.runMultiBudgetDim(3, roots, caps[0..3], node_caps, out_buf),
+            4 => try self.runMultiBudgetDim(4, roots, caps[0..4], node_caps, out_buf),
+            else => unreachable,
+        }
+    }
+
+    fn cmdSlottedAdd(self: *DslSession, args: []const SExpr) DslError!void {
+        // `(slotted-add name op (binders...) (slots...) (children...))`
+        if (args.len != 5) return error.ArityMismatch;
+        const name = switch (args[0]) {
+            .sym => |s| s,
+            else => return error.SyntaxError,
+        };
+        const op_raw = switch (args[1]) {
+            .int => |v| if (v < 0 or v > std.math.maxInt(u32)) return error.SyntaxError else @as(u32, @intCast(v)),
+            .sym => |s| try self.internSymbol(s),
+            else => return error.SyntaxError,
+        };
+        const b_list = switch (args[2]) {
+            .list => |l| l,
+            else => return error.SyntaxError,
+        };
+        const s_list = switch (args[3]) {
+            .list => |l| l,
+            else => return error.SyntaxError,
+        };
+        const c_list = switch (args[4]) {
+            .list => |l| l,
+            else => return error.SyntaxError,
+        };
+
+        const binders = try self.allocator.alloc(slotted_mod.Slot, b_list.len);
+        defer self.allocator.free(binders);
+        for (b_list, 0..) |b, i| {
+            binders[i] = try self.parseSlottedSlot(b);
+            if (std.mem.indexOfScalar(slotted_mod.Slot, binders[0..i], binders[i]) != null) return error.SyntaxError;
+        }
+
+        const dslots = try self.allocator.alloc(slotted_mod.Slot, s_list.len);
+        defer self.allocator.free(dslots);
+        for (s_list, 0..) |s, i| {
+            dslots[i] = try self.parseSlottedSlot(s);
+        }
+
+        const chs = try self.allocator.alloc(slotted_mod.AppliedId, c_list.len);
+        defer self.allocator.free(chs);
+        for (c_list, 0..) |c, i| {
+            const cname = switch (c) {
+                .sym => |s| s,
+                else => return error.SyntaxError,
+            };
+            chs[i] = try self.slottedBinding(cname);
+        }
+
+        var app = try self.slotted.add(.{
+            .op = op_raw,
+            .binders = binders,
+            .direct_slots = dslots,
+            .children = chs,
+        });
+        errdefer app.deinit(self.allocator);
+
+        if (self.slotted_bindings.getPtr(name)) |existing| {
+            existing.deinit(self.allocator);
+            existing.* = app;
+        } else {
+            const owned = try self.allocator.dupe(u8, name);
+            errdefer self.allocator.free(owned);
+            try self.slotted_bindings.put(self.allocator, owned, app);
+        }
+    }
+
+    fn cmdSlottedUnion(self: *DslSession, args: []const SExpr) DslError!void {
+        if (args.len != 2) return error.ArityMismatch;
+        const an = switch (args[0]) {
+            .sym => |s| s,
+            else => return error.SyntaxError,
+        };
+        const bn = switch (args[1]) {
+            .sym => |s| s,
+            else => return error.SyntaxError,
+        };
+        const a = try self.slottedBinding(an);
+        const b = try self.slottedBinding(bn);
+        _ = try self.slotted.unionApplied(a, b);
+        _ = try self.slotted.rebuild();
+    }
+
+    fn cmdSlottedCheckEquiv(self: *DslSession, args: []const SExpr) DslError!void {
+        if (args.len != 2) return error.ArityMismatch;
+        const an = switch (args[0]) {
+            .sym => |s| s,
+            else => return error.SyntaxError,
+        };
+        const bn = switch (args[1]) {
+            .sym => |s| s,
+            else => return error.SyntaxError,
+        };
+        const a = try self.slottedBinding(an);
+        const b = try self.slottedBinding(bn);
+        if (!try self.slotted.areEquiv(a, b)) return error.CheckFailed;
+    }
+
+    fn cmdSaveSnapshot(self: *DslSession, path: []const u8, is_slotted: bool) DslError!void {
+        const bytes: []u8 = if (is_slotted) blk: {
+            if (self.slotted.dirty or self.slotted.dirty_worklist.items.len > 0) _ = try self.slotted.rebuild();
+            break :blk try snap.saveSlottedSnapshot(self.allocator, &self.slotted);
+        } else blk: {
+            if (!self.egraph.clean) _ = try self.egraph.rebuild();
+            break :blk try snap.saveSnapshot(DynNode, NoAnalysis, self.allocator, &self.egraph);
+        };
 
         if (self.file_hooks) |hooks| {
             defer self.allocator.free(bytes);
@@ -1138,7 +1502,7 @@ pub const DslSession = struct {
         }
     }
 
-    fn cmdLoadSnapshot(self: *DslSession, path: []const u8) DslError!void {
+    fn cmdLoadSnapshot(self: *DslSession, path: []const u8, force_slotted: bool) DslError!void {
         var owned_bytes: ?[]u8 = null;
         defer if (owned_bytes) |b| self.allocator.free(b);
 
@@ -1147,16 +1511,43 @@ pub const DslSession = struct {
             break :blk owned_bytes.?;
         } else self.mem_snapshots.get(path) orelse return error.SnapshotIoError;
 
-        var loaded = try snap.loadSnapshot(DynNode, NoAnalysis, self.allocator, bytes);
-        self.egraph.deinit();
-        self.egraph = loaded;
-        // Re-canonicalize existing `let` bindings into the reloaded e-graph safely.
-        var it = self.bindings.iterator();
-        while (it.next()) |e| {
-            if (e.value_ptr.*.index() < self.egraph.slab_len) {
-                e.value_ptr.* = self.egraph.find(e.value_ptr.*);
-            }
+        const hdr = try snap.verifyAnySnapshot(bytes);
+        switch (hdr) {
+            .slotted_v2 => {
+                var loaded = try snap.loadSlottedSnapshot(self.allocator, bytes);
+                self.slotted.deinit();
+                self.slotted = loaded;
+                _ = &loaded;
+            },
+            .egraph_v1 => {
+                if (force_slotted) return error.InvalidMagic;
+                var loaded = try snap.loadSnapshot(DynNode, NoAnalysis, self.allocator, bytes);
+                self.egraph.deinit();
+                self.egraph = loaded;
+                var it = self.bindings.iterator();
+                while (it.next()) |e| {
+                    if (e.value_ptr.*.index() < self.egraph.slab_len) {
+                        e.value_ptr.* = self.egraph.find(e.value_ptr.*);
+                    }
+                }
+                _ = &loaded;
+            },
         }
-        _ = &loaded;
+    }
+
+    fn cmdVerifySnapshot(self: *DslSession, path: []const u8, out_buf: *std.ArrayList(u8)) DslError!void {
+        var owned_bytes: ?[]u8 = null;
+        defer if (owned_bytes) |b| self.allocator.free(b);
+
+        const bytes: []const u8 = if (self.file_hooks) |hooks| blk: {
+            owned_bytes = hooks.readFile(hooks.ctx, self.allocator, path) catch return error.SnapshotIoError;
+            break :blk owned_bytes.?;
+        } else self.mem_snapshots.get(path) orelse return error.SnapshotIoError;
+
+        const hdr = try snap.verifyAnySnapshot(bytes);
+        switch (hdr) {
+            .egraph_v1 => try out_buf.appendSlice(self.allocator, "ok EGRPH01\n"),
+            .slotted_v2 => try out_buf.appendSlice(self.allocator, "ok EGRPH02\n"),
+        }
     }
 };

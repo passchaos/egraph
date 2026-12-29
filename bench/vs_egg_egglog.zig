@@ -2057,6 +2057,8 @@ pub fn main(init: std.process.Init) !void {
                 total_ns += elapsedNs(t0, Io.Clock.awake.now(io));
                 last_cls = rep.live_classes;
                 last_nodes = rep.total_nodes;
+                if (last_cls != 896 or last_nodes != 1792 or
+                    sg.stats().total_nodes != last_nodes) return error.G13DenseRegression;
             }
             const avg_ms = @as(f64, @floatFromInt(total_ns)) / @as(f64, @floatFromInt(runs)) / 1e6;
             try out.print("G10a.Parallel SlottedRunner 128-Einsum ({}T): {d:7.3} ms  (classes={}, nodes={})\n", .{
@@ -2550,6 +2552,332 @@ pub fn main(init: std.process.Init) !void {
         }
         const avg_us = @as(f64, @floatFromInt(total_ns)) / @as(f64, @floatFromInt(runs)) / 1e3;
         try out.print("G12c.Extended C-ABI (Opt+3DMB+TW+Verify):   {d:7.1} us\n", .{avg_us});
+    }
+
+    try out.print("\n--- G13 Cost-Guided GuidedRunner, Incremental 256-Binder Slotted & CLI Exact Extraction ---\n", .{});
+
+    // G13a: Cost-Guided Beam-Pruned `GuidedRunner` vs Unguided `Runner` on AC/Distributive blowup
+    {
+        const AlgOp = union(enum) {
+            num: i64,
+            sym: u8,
+            add: [2]Id,
+            mul: [2]Id,
+            pub fn children(self: *const @This()) []const Id {
+                return switch (self.*) {
+                    .num, .sym => &.{},
+                    .add, .mul => |*c| c,
+                };
+            }
+            pub fn childrenMut(self: *@This()) []Id {
+                return switch (self.*) {
+                    .num, .sym => &.{},
+                    .add, .mul => |*c| c,
+                };
+            }
+        };
+        const PB = PatternBuilder(AlgOp);
+        const RW = Rewrite(AlgOp, NoAnalysis);
+
+        var pb_add0 = PB.init(gpa);
+        defer pb_add0.deinit();
+        _ = try pb_add0.node(.{ .add = .{ try pb_add0.variable(0), try pb_add0.node(.{ .num = 0 }) } });
+        var p_add0 = try pb_add0.buildOwned();
+        defer p_add0.deinit(gpa);
+
+        var pb_x = PB.init(gpa);
+        defer pb_x.deinit();
+        _ = try pb_x.variable(0);
+        var p_x = try pb_x.buildOwned();
+        defer p_x.deinit(gpa);
+
+        var pb_mul0 = PB.init(gpa);
+        defer pb_mul0.deinit();
+        _ = try pb_mul0.node(.{ .mul = .{ try pb_mul0.variable(0), try pb_mul0.node(.{ .num = 0 }) } });
+        var p_mul0 = try pb_mul0.buildOwned();
+        defer p_mul0.deinit(gpa);
+
+        var pb_z = PB.init(gpa);
+        defer pb_z.deinit();
+        _ = try pb_z.node(.{ .num = 0 });
+        var p_z = try pb_z.buildOwned();
+        defer p_z.deinit(gpa);
+
+        var pb_mul1 = PB.init(gpa);
+        defer pb_mul1.deinit();
+        _ = try pb_mul1.node(.{ .mul = .{ try pb_mul1.variable(0), try pb_mul1.node(.{ .num = 1 }) } });
+        var p_mul1 = try pb_mul1.buildOwned();
+        defer p_mul1.deinit(gpa);
+
+        var pb_ca_l = PB.init(gpa);
+        defer pb_ca_l.deinit();
+        _ = try pb_ca_l.node(.{ .add = .{ try pb_ca_l.variable(0), try pb_ca_l.variable(1) } });
+        var p_ca_l = try pb_ca_l.buildOwned();
+        defer p_ca_l.deinit(gpa);
+
+        var pb_ca_r = PB.init(gpa);
+        defer pb_ca_r.deinit();
+        _ = try pb_ca_r.node(.{ .add = .{ try pb_ca_r.variable(1), try pb_ca_r.variable(0) } });
+        var p_ca_r = try pb_ca_r.buildOwned();
+        defer p_ca_r.deinit(gpa);
+
+        var pb_aa_l = PB.init(gpa);
+        defer pb_aa_l.deinit();
+        {
+            const a = try pb_aa_l.variable(0);
+            const b = try pb_aa_l.variable(1);
+            const c = try pb_aa_l.variable(2);
+            const ab = try pb_aa_l.node(.{ .add = .{ a, b } });
+            _ = try pb_aa_l.node(.{ .add = .{ ab, c } });
+        }
+        var p_aa_l = try pb_aa_l.buildOwned();
+        defer p_aa_l.deinit(gpa);
+
+        var pb_aa_r = PB.init(gpa);
+        defer pb_aa_r.deinit();
+        {
+            const a = try pb_aa_r.variable(0);
+            const b = try pb_aa_r.variable(1);
+            const c = try pb_aa_r.variable(2);
+            const bc = try pb_aa_r.node(.{ .add = .{ b, c } });
+            _ = try pb_aa_r.node(.{ .add = .{ a, bc } });
+        }
+        var p_aa_r = try pb_aa_r.buildOwned();
+        defer p_aa_r.deinit(gpa);
+
+        var pb_d_l = PB.init(gpa);
+        defer pb_d_l.deinit();
+        {
+            const a = try pb_d_l.variable(0);
+            const b = try pb_d_l.variable(1);
+            const c = try pb_d_l.variable(2);
+            const bc = try pb_d_l.node(.{ .add = .{ b, c } });
+            _ = try pb_d_l.node(.{ .mul = .{ a, bc } });
+        }
+        var p_d_l = try pb_d_l.buildOwned();
+        defer p_d_l.deinit(gpa);
+
+        var pb_d_r = PB.init(gpa);
+        defer pb_d_r.deinit();
+        {
+            const a = try pb_d_r.variable(0);
+            const b = try pb_d_r.variable(1);
+            const c = try pb_d_r.variable(2);
+            const ab = try pb_d_r.node(.{ .mul = .{ a, b } });
+            const ac = try pb_d_r.node(.{ .mul = .{ a, c } });
+            _ = try pb_d_r.node(.{ .add = .{ ab, ac } });
+        }
+        var p_d_r = try pb_d_r.buildOwned();
+        defer p_d_r.deinit(gpa);
+
+        const rules = [_]RW{
+            RW.init("add-zero", p_add0.asPattern(), p_x.asPattern()),
+            RW.init("mul-zero", p_mul0.asPattern(), p_z.asPattern()),
+            RW.init("mul-one", p_mul1.asPattern(), p_x.asPattern()),
+            RW.init("comm-add", p_ca_l.asPattern(), p_ca_r.asPattern()),
+            RW.init("assoc-add", p_aa_l.asPattern(), p_aa_r.asPattern()),
+            RW.init("distrib", p_d_l.asPattern(), p_d_r.asPattern()),
+        };
+        const budgets = [_]eg.GuidedRuleBudget{
+            .{ .priority = 10, .max_matches_per_iter = 0 },
+            .{ .priority = 10, .max_matches_per_iter = 0 },
+            .{ .priority = 10, .max_matches_per_iter = 0 },
+            .{ .priority = -5, .max_matches_per_iter = 1 },
+            .{ .priority = -5, .max_matches_per_iter = 1 },
+            .{ .priority = -8, .max_matches_per_iter = 1 },
+        };
+
+        const buildFn = struct {
+            fn f(g: *EGraph(AlgOp, NoAnalysis)) !Id {
+                const z = try g.add(.{ .num = 0 });
+                const one = try g.add(.{ .num = 1 });
+                var terms: [6]Id = undefined;
+                for (0..6) |i| {
+                    const s = try g.add(.{ .sym = @intCast(i) });
+                    const s1 = try g.add(.{ .mul = .{ s, one } });
+                    terms[i] = try g.add(.{ .add = .{ s1, z } });
+                }
+                const s01 = try g.add(.{ .add = .{ terms[0], terms[1] } });
+                const s23 = try g.add(.{ .add = .{ terms[2], terms[3] } });
+                const s0123 = try g.add(.{ .add = .{ s01, s23 } });
+                const prod = try g.add(.{ .mul = .{ s0123, s0123 } });
+                const dead = try g.add(.{ .mul = .{ prod, z } });
+                const keep = try g.add(.{ .add = .{ terms[4], terms[5] } });
+                const root = try g.add(.{ .add = .{ keep, dead } });
+                _ = try g.rebuild();
+                return root;
+            }
+        }.f;
+
+        const cf = AstSize(AlgOp){};
+        const runs: usize = 10;
+        var u_ns: u64 = 0;
+        var g_ns: u64 = 0;
+        var u_nodes: usize = 0;
+        var g_nodes: usize = 0;
+        var g_pruned: usize = 0;
+        for (0..runs) |_| {
+            var gu = EGraph(AlgOp, NoAnalysis).init(gpa);
+            const ru_root = try buildFn(&gu);
+            const t0 = Io.Clock.awake.now(io);
+            var ru = try Runner(AlgOp, NoAnalysis).init(.{ .iter_limit = 6, .node_limit = 10_000, .scheduler = .simple }).run(&gu, &rules);
+            u_ns += elapsedNs(t0, Io.Clock.awake.now(io));
+            u_nodes = ru.egraph_nodes;
+            ru.deinit(gpa);
+            var u_ext = try TreeExtractor(AlgOp, NoAnalysis, AstSize(AlgOp)).init(gpa, &gu, &cf);
+            const u_cost = u_ext.bestCost(ru_root) orelse return error.G13MissingExtraction;
+            u_ext.deinit();
+            if (u_cost != 3) return error.G13UnexpectedCost;
+            gu.deinit();
+
+            var gg = EGraph(AlgOp, NoAnalysis).init(gpa);
+            const rg_root = try buildFn(&gg);
+            const t1 = Io.Clock.awake.now(io);
+            const rg = try eg.GuidedRunner(AlgOp, NoAnalysis, AstSize(AlgOp)).init(&cf, .{
+                .iter_limit = 6,
+                .node_limit = 10_000,
+                .beam_width = 12,
+                .keep_top_k_per_class = 2,
+                .prune_cost_factor = 1.5,
+                .preserve_roots = &.{rg_root},
+            }).run(&gg, &rules, &budgets);
+            g_ns += elapsedNs(t1, Io.Clock.awake.now(io));
+            g_nodes = rg.final_nodes;
+            g_pruned = rg.nodes_pruned;
+            var g_ext = try TreeExtractor(AlgOp, NoAnalysis, AstSize(AlgOp)).init(gpa, &gg, &cf);
+            const g_cost = g_ext.bestCost(rg_root) orelse return error.G13MissingExtraction;
+            g_ext.deinit();
+            if (g_cost != u_cost or g_nodes * 5 > u_nodes) return error.G13GuidanceRegression;
+            gg.deinit();
+        }
+        const rf: f64 = @floatFromInt(runs);
+        const u_ms = @as(f64, @floatFromInt(u_ns)) / rf / 1e6;
+        const g_ms = @as(f64, @floatFromInt(g_ns)) / rf / 1e6;
+        try out.print("G13a.GuidedRunner vs Unguided (AC+Dist):   {d:6.3} ms vs {d:6.3} ms  ({d:.1}x faster, nodes {} vs {}, pruned={}, cost=3 both)\n", .{
+            g_ms, u_ms, u_ms / @max(g_ms, 1e-6), g_nodes, u_nodes, g_pruned,
+        });
+    }
+
+    // G13b: Incremental 256-Binder Slotted E-Graph Kronecker + Beta/Eta Saturation
+    {
+        const runs: usize = 5;
+        var total_ns: u64 = 0;
+        var total_merges: usize = 0;
+        var total_touched: usize = 0;
+        for (0..runs) |_| {
+            const t0 = Io.Clock.awake.now(io);
+            var seg = eg.SlottedEGraph.init(gpa);
+            for (0..256) |k| {
+                const si = eg.Slot.fromIndex(@intCast(1000 + k * 3));
+                const sj = eg.Slot.fromIndex(@intCast(1001 + k * 3));
+                const sm = eg.Slot.fromIndex(@intCast(1002 + k * 3));
+                var d = try seg.add(.{ .op = 11, .direct_slots = &.{ si, sj } });
+                defer d.deinit(gpa);
+                var a = try seg.add(.{ .op = 10, .payload = @intCast(k), .direct_slots = &.{ si, sm } });
+                defer a.deinit(gpa);
+                var m = try seg.add(.{ .op = 12, .children = &.{ d, a } });
+                defer m.deinit(gpa);
+                var s = try seg.add(.{ .op = 13, .binders = &.{si}, .children = &.{m} });
+                s.deinit(gpa);
+            }
+            const mk = try seg.contractKroneckerStep(13, 12, 11);
+            // 256 alpha-equivalent identity lambdas applied to distinct free variables.
+            for (0..256) |k| {
+                const x = eg.Slot.fromIndex(5000);
+                const f = eg.Slot.fromIndex(6000 + k);
+                var vx = try seg.add(.{ .op = 21, .direct_slots = &.{x} });
+                defer vx.deinit(gpa);
+                var vf = try seg.add(.{ .op = 21, .payload = @intCast(k + 1), .direct_slots = &.{f} });
+                defer vf.deinit(gpa);
+                var lam = try seg.add(.{ .op = 22, .binders = &.{x}, .children = &.{vx} });
+                defer lam.deinit(gpa);
+                var app = try seg.add(.{ .op = 23, .children = &.{ lam, vf } });
+                app.deinit(gpa);
+            }
+            const ml = try seg.betaEtaSaturate(21, 22, 23, 4);
+            if (mk < 256 or ml < 256) return error.G13IncompleteBinderReduction;
+            total_ns += elapsedNs(t0, Io.Clock.awake.now(io));
+            total_merges = mk + ml;
+            total_touched = seg.rebuild_classes_touched;
+            seg.deinit();
+        }
+        const avg_ms = @as(f64, @floatFromInt(total_ns)) / @as(f64, @floatFromInt(runs)) / 1e6;
+        try out.print("G13b.256-Einsum+256-Lambda (Inc):          {d:6.3} ms  (merges={}, classes_touched={})\n", .{
+            avg_ms, total_merges, total_touched,
+        });
+    }
+
+    // G13b delta locality: identical local mutation in a 4k-class graph, versus full repair.
+    {
+        const Pair = struct { a: eg.AppliedId, b: eg.AppliedId };
+        const build = struct {
+            fn f(seg: *eg.SlottedEGraph, allocator: Allocator) !Pair {
+                const slot = eg.Slot.fromIndex(50);
+                for (0..4096) |k| {
+                    var app = try seg.add(.{ .op = 99, .payload = @intCast(k), .direct_slots = &.{slot} });
+                    app.deinit(allocator);
+                }
+                var a = try seg.add(.{ .op = 99, .payload = 0, .direct_slots = &.{slot} });
+                errdefer a.deinit(allocator);
+                const b = try seg.add(.{ .op = 99, .payload = 4096, .direct_slots = &.{slot} });
+                return .{ .a = a, .b = b };
+            }
+        }.f;
+        const runs: usize = 5;
+        var delta_ns: u64 = 0;
+        var full_ns: u64 = 0;
+        var delta_touched: usize = 0;
+        var full_touched: usize = 0;
+        for (0..runs) |_| {
+            var delta = eg.SlottedEGraph.init(gpa);
+            defer delta.deinit();
+            var full = eg.SlottedEGraph.init(gpa);
+            defer full.deinit();
+            var dp = try build(&delta, gpa);
+            defer dp.a.deinit(gpa);
+            defer dp.b.deinit(gpa);
+            var fp = try build(&full, gpa);
+            defer fp.a.deinit(gpa);
+            defer fp.b.deinit(gpa);
+            const t0 = Io.Clock.awake.now(io);
+            _ = try delta.unionApplied(dp.a, dp.b);
+            _ = try delta.rebuild();
+            const t1 = Io.Clock.awake.now(io);
+            _ = try full.unionApplied(fp.a, fp.b);
+            _ = try full.rebuildAll();
+            const t2 = Io.Clock.awake.now(io);
+            delta_ns += elapsedNs(t0, t1);
+            full_ns += elapsedNs(t1, t2);
+            delta_touched = delta.rebuild_classes_touched;
+            full_touched = full.rebuild_classes_touched;
+            if (delta_touched > 2 or full_touched < 4096 or
+                !try delta.areEquiv(dp.a, dp.b) or !try full.areEquiv(fp.a, fp.b)) return error.G13DeltaRegression;
+        }
+        const rf: f64 = @floatFromInt(runs);
+        try out.print("G13b.Local delta vs full rebuild (4k cls): {d:6.1} vs {d:6.1} us  (touched {} vs {})\n", .{
+            @as(f64, @floatFromInt(delta_ns)) / rf / 1e3,
+            @as(f64, @floatFromInt(full_ns)) / rf / 1e3,
+            delta_touched,
+            full_touched,
+        });
+    }
+
+    // G13c: CLI DSL Multi-Pass Exact Extraction (`extract-treewidth` + 2D `extract-budget` + `EGRPH02`)
+    {
+        const script = @embedFile("dsl/compiler_multipass.eg");
+        const runs: usize = 30;
+        var total_ns: u64 = 0;
+        for (0..runs) |_| {
+            const t0 = Io.Clock.awake.now(io);
+            var sess = eg.dsl.DslSession.init(gpa);
+            var buf: std.ArrayList(u8) = .empty;
+            try sess.evalSource(script, &buf);
+            buf.deinit(gpa);
+            sess.deinit();
+            total_ns += elapsedNs(t0, Io.Clock.awake.now(io));
+        }
+        const avg_us = @as(f64, @floatFromInt(total_ns)) / @as(f64, @floatFromInt(runs)) / 1e3;
+        try out.print("G13c.CLI DSL (TW + 2D Budget + EGRPH02):   {d:6.1} us\n", .{avg_us});
     }
 
     try out.flush();

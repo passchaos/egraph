@@ -1,0 +1,47 @@
+; G13 compiler pipeline: ordinary egglog-style passes, then egraph's exact
+; extraction and EGRPH02 extensions. Units are illustrative latency/SMEM/regs.
+; Run: zig-out/bin/egraph bench/dsl/compiler_multipass.eg
+; The final snapshot is written to /tmp/egraph-g13-slotted.egsnap.
+(datatype K (Normalize K) (FastSmem K) (Balanced K) (Lite K))
+(rewrite (Normalize x) x)
+(set-cost FastSmem 10)
+(set-cost Balanced 16)
+(set-cost Lite 24)
+(set-resource FastSmem 0 96)
+(set-resource FastSmem 1 64)
+(set-resource Balanced 0 40)
+(set-resource Balanced 1 80)
+(set-resource Lite 0 16)
+(set-resource Lite 1 48)
+
+; Pass 1: normalize the source term.
+(let source (Normalize (Normalize x)))
+(run 2)
+(check (= source x))
+
+; Pass 2: make equivalent kernel implementations available.
+(let s1 (FastSmem source))
+(union s1 (Balanced x))
+(union s1 (Lite x))
+(let s2 (FastSmem s1))
+(union s2 (Balanced s1))
+(union s2 (Lite s1))
+
+; Pass 3: unconstrained latency optimum, then simultaneous hardware ceilings.
+(extract-treewidth s2 8)
+(extract-budget s2 (150 150))
+
+; Slotted tensor contraction, alpha-equivalence, and checksummed persistence.
+(slotted-add a1 1 () (i j) ())
+(slotted-add b1 2 () (j k) ())
+(slotted-add m1 3 () () (a1 b1))
+(slotted-add e1 4 (i j) () (m1))
+(slotted-add a2 1 () (p q) ())
+(slotted-add b2 2 () (q k) ())
+(slotted-add m2 3 () () (a2 b2))
+(slotted-add e2 4 (p q) () (m2))
+(slotted-check-equiv e1 e2)
+(save-snapshot "/tmp/egraph-g13-slotted.egsnap" :slotted)
+(verify-snapshot "/tmp/egraph-g13-slotted.egsnap")
+(load-snapshot "/tmp/egraph-g13-slotted.egsnap")
+(slotted-check-equiv e1 e2)

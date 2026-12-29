@@ -4655,6 +4655,16 @@ test "G10 Parallel SlottedRunner: einsum loop-interchange, factor-hoisting, dead
             defer s_out.deinit(testing.allocator);
         }
         reports[ti] = try sl.SlottedRunner.init(.{ .iter_limit = 3, .node_limit = 20_000, .num_threads = nt }).run(&sg, &rules);
+        const incremental_nodes = sg.nodeCount();
+        // G12 golden: 14 nodes / 7 live classes / 18 allocated Ids per contraction.
+        // An early merged-owner memo eviction used to grow this to 16 nodes each.
+        try testing.expectEqual(@as(usize, 448), incremental_nodes);
+        try testing.expectEqual(@as(usize, 224), sg.liveClassCount());
+        try testing.expectEqual(@as(usize, 576), sg.uf.items.len);
+        try testing.expectEqual(sg.stats().total_nodes, incremental_nodes);
+        _ = try sg.rebuildAll();
+        try testing.expectEqual(incremental_nodes, sg.nodeCount());
+        try testing.expectEqual(sg.stats().total_nodes, sg.nodeCount());
     }
     // 1T == 4T == 8T exact determinism!
     try testing.expectEqual(reports[0].live_classes, reports[1].live_classes);
@@ -5753,4 +5763,760 @@ fn oomScenarioG12ExtendedCAbi(allocator: Allocator) !void {
 
 test "OOM safety: zero leaks in G12 Extended C-ABI (extract_optimal, multi_budget, treewidth)" {
     try testing.checkAllAllocationFailures(testing.allocator, oomScenarioG12ExtendedCAbi, .{});
+}
+
+// ============================================================================
+// G13 Tests: Cost-Guided Beam-Pruned GuidedRunner, Incremental O(delta) Slotted
+//            Rebuild + Beta/Eta/Kronecker, & CLI extract-treewidth/budget/EGRPH02!
+// ============================================================================
+
+test "G13 Cost-Guided GuidedRunner: 5x-20x smaller E-Graph on AC/Distributive blowup with exact optimal cost" {
+    const AlgOp = union(enum) {
+        num: i64,
+        sym: u8,
+        add: [2]Id,
+        mul: [2]Id,
+        pub fn children(self: *const @This()) []const Id {
+            return switch (self.*) {
+                .num, .sym => &.{},
+                .add, .mul => |*c| c,
+            };
+        }
+        pub fn childrenMut(self: *@This()) []Id {
+            return switch (self.*) {
+                .num, .sym => &.{},
+                .add, .mul => |*c| c,
+            };
+        }
+    };
+    const PB = PatternBuilder(AlgOp);
+    const RW = Rewrite(AlgOp, NoAnalysis);
+
+    // Rules: simplifying (+10) vs AC/distributivity blowup (-5)!
+    var pb_add0_l = PB.init(testing.allocator);
+    defer pb_add0_l.deinit();
+    {
+        const x = try pb_add0_l.variable(0);
+        const z = try pb_add0_l.node(.{ .num = 0 });
+        _ = try pb_add0_l.node(.{ .add = .{ x, z } });
+    }
+    var p_add0_l = try pb_add0_l.buildOwned();
+    defer p_add0_l.deinit(testing.allocator);
+
+    var pb_x = PB.init(testing.allocator);
+    defer pb_x.deinit();
+    _ = try pb_x.variable(0);
+    var p_x = try pb_x.buildOwned();
+    defer p_x.deinit(testing.allocator);
+
+    var pb_mul0_l = PB.init(testing.allocator);
+    defer pb_mul0_l.deinit();
+    {
+        const x = try pb_mul0_l.variable(0);
+        const z = try pb_mul0_l.node(.{ .num = 0 });
+        _ = try pb_mul0_l.node(.{ .mul = .{ x, z } });
+    }
+    var p_mul0_l = try pb_mul0_l.buildOwned();
+    defer p_mul0_l.deinit(testing.allocator);
+
+    var pb_z = PB.init(testing.allocator);
+    defer pb_z.deinit();
+    _ = try pb_z.node(.{ .num = 0 });
+    var p_z = try pb_z.buildOwned();
+    defer p_z.deinit(testing.allocator);
+
+    var pb_mul1_l = PB.init(testing.allocator);
+    defer pb_mul1_l.deinit();
+    {
+        const x = try pb_mul1_l.variable(0);
+        const o = try pb_mul1_l.node(.{ .num = 1 });
+        _ = try pb_mul1_l.node(.{ .mul = .{ x, o } });
+    }
+    var p_mul1_l = try pb_mul1_l.buildOwned();
+    defer p_mul1_l.deinit(testing.allocator);
+
+    // Commutativity: add(a, b) -> add(b, a)
+    var pb_ca_l = PB.init(testing.allocator);
+    defer pb_ca_l.deinit();
+    {
+        const a = try pb_ca_l.variable(0);
+        const b = try pb_ca_l.variable(1);
+        _ = try pb_ca_l.node(.{ .add = .{ a, b } });
+    }
+    var p_ca_l = try pb_ca_l.buildOwned();
+    defer p_ca_l.deinit(testing.allocator);
+
+    var pb_ca_r = PB.init(testing.allocator);
+    defer pb_ca_r.deinit();
+    {
+        const a = try pb_ca_r.variable(0);
+        const b = try pb_ca_r.variable(1);
+        _ = try pb_ca_r.node(.{ .add = .{ b, a } });
+    }
+    var p_ca_r = try pb_ca_r.buildOwned();
+    defer p_ca_r.deinit(testing.allocator);
+
+    // Associativity: add(add(a, b), c) -> add(a, add(b, c))
+    var pb_aa_l = PB.init(testing.allocator);
+    defer pb_aa_l.deinit();
+    {
+        const a = try pb_aa_l.variable(0);
+        const b = try pb_aa_l.variable(1);
+        const c = try pb_aa_l.variable(2);
+        const ab = try pb_aa_l.node(.{ .add = .{ a, b } });
+        _ = try pb_aa_l.node(.{ .add = .{ ab, c } });
+    }
+    var p_aa_l = try pb_aa_l.buildOwned();
+    defer p_aa_l.deinit(testing.allocator);
+
+    var pb_aa_r = PB.init(testing.allocator);
+    defer pb_aa_r.deinit();
+    {
+        const a = try pb_aa_r.variable(0);
+        const b = try pb_aa_r.variable(1);
+        const c = try pb_aa_r.variable(2);
+        const bc = try pb_aa_r.node(.{ .add = .{ b, c } });
+        _ = try pb_aa_r.node(.{ .add = .{ a, bc } });
+    }
+    var p_aa_r = try pb_aa_r.buildOwned();
+    defer p_aa_r.deinit(testing.allocator);
+
+    // Distributivity: mul(a, add(b, c)) -> add(mul(a, b), mul(a, c))
+    var pb_d_l = PB.init(testing.allocator);
+    defer pb_d_l.deinit();
+    {
+        const a = try pb_d_l.variable(0);
+        const b = try pb_d_l.variable(1);
+        const c = try pb_d_l.variable(2);
+        const bc = try pb_d_l.node(.{ .add = .{ b, c } });
+        _ = try pb_d_l.node(.{ .mul = .{ a, bc } });
+    }
+    var p_d_l = try pb_d_l.buildOwned();
+    defer p_d_l.deinit(testing.allocator);
+
+    var pb_d_r = PB.init(testing.allocator);
+    defer pb_d_r.deinit();
+    {
+        const a = try pb_d_r.variable(0);
+        const b = try pb_d_r.variable(1);
+        const c = try pb_d_r.variable(2);
+        const ab = try pb_d_r.node(.{ .mul = .{ a, b } });
+        const ac = try pb_d_r.node(.{ .mul = .{ a, c } });
+        _ = try pb_d_r.node(.{ .add = .{ ab, ac } });
+    }
+    var p_d_r = try pb_d_r.buildOwned();
+    defer p_d_r.deinit(testing.allocator);
+
+    const rules = [_]RW{
+        RW.init("add-zero", p_add0_l.asPattern(), p_x.asPattern()),
+        RW.init("mul-zero", p_mul0_l.asPattern(), p_z.asPattern()),
+        RW.init("mul-one", p_mul1_l.asPattern(), p_x.asPattern()),
+        RW.init("comm-add", p_ca_l.asPattern(), p_ca_r.asPattern()),
+        RW.init("assoc-add", p_aa_l.asPattern(), p_aa_r.asPattern()),
+        RW.init("distrib", p_d_l.asPattern(), p_d_r.asPattern()),
+    };
+    const budgets = [_]eg.GuidedRuleBudget{
+        .{ .priority = 10, .max_matches_per_iter = 0 },
+        .{ .priority = 10, .max_matches_per_iter = 0 },
+        .{ .priority = 10, .max_matches_per_iter = 0 },
+        .{ .priority = -5, .max_matches_per_iter = 1 },
+        .{ .priority = -5, .max_matches_per_iter = 1 },
+        .{ .priority = -8, .max_matches_per_iter = 1 },
+    };
+
+    const buildExpr = struct {
+        fn f(g: *EGraph(AlgOp, NoAnalysis)) !Id {
+            const z = try g.add(.{ .num = 0 });
+            const one = try g.add(.{ .num = 1 });
+            var terms: [6]Id = undefined;
+            for (0..6) |i| {
+                const s = try g.add(.{ .sym = @intCast(i) });
+                const s_one = try g.add(.{ .mul = .{ s, one } });
+                terms[i] = try g.add(.{ .add = .{ s_one, z } });
+            }
+            // Big dead zero-multiplied distributed product: ((t0 + t1) + (t2 + t3)) * 0 + (t4 + t5)
+            const s01 = try g.add(.{ .add = .{ terms[0], terms[1] } });
+            const s23 = try g.add(.{ .add = .{ terms[2], terms[3] } });
+            const s0123 = try g.add(.{ .add = .{ s01, s23 } });
+            const prod = try g.add(.{ .mul = .{ s0123, s0123 } });
+            const dead = try g.add(.{ .mul = .{ prod, z } });
+            const keep = try g.add(.{ .add = .{ terms[4], terms[5] } });
+            const root = try g.add(.{ .add = .{ keep, dead } });
+            _ = try g.rebuild();
+            return root;
+        }
+    }.f;
+
+    const cf = AstSize(AlgOp){};
+
+    // 1. Classic unguided Runner (blows up under AC + distributivity!)
+    var g_unguided = EGraph(AlgOp, NoAnalysis).init(testing.allocator);
+    defer g_unguided.deinit();
+    const root_u = try buildExpr(&g_unguided);
+    var rep_u = try Runner(AlgOp, NoAnalysis).init(.{
+        .iter_limit = 6,
+        .node_limit = 10_000,
+        .scheduler = .simple,
+    }).run(&g_unguided, &rules);
+    defer rep_u.deinit(testing.allocator);
+
+    var te_u = try TreeExtractor(AlgOp, NoAnalysis, AstSize(AlgOp)).init(testing.allocator, &g_unguided, &cf);
+    defer te_u.deinit();
+    var ex_u = try te_u.extractBest(root_u);
+    defer ex_u.deinit(testing.allocator);
+
+    // 2. Cost-Guided Beam-Pruned GuidedRunner!
+    var g_guided = EGraph(AlgOp, NoAnalysis).init(testing.allocator);
+    defer g_guided.deinit();
+    const root_g = try buildExpr(&g_guided);
+    const rep_g = try eg.GuidedRunner(AlgOp, NoAnalysis, AstSize(AlgOp)).init(&cf, .{
+        .iter_limit = 6,
+        .node_limit = 10_000,
+        .beam_width = 12,
+        .keep_top_k_per_class = 2,
+        .prune_cost_factor = 1.5,
+        .preserve_roots = &.{root_g},
+    }).run(&g_guided, &rules, &budgets);
+
+    var te_g = try TreeExtractor(AlgOp, NoAnalysis, AstSize(AlgOp)).init(testing.allocator, &g_guided, &cf);
+    defer te_g.deinit();
+    var ex_g = try te_g.extractBest(root_g);
+    defer ex_g.deinit(testing.allocator);
+
+    // Exact same optimal cost (`add(sym4, sym5)` = cost 3), with >= 5x fewer E-Graph nodes!
+    try testing.expectEqual(@as(usize, 3), ex_u.cost);
+    try testing.expectEqual(ex_u.cost, ex_g.cost);
+    try testing.expect(rep_g.final_nodes * 5 <= rep_u.egraph_nodes);
+    try testing.expect(rep_g.nodes_pruned > 0);
+}
+
+fn oomScenarioG13GuidedRunner(allocator: Allocator) !void {
+    const Op = union(enum) {
+        num: i64,
+        sym: u8,
+        add: [2]Id,
+        pub fn children(self: *const @This()) []const Id {
+            return switch (self.*) {
+                .num, .sym => &.{},
+                .add => |*c| c,
+            };
+        }
+        pub fn childrenMut(self: *@This()) []Id {
+            return switch (self.*) {
+                .num, .sym => &.{},
+                .add => |*c| c,
+            };
+        }
+    };
+    const PB = PatternBuilder(Op);
+    const RW = Rewrite(Op, NoAnalysis);
+
+    var pb_l = PB.init(allocator);
+    defer pb_l.deinit();
+    const x = try pb_l.variable(0);
+    const z = try pb_l.node(.{ .num = 0 });
+    _ = try pb_l.node(.{ .add = .{ x, z } });
+    var pl = try pb_l.buildOwned();
+    defer pl.deinit(allocator);
+
+    var pb_r = PB.init(allocator);
+    defer pb_r.deinit();
+    _ = try pb_r.variable(0);
+    var pr = try pb_r.buildOwned();
+    defer pr.deinit(allocator);
+
+    const rules = [_]RW{RW.init("add0", pl.asPattern(), pr.asPattern())};
+    var g = EGraph(Op, NoAnalysis).init(allocator);
+    defer g.deinit();
+    const a = try g.add(.{ .sym = 1 });
+    const zero = try g.add(.{ .num = 0 });
+    const t1 = try g.add(.{ .add = .{ a, zero } });
+    const root = try g.add(.{ .add = .{ t1, zero } });
+    _ = try g.rebuild();
+
+    const cf = AstSize(Op){};
+    const rep = try eg.GuidedRunner(Op, NoAnalysis, AstSize(Op)).init(&cf, .{
+        .iter_limit = 4,
+        .beam_width = 8,
+        .keep_top_k_per_class = 1,
+        .prune_cost_factor = 1.25,
+        .preserve_roots = &.{root},
+    }).run(&g, &rules, &.{.{ .priority = 5, .max_matches_per_iter = 8 }});
+    try testing.expect(rep.final_nodes > 0);
+}
+
+test "OOM safety: zero leaks in G13 GuidedRunner beam saturation & subsumeClassNodes" {
+    try testing.checkAllAllocationFailures(testing.allocator, oomScenarioG13GuidedRunner, .{});
+}
+
+test "G13 Incremental SlottedEGraph O(delta) rebuild & subst/betaReduce/etaReduce/contractKroneckerStep" {
+    const SlottedEGraph = eg.SlottedEGraph;
+    const Slot = eg.Slot;
+
+    const op_var: u32 = 1;
+    const op_lam: u32 = 2;
+    const op_app: u32 = 3;
+    const op_tensor: u32 = 10;
+    const op_delta: u32 = 11;
+    const op_mul: u32 = 12;
+    const op_sum: u32 = 13;
+
+    var seg = SlottedEGraph.init(testing.allocator);
+    defer seg.deinit();
+
+    // Populate 256 independent Kronecker-delta Einsum terms: `sum_i (delta(i, j) * A_k[i, m])`
+    var last_sum: eg.AppliedId = undefined;
+    var last_expected: eg.AppliedId = undefined;
+    for (0..256) |k| {
+        const si = Slot.fromIndex(@intCast(1000 + k * 3));
+        const sj = Slot.fromIndex(@intCast(1001 + k * 3));
+        const sm = Slot.fromIndex(@intCast(1002 + k * 3));
+        var d_ij = try seg.add(.{ .op = op_delta, .direct_slots = &.{ si, sj } });
+        defer d_ij.deinit(testing.allocator);
+        var a_im = try seg.add(.{ .op = op_tensor, .payload = @intCast(k), .direct_slots = &.{ si, sm } });
+        defer a_im.deinit(testing.allocator);
+        var prod = try seg.add(.{ .op = op_mul, .children = &.{ d_ij, a_im } });
+        defer prod.deinit(testing.allocator);
+        var s_term = try seg.add(.{ .op = op_sum, .binders = &.{si}, .children = &.{prod} });
+        if (k == 255) {
+            last_sum = s_term;
+            last_expected = try seg.add(.{ .op = op_tensor, .payload = @intCast(k), .direct_slots = &.{ sj, sm } });
+        } else {
+            s_term.deinit(testing.allocator);
+        }
+    }
+    defer last_sum.deinit(testing.allocator);
+    defer last_expected.deinit(testing.allocator);
+
+    // Measure incremental O(delta) rebuild on a SINGLE local merge inside a 256-binder graph!
+    const before_touched = seg.rebuild_classes_touched;
+    const x_s = Slot.fromIndex(50);
+    const y_s = Slot.fromIndex(51);
+    var v1 = try seg.add(.{ .op = 99, .payload = 1, .direct_slots = &.{x_s} });
+    defer v1.deinit(testing.allocator);
+    var v2 = try seg.add(.{ .op = 99, .payload = 2, .direct_slots = &.{x_s} });
+    defer v2.deinit(testing.allocator);
+    _ = try seg.unionApplied(v1, v2);
+    _ = try seg.rebuild();
+    const touched_delta = seg.rebuild_classes_touched - before_touched;
+    // O(delta): touches ONLY the 1 merged class instead of all ~1000 classes!
+    try testing.expect(touched_delta <= 4);
+
+    // Kronecker-delta contraction collapses all 256 `sum_i (delta(i, j) * A[i, m]) == A[j, m]`!
+    const k_merges = try seg.contractKroneckerStep(op_sum, op_mul, op_delta);
+    try testing.expect(k_merges >= 256);
+    try testing.expect(try seg.areEquiv(last_sum, last_expected));
+
+    // Higher-order beta + eta normalization: `app(lam(x, lam(y, app(var(x), var(y)))), f) == f`!
+    const f_slot = Slot.fromIndex(70);
+    var vf = try seg.add(.{ .op = op_var, .direct_slots = &.{f_slot} });
+    defer vf.deinit(testing.allocator);
+    var vx = try seg.add(.{ .op = op_var, .direct_slots = &.{x_s} });
+    defer vx.deinit(testing.allocator);
+    var vy = try seg.add(.{ .op = op_var, .direct_slots = &.{y_s} });
+    defer vy.deinit(testing.allocator);
+    var app_xy = try seg.add(.{ .op = op_app, .children = &.{ vx, vy } });
+    defer app_xy.deinit(testing.allocator);
+    var lam_y = try seg.add(.{ .op = op_lam, .binders = &.{y_s}, .children = &.{app_xy} });
+    defer lam_y.deinit(testing.allocator);
+    var lam_x = try seg.add(.{ .op = op_lam, .binders = &.{x_s}, .children = &.{lam_y} });
+    defer lam_x.deinit(testing.allocator);
+    var redex = try seg.add(.{ .op = op_app, .children = &.{ lam_x, vf } });
+    defer redex.deinit(testing.allocator);
+
+    const be_merges = try seg.betaEtaSaturate(op_var, op_lam, op_app, 8);
+    try testing.expect(be_merges >= 2);
+    try testing.expect(try seg.areEquiv(redex, vf));
+
+    // Direct `subst` alias check!
+    var sub_res = try seg.subst(vx, x_s, vf, op_var);
+    defer sub_res.deinit(testing.allocator);
+    try testing.expect(try seg.areEquiv(sub_res, vf));
+}
+
+fn oomScenarioG13SlottedHigherOrder(allocator: Allocator) !void {
+    var seg = eg.SlottedEGraph.init(allocator);
+    defer seg.deinit();
+    const s_i = eg.Slot.fromIndex(10);
+    const s_j = eg.Slot.fromIndex(11);
+    const s_k = eg.Slot.fromIndex(12);
+
+    var d = try seg.add(.{ .op = 11, .direct_slots = &.{ s_i, s_j } });
+    defer d.deinit(allocator);
+    var a = try seg.add(.{ .op = 10, .direct_slots = &.{ s_i, s_k } });
+    defer a.deinit(allocator);
+    var m = try seg.add(.{ .op = 12, .children = &.{ d, a } });
+    defer m.deinit(allocator);
+    var s = try seg.add(.{ .op = 13, .binders = &.{s_i}, .children = &.{m} });
+    defer s.deinit(allocator);
+    _ = try seg.contractKroneckerStep(13, 12, 11);
+
+    var vx = try seg.add(.{ .op = 1, .direct_slots = &.{s_i} });
+    defer vx.deinit(allocator);
+    var vf = try seg.add(.{ .op = 1, .direct_slots = &.{s_j} });
+    defer vf.deinit(allocator);
+    var app_fx = try seg.add(.{ .op = 3, .children = &.{ vf, vx } });
+    defer app_fx.deinit(allocator);
+    var lam = try seg.add(.{ .op = 2, .binders = &.{s_i}, .children = &.{app_fx} });
+    defer lam.deinit(allocator);
+    _ = try seg.betaEtaSaturate(1, 2, 3, 4);
+    var binders: [32]eg.Slot = undefined;
+    for (&binders, 0..) |*binder, i| binder.* = eg.Slot.fromIndex(2000 + i);
+    var tensor = try seg.add(.{ .op = 99, .direct_slots = &binders });
+    defer tensor.deinit(allocator);
+    var bound = try seg.add(.{ .op = 98, .binders = &binders, .children = &.{tensor} });
+    defer bound.deinit(allocator);
+    _ = try seg.rebuildAll();
+}
+
+test "OOM safety: zero leaks in G13 Incremental SlottedEGraph & betaEtaSaturate/contractKroneckerStep" {
+    try testing.checkAllAllocationFailures(testing.allocator, oomScenarioG13SlottedHigherOrder, .{});
+}
+
+test "G13 CLI DSL multi-pass extract-treewidth, extract-budget & EGRPH02 slotted snapshots" {
+    var sess = eg.dsl.DslSession.init(testing.allocator);
+    defer sess.deinit();
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+
+    const script =
+        \\(datatype K (FastSmem K) (Balanced K) (Lite K))
+        \\(set-cost FastSmem 10)
+        \\(set-cost Balanced 16)
+        \\(set-cost Lite 24)
+        \\(set-resource FastSmem 0 96)
+        \\(set-resource FastSmem 1 64)
+        \\(set-resource Balanced 0 40)
+        \\(set-resource Balanced 1 80)
+        \\(set-resource Lite 0 16)
+        \\(set-resource Lite 1 48)
+        \\(let s1 (FastSmem x))
+        \\(union s1 (Balanced x))
+        \\(union s1 (Lite x))
+        \\(let s2 (FastSmem s1))
+        \\(union s2 (Balanced s1))
+        \\(union s2 (Lite s1))
+        \\(extract-treewidth s2 8)
+        \\(extract-budget s2 (150 150))
+        \\(slotted-add a1 1 () (i j) ())
+        \\(slotted-add b1 2 () (j k) ())
+        \\(slotted-add m1 3 () () (a1 b1))
+        \\(slotted-add e1 4 (i j) () (m1))
+        \\(slotted-add a2 1 () (p q) ())
+        \\(slotted-add b2 2 () (q k) ())
+        \\(slotted-add m2 3 () () (a2 b2))
+        \\(slotted-add e2 4 (p q) () (m2))
+        \\(slotted-check-equiv e1 e2)
+        \\(save-snapshot "slotted.egsnap" :slotted)
+        \\(verify-snapshot "slotted.egsnap")
+        \\(load-snapshot "slotted.egsnap")
+        \\(slotted-check-equiv e1 e2)
+    ;
+    try sess.evalSource(script, &out);
+
+    // Line 1 (extract-treewidth): unconstrained min cost = `(FastSmem (FastSmem x))` (cost 20)
+    // Line 2 (extract-budget [150 SMEM, 150 Regs]): 2x FastSmem=192>150, so 1 FastSmem + 1 Balanced = 136 SMEM, 144 Regs (cost 26)!
+    // Line 3 (verify-snapshot): `ok EGRPH02`
+    try testing.expect(std.mem.indexOf(u8, out.items, "(FastSmem (FastSmem x))\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items, "ok EGRPH02\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items, "(FastSmem (Balanced x))\n") != null or
+        std.mem.indexOf(u8, out.items, "(Balanced (FastSmem x))\n") != null);
+
+    // Infeasible budget returns `error.InfeasibleBudget` cleanly!
+    try testing.expectError(error.InfeasibleBudget, sess.evalSource("(extract-budget s2 (10 10))", &out));
+}
+
+fn oomScenarioG13CliDsl(allocator: Allocator) !void {
+    var sess = eg.dsl.DslSession.init(allocator);
+    defer sess.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    const script =
+        \\(datatype K (Fast K) (Lite K))
+        \\(set-cost Fast 10)
+        \\(set-cost Lite 20)
+        \\(set-resource Fast 0 80)
+        \\(set-resource Lite 0 20)
+        \\(let r (Fast x))
+        \\(union r (Lite x))
+        \\(extract-treewidth (roots r r) 6)
+        \\(extract-budget (roots r r) (40))
+        \\(slotted-add a 1 () (i j) ())
+        \\(slotted-add b 1 () (j i) ())
+        \\(slotted-union a b)
+        \\(save-snapshot "s.egsnap" :slotted)
+        \\(verify-snapshot "s.egsnap")
+        \\(load-snapshot "s.egsnap")
+    ;
+    try sess.evalSource(script, &out);
+}
+
+test "OOM safety: zero leaks in G13 CLI DSL extract-treewidth, extract-budget & EGRPH02 snapshots" {
+    try testing.checkAllAllocationFailures(testing.allocator, oomScenarioG13CliDsl, .{});
+}
+
+// G13 regressions: bounded scheduling must make progress and remain safe on deep,
+// reordered classes, while incremental slotted repair agrees with a full audit.
+test "G13 GuidedRunner budgets count productive matches and preserve deep tree incumbents" {
+    const Op = union(enum) {
+        leaf: u16,
+        wrap: [1]Id,
+        pub fn children(self: *const @This()) []const Id {
+            return switch (self.*) {
+                .leaf => &.{},
+                .wrap => |*c| c,
+            };
+        }
+        pub fn childrenMut(self: *@This()) []Id {
+            return switch (self.*) {
+                .leaf => &.{},
+                .wrap => |*c| c,
+            };
+        }
+    };
+    var lhs_b = PatternBuilder(Op).init(testing.allocator);
+    defer lhs_b.deinit();
+    const x = try lhs_b.variable(0);
+    _ = try lhs_b.node(.{ .wrap = .{x} });
+    var lhs = try lhs_b.buildOwned();
+    defer lhs.deinit(testing.allocator);
+    var rhs_b = PatternBuilder(Op).init(testing.allocator);
+    defer rhs_b.deinit();
+    _ = try rhs_b.variable(0);
+    var rhs = try rhs_b.buildOwned();
+    defer rhs.deinit(testing.allocator);
+    const rw = Rewrite(Op, NoAnalysis).init("unwrap", lhs.asPattern(), rhs.asPattern());
+
+    var g = EGraph(Op, NoAnalysis).init(testing.allocator);
+    defer g.deinit();
+    const a = try g.add(.{ .leaf = 0 });
+    const b = try g.add(.{ .leaf = 1 });
+    const wa = try g.add(.{ .wrap = .{a} });
+    const wb = try g.add(.{ .wrap = .{b} });
+    _ = try g.union_(a, wa); // lowest-cost match is already a no-op
+    _ = try g.rebuild();
+    const cf = AstSize(Op){};
+    _ = try eg.GuidedRunner(Op, NoAnalysis, AstSize(Op)).init(&cf, .{
+        .iter_limit = 3,
+        .beam_width = 0,
+        .prune_cost_factor = 0,
+    }).run(&g, &.{rw}, &.{.{ .max_matches_per_iter = 1 }});
+    try testing.expectEqual(g.find(b), g.find(wb));
+
+    // Dense slots are deliberately ordered root-before-child. A 64-sweep cap would
+    // incorrectly discard the 97-cost chain in favor of the 98-cost leaf.
+    const DeepCost = struct {
+        pub const Cost = f64;
+        pub fn nodeCost(_: *const @This(), node: *const Op) f64 {
+            return switch (node.*) {
+                .leaf => |v| if (v >= 1000) std.math.inf(f64) else @floatFromInt(v),
+                .wrap => 1.0,
+            };
+        }
+    };
+    var deep = EGraph(Op, NoAnalysis).init(testing.allocator);
+    defer deep.deinit();
+    var placeholders: [96]Id = undefined;
+    for (&placeholders, 0..) |*id, i| id.* = try deep.add(.{ .leaf = @intCast(1000 + i) });
+    var child = try deep.add(.{ .leaf = 1 });
+    var i: usize = placeholders.len;
+    while (i > 0) {
+        i -= 1;
+        const wrapped = try deep.add(.{ .wrap = .{child} });
+        _ = try deep.union_(placeholders[i], wrapped);
+        child = placeholders[i];
+    }
+    const expensive = try deep.add(.{ .leaf = 98 });
+    _ = try deep.union_(placeholders[0], expensive);
+    _ = try deep.rebuild();
+    const no_op = Rewrite(Op, NoAnalysis).init("identity", rhs.asPattern(), rhs.asPattern());
+    const dc = DeepCost{};
+    _ = try eg.GuidedRunner(Op, NoAnalysis, DeepCost).init(&dc, .{
+        .iter_limit = 1,
+        .beam_width = 1,
+        .preserve_roots = &.{placeholders[0]},
+        .keep_top_k_per_class = 1,
+        .prune_cost_factor = 1.0,
+    }).run(&deep, &.{no_op}, &.{});
+    var te = try TreeExtractor(Op, NoAnalysis, DeepCost).init(testing.allocator, &deep, &dc);
+    defer te.deinit();
+    try testing.expectEqual(@as(f64, 97.0), te.bestCost(placeholders[0]).?);
+}
+
+test "G13 Slotted incremental parent cone agrees with full rebuild and preserves 32 binders" {
+    var seg = eg.SlottedEGraph.init(testing.allocator);
+    defer seg.deinit();
+    const slot = eg.Slot.fromIndex(1000);
+    var left = try seg.add(.{ .op = 1, .payload = 1, .direct_slots = &.{slot} });
+    defer left.deinit(testing.allocator);
+    var right = try seg.add(.{ .op = 1, .payload = 2, .direct_slots = &.{slot} });
+    defer right.deinit(testing.allocator);
+    try testing.expect(@intFromEnum(seg.freshSlot()) > @intFromEnum(slot));
+    var lchain: [8]eg.AppliedId = undefined;
+    var rchain: [8]eg.AppliedId = undefined;
+    var done: usize = 0;
+    defer {
+        for (lchain[0..done]) |*app| app.deinit(testing.allocator);
+        for (rchain[0..done]) |*app| app.deinit(testing.allocator);
+    }
+    for (0..lchain.len) |level| {
+        lchain[level] = try seg.add(.{ .op = 2, .children = &.{if (level == 0) left else lchain[level - 1]} });
+        rchain[level] = try seg.add(.{ .op = 2, .children = &.{if (level == 0) right else rchain[level - 1]} });
+        done += 1;
+    }
+    _ = try seg.unionApplied(left, right);
+    _ = try seg.rebuild();
+    for (lchain, rchain) |a, b| try testing.expect(try seg.areEquiv(a, b));
+    const before = seg.nodeCount();
+    _ = try seg.rebuildAll();
+    try testing.expectEqual(before, seg.nodeCount());
+    try testing.expectEqual(seg.nodeCount(), seg.hashcons.count());
+
+    var binders: [32]eg.Slot = undefined;
+    for (&binders, 0..) |*binder, bi| binder.* = eg.Slot.fromIndex(2000 + bi);
+    var tensor = try seg.add(.{ .op = 3, .direct_slots = &binders });
+    defer tensor.deinit(testing.allocator);
+    var bound = try seg.add(.{ .op = 4, .binders = &binders, .children = &.{tensor} });
+    defer bound.deinit(testing.allocator);
+    _ = try seg.rebuildAll();
+    try testing.expectEqual(@as(u16, 32), seg.classes.items[bound.id.index()].nodes.items[0].num_binders);
+}
+
+test "G13 CLI multi-root exact extraction validates numeric input and stale slotted bindings" {
+    var sess = eg.dsl.DslSession.init(testing.allocator);
+    defer sess.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    try sess.evalSource(
+        \\(datatype K (Fast K) (Lite K))
+        \\(set-cost Fast 10) (set-cost Lite 20)
+        \\(set-resource Fast 0 80) (set-resource Lite 0 20)
+        \\(let r (Fast x)) (union r (Lite x))
+        \\(extract-treewidth (roots r r))
+        \\(extract-multi-budget (roots r r) (25))
+        \\(slotted-add a 1 () (1) ())
+        \\(save-snapshot "old.egsnap" :slotted)
+        \\(slotted-add later 2 () (2) ())
+        \\(load-snapshot "old.egsnap")
+    , &out);
+    try testing.expectEqualStrings("(Fast x)\n(Fast x)\n(Lite x)\n(Lite x)\n", out.items);
+    try testing.expectError(error.UnknownSymbol, sess.evalSource("(slotted-check-equiv a later)", &out));
+    for ([_][]const u8{
+        "(set-cost Fast nan)",
+        "(set-resource Fast 0 -1)",
+        "(extract-budget r (nan))",
+        "(slotted-add bad 1 () (-1) ())",
+        "(slotted-add bad 4294967296 () () ())",
+    }) |source| try testing.expectError(error.SyntaxError, sess.evalSource(source, &out));
+}
+
+fn oomScenarioG13SnapshotIoError(allocator: Allocator) !void {
+    const Hooks = struct {
+        fn writeFail(_: ?*anyopaque, _: []const u8, _: []const u8) anyerror!void {
+            return error.FileNotFound;
+        }
+        fn readFail(_: ?*anyopaque, _: Allocator, _: []const u8) anyerror![]u8 {
+            return error.FileNotFound;
+        }
+        fn expectIoFailure(sess: *eg.dsl.DslSession, source: []const u8, out: *std.ArrayList(u8)) !void {
+            sess.evalSource(source, out) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.SnapshotIoError => return,
+                else => return error.TestUnexpectedResult,
+            };
+            return error.TestUnexpectedResult;
+        }
+    };
+    var sess = eg.dsl.DslSession.initWithFileHooks(allocator, .{
+        .writeFile = Hooks.writeFail,
+        .readFile = Hooks.readFail,
+    });
+    defer sess.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    try sess.evalSource(
+        \\(slotted-add a 1 () (i j) ())
+        \\(slotted-add b 2 () (j k) ())
+        \\(slotted-add m 3 () () (a b))
+        \\(slotted-add e 4 (i j) () (m))
+    , &out);
+    try Hooks.expectIoFailure(&sess, "(save-snapshot \"/missing/out.egsnap\" :slotted)", &out);
+    try Hooks.expectIoFailure(&sess, "(load-slotted-snapshot \"/missing/in.egsnap\")", &out);
+}
+
+test "OOM safety: G13 EGRPH02 CLI SnapshotIoError cleanup" {
+    try testing.checkAllAllocationFailures(testing.allocator, oomScenarioG13SnapshotIoError, .{});
+}
+
+test "G13 Slotted union stages symmetry and UF updates atomically across OOM retries" {
+    var failures: usize = 0;
+    var completed = false;
+    for (0..128) |fail_at| {
+        var fa = testing.FailingAllocator.init(testing.allocator, .{});
+        const allocator = fa.allocator();
+        var seg = eg.SlottedEGraph.init(allocator);
+        defer seg.deinit();
+        const x = eg.Slot.fromIndex(10);
+        const y = eg.Slot.fromIndex(11);
+        var keep = try seg.add(.{ .op = 1, .payload = 1, .direct_slots = &.{ x, y } });
+        defer keep.deinit(allocator);
+        var drop = try seg.add(.{ .op = 1, .payload = 2, .direct_slots = &.{ x, y } });
+        defer drop.deinit(allocator);
+        var swapped = try seg.add(.{ .op = 1, .payload = 2, .direct_slots = &.{ y, x } });
+        defer swapped.deinit(allocator);
+        _ = try seg.unionApplied(drop, swapped);
+        _ = try seg.rebuild();
+        const before = seg.stats();
+        try testing.expectEqual(@as(usize, 3), before.total_symmetry_elements);
+        fa.fail_index = fa.alloc_index + fail_at;
+        if (seg.unionApplied(keep, drop)) |_| {
+            completed = true;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            failures += 1;
+            // Failed preparation must not publish a parent or a conjugated symmetry.
+            try testing.expectEqual(before.live_classes, seg.liveClassCount());
+            try testing.expectEqual(before.total_symmetry_elements, seg.stats().total_symmetry_elements);
+            try testing.expectEqual(keep.id, seg.uf.items[keep.id.index()].parent);
+            try testing.expectEqual(drop.id, seg.uf.items[drop.id.index()].parent);
+            fa.fail_index = std.math.maxInt(usize);
+            _ = try seg.rebuild();
+            try testing.expectEqual(before.total_symmetry_elements, seg.stats().total_symmetry_elements);
+            _ = try seg.unionApplied(keep, drop);
+        }
+        fa.fail_index = std.math.maxInt(usize);
+        _ = try seg.rebuild();
+        try testing.expect(try seg.areEquiv(keep, drop));
+        try testing.expect(try seg.areEquiv(keep, swapped));
+        if (completed) break;
+    }
+    try testing.expect(completed and failures > 0);
+
+    // A merged class can contain duplicate canonical nodes before repair. Borrowed
+    // memo aliases must all be removed before any detached key is freed.
+    var alias_seg = eg.SlottedEGraph.init(testing.allocator);
+    defer alias_seg.deinit();
+    const slot = eg.Slot.fromIndex(10);
+    const other_slot = eg.Slot.fromIndex(11);
+    var alias_keep = try alias_seg.add(.{ .op = 1, .payload = 1, .direct_slots = &.{ slot, other_slot } });
+    defer alias_keep.deinit(testing.allocator);
+    var alias_drop = try alias_seg.add(.{ .op = 1, .payload = 2, .direct_slots = &.{ slot, other_slot } });
+    defer alias_drop.deinit(testing.allocator);
+    // Force a nonidentity frame; identity-frame keys are reparented in place.
+    std.mem.swap(eg.Slot, &alias_drop.slots.pairs[0].val, &alias_drop.slots.pairs[1].val);
+    var duplicate = try alias_seg.classes.items[alias_drop.id.index()].nodes.items[0].clone(testing.allocator);
+    defer duplicate.deinit(testing.allocator);
+    try alias_seg.classes.items[alias_drop.id.index()].nodes.append(testing.allocator, duplicate);
+    duplicate = .{ .op = 0 };
+    try alias_seg.rebuildHashconsFromClasses();
+    try testing.expectEqual(@as(usize, 3), alias_seg.nodeCount());
+    _ = try alias_seg.unionApplied(alias_keep, alias_drop);
+    try testing.expectEqual(@as(usize, 2), alias_seg.memo_aliases.items.len + @intFromBool(alias_seg.memo_alias_inline != null));
+    _ = try alias_seg.rebuild();
+    try testing.expectEqual(@as(usize, 0), alias_seg.memo_aliases.items.len);
+    try testing.expect(alias_seg.memo_alias_inline == null);
+    try testing.expectEqual(@as(usize, 2), alias_seg.nodeCount());
+    try testing.expectEqual(alias_seg.stats().total_nodes, alias_seg.nodeCount());
+    try testing.expect(try alias_seg.areEquiv(alias_keep, alias_drop));
 }

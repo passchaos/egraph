@@ -60,3 +60,15 @@ pub const Schedule = union(enum) {
         return .{ .saturate = body };
     }
 };
+
+/// Per-rule priority and match budget for Cost-Guided / Beam-Pruned Saturation (`GuidedRunner`).
+pub const GuidedRuleBudget = struct {
+    /// Maximum productive applications per iteration (`0` = unlimited).
+    /// Already-satisfied/no-op matches do not consume the budget.
+    max_matches_per_iter: usize = 64,
+    /// Higher-priority rules fire first (e.g. simplification/fusion `+10` before AC expansion `-5`).
+    priority: i16 = 0,
+    /// Optional cap on matched root-class cost relative to the minimum cost in the active beam
+    /// (`<= 0.0` disables relative cost filtering).
+    max_cost_ratio: f64 = 0.0,
+};

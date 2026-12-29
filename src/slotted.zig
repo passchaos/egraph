@@ -338,6 +338,16 @@ pub const SymmetryGroup = struct {
         return g;
     }
 
+    pub fn clone(self: *const SymmetryGroup, allocator: Allocator) Allocator.Error!SymmetryGroup {
+        var copy = SymmetryGroup{};
+        errdefer copy.deinit(allocator);
+        try copy.elements.ensureTotalCapacity(allocator, self.elements.items.len);
+        for (self.elements.items) |elem| {
+            copy.elements.appendAssumeCapacity(try elem.clone(allocator));
+        }
+        return copy;
+    }
+
     pub fn contains(self: *const SymmetryGroup, perm: SlotMap) bool {
         for (self.elements.items) |m| {
             if (m.eql(perm)) return true;
@@ -419,6 +429,14 @@ pub const SlottedEGraph = struct {
         public_slots: []Slot = &.{},
         nodes: std.ArrayList(CanonNode) = .empty,
         group: SymmetryGroup = .{},
+        /// Parent classes whose canonical e-nodes reference this e-class (for O(delta) rebuild).
+        parents: std.ArrayList(Id) = .empty,
+
+        pub fn addParent(self: *SlottedClass, allocator: Allocator, pid: Id) Allocator.Error!void {
+            if (std.mem.indexOfScalar(Id, self.parents.items, pid) == null) {
+                try self.parents.append(allocator, pid);
+            }
+        }
 
         pub fn deinit(self: *SlottedClass, allocator: Allocator) void {
             if (self.public_slots.len > 0) allocator.free(self.public_slots);
@@ -428,6 +446,8 @@ pub const SlottedEGraph = struct {
             self.nodes = .empty;
             self.group.deinit(allocator);
             self.group = .{};
+            self.parents.deinit(allocator);
+            self.parents = .empty;
             self.alive = false;
         }
     };
@@ -436,9 +456,21 @@ pub const SlottedEGraph = struct {
     uf: std.ArrayList(UfEntry) = .empty,
     classes: std.ArrayList(SlottedClass) = .empty,
     hashcons: std.HashMapUnmanaged(CanonNode, Id, CanonNodeContext, 80) = .empty,
+    /// Borrowed hashcons keys of merged classes. Keep their old AppliedId aliases
+    /// visible throughout a batch of rewrites, then evict them at the repair boundary.
+    memo_aliases: std.ArrayList(CanonNode) = .empty,
+    /// The common one-node local merge needs no alias-buffer heap allocation.
+    memo_alias_inline: ?CanonNode = null,
+    dirty_worklist: std.ArrayList(Id) = .empty,
+    dirty_mark: std.ArrayList(u8) = .empty,
     dirty: bool = false,
+    hashcons_rebuild_required: bool = false,
     next_slot_id: u32 = 1000,
     redundant_eliminated: usize = 0,
+    /// Live-node count, maintained at mutation commits and snapshot restore.
+    /// Node-limit checks in saturation must not scan every class for every match.
+    total_nodes: usize = 0,
+    rebuild_classes_touched: usize = 0,
 
     pub fn init(allocator: Allocator) SlottedEGraph {
         return .{ .allocator = allocator };
@@ -447,6 +479,8 @@ pub const SlottedEGraph = struct {
     /// Rebuilds the internal `hashcons` map directly from all live classes' canonical
     /// e-nodes (used during zero-realloc `EGRPH02` binary snapshot restore).
     pub fn rebuildHashconsFromClasses(self: *SlottedEGraph) Allocator.Error!void {
+        self.memo_aliases.clearRetainingCapacity();
+        self.memo_alias_inline = null;
         var it = self.hashcons.keyIterator();
         while (it.next()) |k| k.deinit(self.allocator);
         self.hashcons.clearRetainingCapacity();
@@ -455,12 +489,17 @@ pub const SlottedEGraph = struct {
         for (self.classes.items) |c| {
             if (c.alive) total += c.nodes.items.len;
         }
+        self.total_nodes = total;
         if (total > 0) {
             try self.hashcons.ensureTotalCapacity(self.allocator, @intCast(total));
         }
+        for (self.classes.items) |*c| c.parents.clearRetainingCapacity();
         for (self.classes.items) |c| {
             if (!c.alive) continue;
             for (c.nodes.items) |n| {
+                for (n.children) |ch| {
+                    try self.classes.items[self.findRootId(ch.id).index()].addParent(self.allocator, c.id);
+                }
                 const gop = try self.hashcons.getOrPut(self.allocator, n);
                 if (!gop.found_existing) {
                     const cloned = n.clone(self.allocator) catch |e| {
@@ -472,6 +511,83 @@ pub const SlottedEGraph = struct {
                 }
             }
         }
+        self.dirty_worklist.clearRetainingCapacity();
+        self.dirty_mark.clearRetainingCapacity();
+    }
+
+    fn markDirty(self: *SlottedEGraph, cid: Id) Allocator.Error!void {
+        const idx = cid.index();
+        if (idx >= self.classes.items.len) return;
+        if (self.dirty_mark.items.len < self.classes.items.len) {
+            const old_len = self.dirty_mark.items.len;
+            try self.dirty_mark.resize(self.allocator, self.classes.items.len);
+            @memset(self.dirty_mark.items[old_len..], 0);
+        }
+        if (self.dirty_mark.items[idx] == 0) {
+            try self.dirty_worklist.append(self.allocator, cid);
+            self.dirty_mark.items[idx] = 1;
+        }
+    }
+
+    fn evictMemoAliases(self: *SlottedEGraph) void {
+        // Multiple merged nodes can borrow the same key. Remove every alias before
+        // freeing any key, compacting detached ownership into this same buffer;
+        // later duplicate lookups must never hash already-freed child/slot arrays.
+        var inline_owned: ?CanonNode = null;
+        if (self.memo_alias_inline) |key| {
+            if (self.hashcons.fetchRemove(key)) |kv| inline_owned = kv.key;
+            self.memo_alias_inline = null;
+        }
+        var removed: usize = 0;
+        for (self.memo_aliases.items) |key| {
+            if (self.hashcons.fetchRemove(key)) |kv| {
+                self.memo_aliases.items[removed] = kv.key;
+                removed += 1;
+            }
+        }
+        if (inline_owned) |*key| key.deinit(self.allocator);
+        for (self.memo_aliases.items[0..removed]) |*key| key.deinit(self.allocator);
+        self.memo_aliases.clearRetainingCapacity();
+    }
+
+    fn growSymmetry(self: *SlottedEGraph, cid: Id, perm: SlotMap) Allocator.Error!bool {
+        const cls = &self.classes.items[cid.index()];
+        if (perm.isIdentity() or cls.group.contains(perm) or
+            cls.group.elements.items.len >= SymmetryGroup.max_elements) return false;
+        // Publish a closed new group only after its allocations and dirty marks succeed.
+        var group = try cls.group.clone(self.allocator);
+        defer group.deinit(self.allocator);
+        if (!try group.addGenerator(self.allocator, perm)) return false;
+        try self.markDirty(cid);
+        for (cls.parents.items) |pid| try self.markDirty(self.findRootId(pid));
+        cls.group.deinit(self.allocator);
+        cls.group = group;
+        group = .{};
+        self.dirty = true;
+        return true;
+    }
+
+    fn invalidateRebuild(self: *SlottedEGraph) void {
+        // A failed mutation/rebuild remains deinitializable and can be retried using
+        // a full canonical pass rather than losing an unfinished dirty wave.
+        self.dirty = true;
+        self.hashcons_rebuild_required = true;
+        self.dirty_worklist.clearRetainingCapacity();
+        @memset(self.dirty_mark.items, 0);
+    }
+
+    /// Reference/full rebuild for callers that explicitly need a whole-graph audit.
+    pub fn rebuildAll(self: *SlottedEGraph) Allocator.Error!usize {
+        self.invalidateRebuild();
+        return self.rebuild();
+    }
+
+    fn findRootId(self: *const SlottedEGraph, id: Id) Id {
+        var cur = id;
+        while (self.uf.items[cur.index()].parent != cur) {
+            cur = self.uf.items[cur.index()].parent;
+        }
+        return cur;
     }
 
     pub fn deinit(self: *SlottedEGraph) void {
@@ -484,9 +600,19 @@ pub const SlottedEGraph = struct {
         var it = self.hashcons.keyIterator();
         while (it.next()) |k| k.deinit(self.allocator);
         self.hashcons.deinit(self.allocator);
+        self.memo_aliases.deinit(self.allocator);
+
+        self.dirty_worklist.deinit(self.allocator);
+        self.dirty_mark.deinit(self.allocator);
     }
 
-    /// Allocates a globally fresh `Slot` guaranteed distinct from canonical `$0..` and `#0..`.
+    fn reserveSlot(self: *SlottedEGraph, slot: Slot) void {
+        const raw = @intFromEnum(slot);
+        if (raw < Slot.binder_base and raw >= self.next_slot_id) self.next_slot_id = raw + 1;
+    }
+
+    /// Allocates a fresh `Slot` distinct from canonical slots and all supplied free names.
+    /// The free-slot namespace must not be exhausted (`next_slot_id < binder_base`).
     pub fn freshSlot(self: *SlottedEGraph) Slot {
         const s: Slot = @enumFromInt(self.next_slot_id);
         self.next_slot_id += 1;
@@ -502,11 +628,7 @@ pub const SlottedEGraph = struct {
     }
 
     pub fn nodeCount(self: *const SlottedEGraph) usize {
-        var n: usize = 0;
-        for (self.classes.items) |c| {
-            if (c.alive) n += c.nodes.items.len;
-        }
-        return n;
+        return self.total_nodes;
     }
 
     pub fn stats(self: *const SlottedEGraph) SlottedStats {
@@ -670,6 +792,13 @@ pub const SlottedEGraph = struct {
     /// Inserts a slotted e-node with O(1) alpha-equivalence & symmetry-orbit hashconsing!
     /// Caller owns the returned `AppliedId` (call `deinit(allocator)`).
     pub fn add(self: *SlottedEGraph, node: SlottedNode) Allocator.Error!AppliedId {
+        // Caller-provided names may overlap the initial fresh-slot range. Reserve them
+        // before any capture-avoiding beta/substitution helper allocates fresh binders.
+        for (node.binders) |slot| self.reserveSlot(slot);
+        for (node.direct_slots) |slot| self.reserveSlot(slot);
+        for (node.children) |child| {
+            for (child.slots.pairs) |pair| self.reserveSlot(pair.val);
+        }
         var norm = try self.normalizeNode(node);
         errdefer norm.deinit(self.allocator);
 
@@ -701,12 +830,27 @@ pub const SlottedEGraph = struct {
         try cls.nodes.append(self.allocator, norm.shape);
         norm.shape = .{ .op = 0 }; // moved into `cls.nodes`
 
+        // Reserve edges first, but do not publish a not-yet-existing parent Id on OOM.
+        for (cls.nodes.items[0].children) |ch| {
+            const root_ch = self.findRootId(ch.id);
+            try self.classes.items[root_ch.index()].parents.ensureUnusedCapacity(self.allocator, 1);
+        }
         try self.uf.ensureUnusedCapacity(self.allocator, 1);
         try self.classes.ensureUnusedCapacity(self.allocator, 1);
         try self.hashcons.put(self.allocator, shape_for_hc, new_id);
+        shape_for_hc = .{ .op = 0 };
 
+        // Infallible commit: graph nodes, UF, hashcons, and adjacency become visible together.
         self.uf.appendAssumeCapacity(.{ .parent = new_id });
         self.classes.appendAssumeCapacity(cls);
+        self.total_nodes += 1;
+        cls = .{ .id = new_id, .alive = false };
+        for (self.classes.items[new_id.index()].nodes.items[0].children) |ch| {
+            const parent_list = &self.classes.items[self.findRootId(ch.id).index()].parents;
+            if (std.mem.indexOfScalar(Id, parent_list.items, new_id) == null) {
+                parent_list.appendAssumeCapacity(new_id);
+            }
+        }
 
         const out = AppliedId{ .id = new_id, .slots = norm.public_map };
         norm.public_map = .empty;
@@ -720,6 +864,7 @@ pub const SlottedEGraph = struct {
     ///   (dropping redundant/unused slots cleanly, e.g. `mul(x, 0) == 0`)!
     /// Returns `true` if any class or symmetry group changed.
     pub fn unionApplied(self: *SlottedEGraph, a: AppliedId, b: AppliedId) Allocator.Error!bool {
+        errdefer self.invalidateRebuild();
         var ca = try self.findApplied(a);
         defer ca.deinit(self.allocator);
         var cb = try self.findApplied(b);
@@ -732,9 +877,7 @@ pub const SlottedEGraph = struct {
             var auto_perm = try inv_a.compose(cb.slots, self.allocator);
             defer auto_perm.deinit(self.allocator);
 
-            const grew = try self.classes.items[ca.id.index()].group.addGenerator(self.allocator, auto_perm);
-            if (grew) self.dirty = true;
-            return grew;
+            return self.growSymmetry(ca.id, auto_perm);
         }
 
         // Case 2: Merge distinct canonical classes!
@@ -761,29 +904,36 @@ pub const SlottedEGraph = struct {
                 try keep_to_drop_list.append(self.allocator, .{ .key = kp.key, .val = d_slot });
             }
         }
-        const keep_to_drop = try SlotMap.fromPairs(self.allocator, keep_to_drop_list.items);
+        var keep_to_drop = try SlotMap.fromPairs(self.allocator, keep_to_drop_list.items);
+        defer keep_to_drop.deinit(self.allocator);
 
-        // Update Union-Find: `drop -> keep` with `perm = keep_to_drop` (`keep.slots -> drop.slots`)!
-        // Ownership of `keep_to_drop` transfers immediately to `self.uf[drop]`.
-        self.uf.items[drop.id.index()].perm.deinit(self.allocator);
-        self.uf.items[drop.id.index()] = .{
-            .parent = keep.id,
-            .perm = keep_to_drop,
-        };
+        // Prepare all allocations before publishing a new UF parent.
+        var migrated: std.ArrayList(CanonNode) = .empty;
+        defer {
+            for (migrated.items) |*node| node.deinit(self.allocator);
+            migrated.deinit(self.allocator);
+        }
 
         // Migrate `drop`'s symmetry generators (conjugated onto `keep`) and `drop`'s nodes!
         const drop_cls = &self.classes.items[drop.id.index()];
         const keep_cls = &self.classes.items[keep.id.index()];
 
-        if (keep_to_drop.len() == keep_cls.public_slots.len and keep_to_drop.len() == drop_cls.public_slots.len) {
+        var merged_group: ?SymmetryGroup = null;
+        defer if (merged_group) |*group| group.deinit(self.allocator);
+        // The identity contributes nothing; skip its conjugation on the common hot path.
+        if (drop_cls.group.elements.items.len > 1 and keep_to_drop.len() == keep_cls.public_slots.len and
+            keep_to_drop.len() == drop_cls.public_slots.len)
+        {
+            merged_group = try keep_cls.group.clone(self.allocator);
             var drop_to_keep = try keep_to_drop.invert(self.allocator);
             defer drop_to_keep.deinit(self.allocator);
             for (drop_cls.group.elements.items) |g| {
+                if (g.isIdentity()) continue;
                 var tmp = try g.compose(keep_to_drop, self.allocator);
                 defer tmp.deinit(self.allocator);
                 var conj = try drop_to_keep.compose(tmp, self.allocator);
                 defer conj.deinit(self.allocator);
-                _ = try keep_cls.group.addGenerator(self.allocator, conj);
+                _ = try merged_group.?.addGenerator(self.allocator, conj);
             }
         }
 
@@ -801,26 +951,105 @@ pub const SlottedEGraph = struct {
                     if (!p.val.isBinder()) p.val = d2k.applyOrSelf(p.val);
                 }
             }
-            try keep_cls.nodes.append(self.allocator, remapped);
+            try migrated.append(self.allocator, remapped);
         }
+        try keep_cls.nodes.ensureUnusedCapacity(self.allocator, migrated.items.len);
+        try keep_cls.parents.ensureUnusedCapacity(self.allocator, drop_cls.parents.items.len);
+        const same_frame = d2k.len() == keep_cls.public_slots.len and
+            d2k.len() == drop_cls.public_slots.len and d2k.isIdentity();
+        if (!same_frame) {
+            const inline_room: usize = @intFromBool(self.memo_alias_inline == null and drop_cls.nodes.items.len > 0);
+            try self.memo_aliases.ensureUnusedCapacity(self.allocator, drop_cls.nodes.items.len - inline_room);
+        }
+        try self.markDirty(keep.id);
+        for (keep_cls.parents.items) |pid| try self.markDirty(self.findRootId(pid));
+        for (drop_cls.parents.items) |pid| try self.markDirty(self.findRootId(pid));
 
-        // Mark `drop` dead and free its node storage cleanly.
+        // Infallible commit. Evicting these keys now would make later matches in
+        // the same batch recreate equivalent nodes in a different slot frame,
+        // changing symmetry discovery and growing the graph before repair.
+        for (drop_cls.nodes.items) |dn| {
+            if (self.hashcons.getEntry(dn)) |entry| {
+                // Older aliases of already-merged owners were queued at their merge.
+                if (entry.value_ptr.* != drop.id) continue;
+                if (same_frame) {
+                    // An unchanged slot frame needs no alias: the migrated node
+                    // has this exact key, so ordinary dirty-class repair evicts it.
+                    entry.value_ptr.* = keep.id;
+                } else if (self.memo_alias_inline == null) {
+                    self.memo_alias_inline = entry.key_ptr.*;
+                } else {
+                    self.memo_aliases.appendAssumeCapacity(entry.key_ptr.*);
+                }
+            }
+        }
+        for (drop_cls.parents.items) |pid| {
+            if (std.mem.indexOfScalar(Id, keep_cls.parents.items, pid) == null) {
+                keep_cls.parents.appendAssumeCapacity(pid);
+            }
+        }
+        keep_cls.nodes.appendSliceAssumeCapacity(migrated.items);
+        migrated.clearRetainingCapacity();
+        if (merged_group) |group| {
+            keep_cls.group.deinit(self.allocator);
+            keep_cls.group = group;
+            merged_group = null;
+        }
+        self.uf.items[drop.id.index()].perm.deinit(self.allocator);
+        self.uf.items[drop.id.index()] = .{ .parent = keep.id, .perm = keep_to_drop };
+        keep_to_drop = .empty;
         drop_cls.deinit(self.allocator);
         self.dirty = true;
         return true;
     }
 
-    /// Re-canonicalizes all live e-nodes across Union-Find + Symmetry Orbits,
-    /// eliminates redundant symmetric duplicates, and drives congruence closure to fixpoint!
+    /// Incremental O(delta) dirty-class worklist congruence closure!
+    /// Re-normalizes ONLY e-classes affected by merges or symmetry-group growth (plus
+    /// their upward parent cone), updating `hashcons` in place until fixpoint!
     pub fn rebuild(self: *SlottedEGraph) Allocator.Error!usize {
+        errdefer self.invalidateRebuild();
+        if (self.hashcons_rebuild_required) {
+            self.memo_aliases.clearRetainingCapacity();
+            self.memo_alias_inline = null;
+            var it = self.hashcons.keyIterator();
+            while (it.next()) |key| key.deinit(self.allocator);
+            self.hashcons.clearRetainingCapacity();
+            self.hashcons_rebuild_required = false;
+        }
         var total_merges: usize = 0;
-        while (self.dirty) {
+        var wave: std.ArrayList(Id) = .empty;
+        defer wave.deinit(self.allocator);
+
+        while (self.dirty or self.dirty_worklist.items.len > 0) {
+            if (self.dirty_worklist.items.len == 0) {
+                for (self.classes.items, 0..) |c, idx| {
+                    if (c.alive) try self.markDirty(Id.fromIndex(idx));
+                }
+            }
             self.dirty = false;
 
-            // Rebuild hashcons from scratch from canonicalized live nodes!
-            var old_it = self.hashcons.keyIterator();
-            while (old_it.next()) |k| k.deinit(self.allocator);
-            self.hashcons.clearRetainingCapacity();
+            // Drain current dirty wave and clear marks so new merges can re-enqueue cleanly!
+            wave.clearRetainingCapacity();
+            try wave.appendSlice(self.allocator, self.dirty_worklist.items);
+            self.dirty_worklist.clearRetainingCapacity();
+            for (wave.items) |*cid| {
+                if (cid.index() < self.dirty_mark.items.len) self.dirty_mark.items[cid.index()] = 0;
+                cid.* = self.findRootId(cid.*);
+            }
+            // Merges can map several queued Ids to one survivor. Process it once only.
+            std.mem.sort(Id, wave.items, {}, struct {
+                fn less(_: void, a: Id, b: Id) bool {
+                    return a.index() < b.index();
+                }
+            }.less);
+            var wave_len: usize = 0;
+            for (wave.items) |cid| {
+                if (wave_len == 0 or wave.items[wave_len - 1] != cid) {
+                    wave.items[wave_len] = cid;
+                    wave_len += 1;
+                }
+            }
+            wave.shrinkRetainingCapacity(wave_len);
 
             const PendingMerge = struct { a: AppliedId, b: AppliedId };
             var pending: std.ArrayList(PendingMerge) = .empty;
@@ -832,9 +1061,32 @@ pub const SlottedEGraph = struct {
                 pending.deinit(self.allocator);
             }
 
-            for (self.classes.items, 0..) |*cls, cid_idx| {
+            // The batch is over: discard merged-owner aliases before canonical
+            // deduplication. This is O(merged nodes), including duplicate aliases.
+            self.evictMemoAliases();
+
+            // Phase A: Evict stale hashcons entries ONLY for live classes in this dirty wave!
+            for (wave.items) |raw_cid| {
+                const cid = self.findRootId(raw_cid);
+                const cls = &self.classes.items[cid.index()];
                 if (!cls.alive) continue;
-                const cid = Id.fromIndex(cid_idx);
+                for (cls.nodes.items) |cn| {
+                    if (self.hashcons.get(cn)) |owner| {
+                        if (self.findRootId(owner) != cid) continue;
+                        if (self.hashcons.fetchRemove(cn)) |kv| {
+                            var k = kv.key;
+                            k.deinit(self.allocator);
+                        }
+                    }
+                }
+            }
+
+            // Phase B: Re-normalize ONLY dirty classes and re-insert into hashcons!
+            for (wave.items) |raw_cid| {
+                const cid = self.findRootId(raw_cid);
+                const cls = &self.classes.items[cid.index()];
+                if (!cls.alive) continue;
+                self.rebuild_classes_touched += 1;
 
                 var new_nodes: std.ArrayList(CanonNode) = .empty;
                 errdefer {
@@ -842,33 +1094,34 @@ pub const SlottedEGraph = struct {
                     new_nodes.deinit(self.allocator);
                 }
 
+                var class_changed = false;
                 for (cls.nodes.items) |*cn| {
-                    // Re-normalize `cn` as a `SlottedNode` with canonical binder slots `#0..#(nb-1)`.
                     var binder_buf: [16]Slot = undefined;
-                    const nb: usize = @min(cn.num_binders, 16);
-                    for (0..nb) |bi| binder_buf[bi] = Slot.binder(bi);
+                    const nb: usize = cn.num_binders;
+                    const binders = if (nb <= binder_buf.len) binder_buf[0..nb] else try self.allocator.alloc(Slot, nb);
+                    defer if (nb > binder_buf.len) self.allocator.free(binders);
+                    for (binders, 0..) |*binder, bi| binder.* = Slot.binder(bi);
 
                     var norm = try self.normalizeNode(.{
                         .op = cn.op,
                         .payload = cn.payload,
-                        .binders = binder_buf[0..nb],
+                        .binders = binders,
                         .direct_slots = cn.direct_slots,
                         .children = cn.children,
                     });
                     errdefer norm.deinit(self.allocator);
+                    if (!cn.eql(norm.shape)) class_changed = true;
 
-                    // Check congruence / duplicate against `hashcons`!
-                    if (self.hashcons.get(norm.shape)) |other_id| {
+                    if (self.hashcons.get(norm.shape)) |raw_other| {
+                        const other_id = self.findRootId(raw_other);
                         if (other_id == cid) {
-                            // Redundant symmetric duplicate inside the same class -> eliminate!
                             self.redundant_eliminated += 1;
-                            // Also extract self-symmetry if `norm.public_map` is a non-trivial permutation!
                             if (!norm.public_map.isIdentity() and norm.public_map.len() == cls.public_slots.len) {
-                                _ = try cls.group.addGenerator(self.allocator, norm.public_map);
+                                _ = try self.growSymmetry(cid, norm.public_map);
                             }
                             norm.deinit(self.allocator);
                         } else {
-                            // Congruence collision across classes -> schedule slotted union!
+                            try new_nodes.ensureUnusedCapacity(self.allocator, 1);
                             var id_a = try SlotMap.identity(self.allocator, cls.public_slots);
                             errdefer id_a.deinit(self.allocator);
                             var app_b = AppliedId{ .id = other_id, .slots = norm.public_map };
@@ -878,28 +1131,43 @@ pub const SlottedEGraph = struct {
                                 .a = .{ .id = cid, .slots = id_a },
                                 .b = app_b,
                             });
-                            norm.shape.deinit(self.allocator);
+                            // Keep a representative until the scheduled union commits, so
+                            // an allocation failure cannot leave a live class empty.
+                            new_nodes.appendAssumeCapacity(norm.shape);
+                            norm.shape = .{ .op = 0 };
                         }
                         continue;
                     }
 
-                    // Deduplicate inside `new_nodes` (OOM-safe ownership transfer!).
                     try new_nodes.ensureUnusedCapacity(self.allocator, 1);
                     var hc_key = try norm.shape.clone(self.allocator);
                     self.hashcons.put(self.allocator, hc_key, cid) catch |e| {
                         hc_key.deinit(self.allocator);
                         return e;
                     };
+                    for (norm.shape.children) |ch| {
+                        const ch_root = self.findRootId(ch.id);
+                        try self.classes.items[ch_root.index()].addParent(self.allocator, cid);
+                    }
                     new_nodes.appendAssumeCapacity(norm.shape);
                     norm.shape = .{ .op = 0 };
                     norm.public_map.deinit(self.allocator);
                 }
 
+                if (new_nodes.items.len != cls.nodes.items.len) class_changed = true;
+                self.total_nodes = self.total_nodes - cls.nodes.items.len + new_nodes.items.len;
                 for (cls.nodes.items) |*n| n.deinit(self.allocator);
                 cls.nodes.deinit(self.allocator);
                 cls.nodes = new_nodes;
+                new_nodes = .empty;
+                // A changed canonical child shape/slot map can affect grandparents even
+                // when this class did not itself merge. Propagate through the parent cone.
+                if (class_changed) {
+                    for (cls.parents.items) |pid| try self.markDirty(self.findRootId(pid));
+                }
             }
 
+            // Phase C: Apply newly discovered congruence merges (which mark ONLY affected parents dirty!).
             for (pending.items) |pm| {
                 if (try self.unionApplied(pm.a, pm.b)) {
                     total_merges += 1;
@@ -912,6 +1180,17 @@ pub const SlottedEGraph = struct {
     /// Capture-avoiding substitution `root[target_slot := replacement]`!
     /// Automatically allocates fresh binder slots whenever a binder would capture a free
     /// slot in `replacement`, picking an acyclic representative in each visited e-class.
+    /// Clean alias for capture-avoiding substitution `root[target_slot := replacement]`.
+    pub fn subst(
+        self: *SlottedEGraph,
+        root: AppliedId,
+        target_slot: Slot,
+        replacement: AppliedId,
+        op_var: u32,
+    ) Allocator.Error!AppliedId {
+        return self.substitute(root, target_slot, replacement, op_var);
+    }
+
     pub fn substitute(
         self: *SlottedEGraph,
         root: AppliedId,
@@ -1189,6 +1468,114 @@ pub const SlottedEGraph = struct {
         for (matches.items) |m| {
             const lhs = AppliedId{ .id = m.lam_id, .slots = m.lam_slots };
             if (try self.unionApplied(lhs, m.f_app)) merges += 1;
+        }
+        merges += try self.rebuild();
+        return merges;
+    }
+
+    /// Drives capture-avoiding lambda beta-reduction to fixpoint (up to `max_iters`),
+    /// returning total merges performed.
+    pub fn betaReduce(self: *SlottedEGraph, op_var: u32, op_lam: u32, op_app: u32, max_iters: usize) Allocator.Error!usize {
+        var total: usize = 0;
+        for (0..max_iters) |_| {
+            const m = try self.betaReduceStep(op_var, op_lam, op_app);
+            total += m;
+            if (m == 0) break;
+        }
+        return total;
+    }
+
+    /// Drives lambda eta-reduction to fixpoint (up to `max_iters`), returning total merges.
+    pub fn etaReduce(self: *SlottedEGraph, op_var: u32, op_lam: u32, op_app: u32, max_iters: usize) Allocator.Error!usize {
+        var total: usize = 0;
+        for (0..max_iters) |_| {
+            const m = try self.etaReduceStep(op_var, op_lam, op_app);
+            total += m;
+            if (m == 0) break;
+        }
+        return total;
+    }
+
+    /// Joint capture-avoiding Beta + Eta normalization saturating until fixpoint (`max_iters`).
+    pub fn betaEtaSaturate(self: *SlottedEGraph, op_var: u32, op_lam: u32, op_app: u32, max_iters: usize) Allocator.Error!usize {
+        var total: usize = 0;
+        for (0..max_iters) |_| {
+            const mb = try self.betaReduceStep(op_var, op_lam, op_app);
+            const me = try self.etaReduceStep(op_var, op_lam, op_app);
+            total += mb + me;
+            if (mb + me == 0) break;
+        }
+        return total;
+    }
+
+    /// Einsum Kronecker-delta contraction elimination step:
+    /// `sum_i (mul(delta(i, j), expr(i))) -> expr(j)` (and symmetric `mul(expr(i), delta(j, i))`)
+    /// via capture-avoiding slot renaming! Returns number of merges performed.
+    pub fn contractKroneckerStep(self: *SlottedEGraph, op_sum: u32, op_mul: u32, op_delta: u32) Allocator.Error!usize {
+        const MatchItem = struct {
+            sum_id: Id,
+            sum_slots: SlotMap,
+            rhs: AppliedId,
+        };
+        var items: std.ArrayList(MatchItem) = .empty;
+        defer {
+            for (items.items) |*it| {
+                it.sum_slots.deinit(self.allocator);
+                it.rhs.deinit(self.allocator);
+            }
+            items.deinit(self.allocator);
+        }
+
+        for (self.classes.items, 0..) |*cls, cid_idx| {
+            if (!cls.alive) continue;
+            for (cls.nodes.items) |cn| {
+                if (cn.op != op_sum or cn.num_binders != 1 or cn.children.len != 1) continue;
+                const body_app = cn.children[0];
+                const body_cls = &self.classes.items[body_app.id.index()];
+                if (!body_cls.alive) continue;
+
+                for (body_cls.nodes.items) |bcn| {
+                    if (bcn.op != op_mul or bcn.children.len != 2) continue;
+                    for ([_][2]usize{ .{ 0, 1 }, .{ 1, 0 } }) |pair| {
+                        const d_ch = bcn.children[pair[0]];
+                        const e_ch = bcn.children[pair[1]];
+                        const d_cls = &self.classes.items[d_ch.id.index()];
+                        if (!d_cls.alive) continue;
+                        for (d_cls.nodes.items) |dcn| {
+                            if (dcn.op != op_delta or dcn.direct_slots.len != 2 or dcn.children.len != 0) continue;
+                            const s0 = body_app.slots.applyOrSelf(d_ch.slots.applyOrSelf(dcn.direct_slots[0]));
+                            const s1 = body_app.slots.applyOrSelf(d_ch.slots.applyOrSelf(dcn.direct_slots[1]));
+                            const repl_slot: ?Slot = if (s0 == Slot.binder(0) and s1 != Slot.binder(0))
+                                s1
+                            else if (s1 == Slot.binder(0) and s0 != Slot.binder(0))
+                                s0
+                            else
+                                null;
+                            if (repl_slot) |target| {
+                                var renamed = try e_ch.clone(self.allocator);
+                                errdefer renamed.deinit(self.allocator);
+                                for (renamed.slots.pairs) |*p| {
+                                    const in_sum = body_app.slots.applyOrSelf(p.val);
+                                    p.val = if (in_sum == Slot.binder(0)) target else in_sum;
+                                }
+                                var s_map = try SlotMap.identity(self.allocator, cls.public_slots);
+                                errdefer s_map.deinit(self.allocator);
+                                try items.append(self.allocator, .{
+                                    .sum_id = Id.fromIndex(cid_idx),
+                                    .sum_slots = s_map,
+                                    .rhs = renamed,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        var merges: usize = 0;
+        for (items.items) |it| {
+            const lhs = AppliedId{ .id = it.sum_id, .slots = it.sum_slots };
+            if (try self.unionApplied(lhs, it.rhs)) merges += 1;
         }
         merges += try self.rebuild();
         return merges;

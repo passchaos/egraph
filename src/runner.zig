@@ -11,6 +11,7 @@ const Id = id_mod.Id;
 const ParallelPool = parallel_mod.ParallelPool;
 pub const RulesetId = schedule_mod.RulesetId;
 pub const Schedule = schedule_mod.Schedule;
+pub const GuidedRuleBudget = schedule_mod.GuidedRuleBudget;
 
 pub const StopReason = enum {
     saturated,
@@ -1465,6 +1466,471 @@ pub fn ParallelDeltaRunner(comptime Language: type, comptime Analysis: type) typ
             sched: Schedule,
         ) Allocator.Error!RunReport {
             return BaseRunner.init(self.config).runScheduleWithPool(egraph, rulesets, sched, self.pool);
+        }
+    };
+}
+
+// ============================================================================
+// G13: Cost-Guided / Beam-Pruned Equality Saturation (`GuidedRunner`)
+// ============================================================================
+
+pub const GuidedConfig = struct {
+    iter_limit: usize = 30,
+    node_limit: usize = 10_000,
+    /// Lowest-cost class frontier width (`0` = all). Pinned roots/their representative
+    /// cones may exceed this width; they are never discarded just to satisfy the beam.
+    beam_width: usize = 64,
+    /// Fallback per-rule budget when `budgets` slice is empty or shorter than `rules`.
+    default_budget: GuidedRuleBudget = .{},
+    /// Minimum lowest-cost e-nodes always preserved per e-class during subsumption.
+    keep_top_k_per_class: usize = 4,
+    /// Reclaim unused class-node buffer capacity in place after subsumption.
+    compact_subsumed: bool = true,
+    /// Subsume extra nodes in a class whose bottom-up cost exceeds `best_cost * prune_cost_factor`
+    /// (`<= 0.0` disables dominated-node subsumption).
+    prune_cost_factor: f64 = 1.75,
+    /// Optional target root e-classes always pinned inside the active beam.
+    preserve_roots: []const Id = &.{},
+    /// Also pin their current lowest-cost representative's child cone so high-cost
+    /// intermediates needed for simplification are not starved by cheap leaf classes.
+    pin_root_cone: bool = true,
+};
+
+pub const GuidedRunReport = struct {
+    /// `.saturated` means a fixpoint of this guided schedule, not full rule saturation.
+    stop_reason: StopReason = .saturated,
+    /// True when beam/cost/budget filtering or subsumption restricted the search.
+    search_limited: bool = false,
+    iterations: usize = 0,
+    total_matches: usize = 0,
+    total_merges: usize = 0,
+    nodes_pruned: usize = 0,
+    compacted_bytes: usize = 0,
+    peak_nodes: usize = 0,
+    final_nodes: usize = 0,
+    final_classes: usize = 0,
+};
+
+/// Deterministic **Cost-Guided / Beam-Pruned Equality Saturation Runner**:
+/// - Computes bottom-up additive class costs to a worklist fixpoint each iteration.
+///   `CostFn.nodeCost` must be nonnegative; non-finite nodes cannot seed a witness.
+/// - Searches a lowest-cost class frontier plus pinned roots/their representative cone,
+///   prioritizing high-priority rules and productive low-cost matches under per-rule budgets.
+/// - Subsumes alternatives above the current tree-cost cutoff and compacts class buffers,
+///   preserving current minimum tree-cost witnesses and memo deduplication.
+///
+/// This is an opt-in heuristic schedule: a finite beam or subsumption can hide future
+/// rewrites and globally optimal shared DAGs. It does not prove completeness relative
+/// to unrestricted saturation. Use `Runner`/exact extraction when that proof is needed.
+pub fn GuidedRunner(
+    comptime Language: type,
+    comptime Analysis: type,
+    comptime CostFn: type,
+) type {
+    return struct {
+        const Self = @This();
+        pub const EG = egraph_mod.EGraph(Language, Analysis);
+        pub const RW = pattern_mod.Rewrite(Language, Analysis);
+        const Program = machine_mod.CompiledProgram(Language);
+
+        config: GuidedConfig = .{},
+        cost_fn: *const CostFn,
+
+        pub fn init(cost_fn: *const CostFn, config: GuidedConfig) Self {
+            return .{ .config = config, .cost_fn = cost_fn };
+        }
+
+        inline fn nodeCostF64(self: *const Self, node: *const Language) f64 {
+            const raw = self.cost_fn.nodeCost(node);
+            return switch (@typeInfo(@TypeOf(raw))) {
+                .int => @floatFromInt(raw),
+                .float => @floatCast(raw),
+                else => 0.0,
+            };
+        }
+
+        fn computeBottomUpCosts(
+            self: *const Self,
+            egraph: *const EG,
+            costs: *std.ArrayList(f64),
+            queue: *std.ArrayList(usize),
+            in_queue: *std.ArrayList(bool),
+            allocator: Allocator,
+        ) Allocator.Error!void {
+            const class_values = egraph.classValues();
+            const n = class_values.len;
+            try costs.resize(allocator, n);
+            @memset(costs.items, std.math.inf(f64));
+            try queue.resize(allocator, n);
+            try in_queue.resize(allocator, n);
+            @memset(in_queue.items, true);
+            for (queue.items, 0..) |*slot, i| slot.* = i;
+            if (n == 0) return;
+
+            // Dirty-worklist fixed point: no depth/sweep cap, even after dense slots swap.
+            // Each class occurs at most once in this bounded ring queue at a time.
+            var head: usize = 0;
+            var tail: usize = 0;
+            var count = n;
+            while (count > 0) {
+                const slot = queue.items[head];
+                head = (head + 1) % n;
+                count -= 1;
+                in_queue.items[slot] = false;
+                var best = costs.items[slot];
+                for (class_values[slot].nodes.items) |*node| {
+                    var total = self.nodeCostF64(node);
+                    if (!std.math.isFinite(total) or total < 0.0) continue;
+                    for (node.children()) |ch| {
+                        const cs = egraph.classSlot(ch) orelse {
+                            total = std.math.inf(f64);
+                            break;
+                        };
+                        total += costs.items[cs];
+                    }
+                    if (total < best) best = total;
+                }
+                if (best >= costs.items[slot]) continue;
+                costs.items[slot] = best;
+
+                var edge = egraph.parentHead(&class_values[slot]);
+                while (!EG.isParentEnd(edge)) {
+                    const pid = egraph.parentClassIdAt(edge);
+                    edge = egraph.parentNext(edge);
+                    const parent_slot = egraph.classSlot(pid) orelse continue;
+                    if (!in_queue.items[parent_slot]) {
+                        queue.items[tail] = parent_slot;
+                        tail = (tail + 1) % n;
+                        count += 1;
+                        in_queue.items[parent_slot] = true;
+                    }
+                }
+            }
+        }
+
+        pub fn run(
+            self: *const Self,
+            egraph: *EG,
+            rules: []const RW,
+            budgets: []const GuidedRuleBudget,
+        ) Allocator.Error!GuidedRunReport {
+            const allocator = egraph.allocator;
+            if (!egraph.clean) _ = try egraph.rebuild();
+
+            var report = GuidedRunReport{
+                .peak_nodes = egraph.nodeCount(),
+            };
+            if (rules.len == 0) {
+                report.final_nodes = egraph.nodeCount();
+                report.final_classes = egraph.classCount();
+                return report;
+            }
+
+            const compiled = try allocator.alloc(?Program, rules.len);
+            var compiled_init: usize = 0;
+            defer {
+                for (compiled[0..compiled_init]) |*opt_p| {
+                    if (opt_p.*) |*p| p.deinit(allocator);
+                }
+                allocator.free(compiled);
+            }
+            for (rules, 0..) |*rule, i| {
+                compiled[i] = switch (rule.searcher) {
+                    .pattern => |pat| try Program.compile(allocator, pat),
+                    .custom => null,
+                };
+                compiled_init += 1;
+            }
+
+            const RuleOrder = struct {
+                idx: usize,
+                priority: i16,
+                fn lessThan(_: void, a: @This(), b: @This()) bool {
+                    if (a.priority != b.priority) return a.priority > b.priority;
+                    return a.idx < b.idx;
+                }
+            };
+            const rule_order = try allocator.alloc(RuleOrder, rules.len);
+            defer allocator.free(rule_order);
+            for (0..rules.len) |i| {
+                const bud = if (i < budgets.len) budgets[i] else self.config.default_budget;
+                rule_order[i] = .{ .idx = i, .priority = bud.priority };
+            }
+            std.mem.sort(RuleOrder, rule_order, {}, RuleOrder.lessThan);
+
+            const ClassRank = struct {
+                id: Id,
+                cost: f64,
+                fn lessThan(_: void, a: @This(), b: @This()) bool {
+                    if (a.cost != b.cost) return a.cost < b.cost;
+                    return a.id.index() < b.id.index();
+                }
+            };
+            const ScoredMatch = struct {
+                match_idx: usize,
+                cost: f64,
+                root_id: u32,
+                fn lessThan(_: void, a: @This(), b: @This()) bool {
+                    if (a.cost != b.cost) return a.cost < b.cost;
+                    if (a.root_id != b.root_id) return a.root_id < b.root_id;
+                    return a.match_idx < b.match_idx;
+                }
+            };
+            const NodeCostIdx = struct {
+                idx: usize,
+                cost: f64,
+                fn lessThan(_: void, a: @This(), b: @This()) bool {
+                    if (a.cost != b.cost) return a.cost < b.cost;
+                    return a.idx < b.idx;
+                }
+            };
+
+            var class_costs: std.ArrayList(f64) = .empty;
+            defer class_costs.deinit(allocator);
+            var cost_queue: std.ArrayList(usize) = .empty;
+            defer cost_queue.deinit(allocator);
+            var cost_in_queue: std.ArrayList(bool) = .empty;
+            defer cost_in_queue.deinit(allocator);
+            // Stable Id-indexed scores survive swap-removal of dense classes during apply.
+            var costs_by_id: std.ArrayList(f64) = .empty;
+            defer costs_by_id.deinit(allocator);
+            var ranks: std.ArrayList(ClassRank) = .empty;
+            defer ranks.deinit(allocator);
+            var beam_ids: std.ArrayList(Id) = .empty;
+            defer beam_ids.deinit(allocator);
+            var beam_in_set: std.ArrayList(bool) = .empty;
+            defer beam_in_set.deinit(allocator);
+            var matches: std.ArrayList(pattern_mod.Match) = .empty;
+            defer {
+                for (matches.items) |*m| m.deinit(allocator);
+                matches.deinit(allocator);
+            }
+            var scored: std.ArrayList(ScoredMatch) = .empty;
+            defer scored.deinit(allocator);
+            var node_ranks: std.ArrayList(NodeCostIdx) = .empty;
+            defer node_ranks.deinit(allocator);
+            var keep_mask: std.ArrayList(bool) = .empty;
+            defer keep_mask.deinit(allocator);
+
+            var iter: usize = 0;
+            while (iter < self.config.iter_limit) : (iter += 1) {
+                const version_before = egraph.memo_version;
+                try self.computeBottomUpCosts(egraph, &class_costs, &cost_queue, &cost_in_queue, allocator);
+
+                const class_ids = egraph.classIds();
+                const n_classes = class_ids.len;
+                try costs_by_id.resize(allocator, egraph.slab_len);
+                @memset(costs_by_id.items, std.math.inf(f64));
+                for (class_ids, 0..) |cid, slot| costs_by_id.items[cid.index()] = class_costs.items[slot];
+
+                ranks.clearRetainingCapacity();
+                try ranks.ensureTotalCapacity(allocator, n_classes);
+                for (class_ids, 0..) |cid, slot| {
+                    ranks.appendAssumeCapacity(.{ .id = cid, .cost = class_costs.items[slot] });
+                }
+                std.mem.sort(ClassRank, ranks.items, {}, ClassRank.lessThan);
+
+                try beam_in_set.resize(allocator, n_classes);
+                @memset(beam_in_set.items, false);
+                beam_ids.clearRetainingCapacity();
+
+                for (self.config.preserve_roots) |pr| {
+                    if (egraph.classSlot(pr)) |slot| {
+                        if (!beam_in_set.items[slot]) {
+                            beam_in_set.items[slot] = true;
+                            try beam_ids.append(allocator, class_ids[slot]);
+                        }
+                    }
+                }
+
+                if (self.config.pin_root_cone) {
+                    var pinned_i: usize = 0;
+                    while (pinned_i < beam_ids.items.len) : (pinned_i += 1) {
+                        const slot = egraph.classSlot(beam_ids.items[pinned_i]).?;
+                        var best_node: ?*const Language = null;
+                        var best_cost = std.math.inf(f64);
+                        for (egraph.classValues()[slot].nodes.items) |*node| {
+                            var nc = self.nodeCostF64(node);
+                            if (!std.math.isFinite(nc) or nc < 0.0) continue;
+                            for (node.children()) |child| {
+                                const cs = egraph.classSlot(child) orelse {
+                                    nc = std.math.inf(f64);
+                                    break;
+                                };
+                                nc += class_costs.items[cs];
+                            }
+                            if (nc < best_cost or (nc == best_cost and best_node != null and
+                                node.children().len < best_node.?.children().len))
+                            {
+                                best_node = node;
+                                best_cost = nc;
+                            }
+                        }
+                        if (best_node) |node| {
+                            for (node.children()) |child| {
+                                const cs = egraph.classSlot(child) orelse continue;
+                                if (!beam_in_set.items[cs]) {
+                                    beam_in_set.items[cs] = true;
+                                    try beam_ids.append(allocator, class_ids[cs]);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                const max_beam = if (self.config.beam_width == 0) n_classes else @min(self.config.beam_width, n_classes);
+                var min_beam_cost: f64 = std.math.inf(f64);
+                for (ranks.items) |rk| {
+                    if (beam_ids.items.len >= max_beam) break;
+                    const slot = egraph.classSlot(rk.id) orelse continue;
+                    if (!beam_in_set.items[slot]) {
+                        beam_in_set.items[slot] = true;
+                        try beam_ids.append(allocator, rk.id);
+                    }
+                    if (rk.cost < min_beam_cost) min_beam_cost = rk.cost;
+                }
+                if (!std.math.isFinite(min_beam_cost)) min_beam_cost = 1.0;
+                if (beam_ids.items.len < n_classes) report.search_limited = true;
+
+                var iter_merges: usize = 0;
+                var hit_node_limit = false;
+
+                for (rule_order) |ro| {
+                    const r_idx = ro.idx;
+                    const rule = &rules[r_idx];
+                    const bud = if (r_idx < budgets.len) budgets[r_idx] else self.config.default_budget;
+
+                    for (matches.items) |*m| m.deinit(allocator);
+                    matches.clearRetainingCapacity();
+
+                    // Earlier rules may have merged beam roots; avoid duplicate searches.
+                    var beam_len: usize = 0;
+                    for (beam_ids.items) |bid| {
+                        const cid = egraph.find(bid);
+                        if (std.mem.indexOfScalar(Id, beam_ids.items[0..beam_len], cid) == null) {
+                            beam_ids.items[beam_len] = cid;
+                            beam_len += 1;
+                        }
+                    }
+                    beam_ids.shrinkRetainingCapacity(beam_len);
+                    if (compiled[r_idx]) |*prog| {
+                        try prog.runOnClasses(allocator, egraph, beam_ids.items, &matches, null);
+                    } else {
+                        try rule.search(allocator, egraph, &matches, null);
+                    }
+                    if (matches.items.len == 0) continue;
+
+                    scored.clearRetainingCapacity();
+                    try scored.ensureTotalCapacity(allocator, matches.items.len);
+                    for (matches.items, 0..) |m, mi| {
+                        const cid = egraph.find(m.root_id);
+                        // Custom searchers obey the same beam contract as compiled rules.
+                        if (std.mem.indexOfScalar(Id, beam_ids.items, cid) == null) continue;
+                        const c = if (cid.index() < costs_by_id.items.len) costs_by_id.items[cid.index()] else std.math.inf(f64);
+                        if (bud.max_cost_ratio > 0.0 and c > min_beam_cost * bud.max_cost_ratio + 1e-12) {
+                            report.search_limited = true;
+                            continue;
+                        }
+                        scored.appendAssumeCapacity(.{
+                            .match_idx = mi,
+                            .cost = c,
+                            .root_id = @intFromEnum(m.root_id),
+                        });
+                    }
+                    std.mem.sort(ScoredMatch, scored.items, {}, ScoredMatch.lessThan);
+
+                    var productive: usize = 0;
+                    for (scored.items) |sm| {
+                        if (bud.max_matches_per_iter != 0 and productive >= bud.max_matches_per_iter) {
+                            report.search_limited = true;
+                            break;
+                        }
+                        if (egraph.nodeCount() >= self.config.node_limit) {
+                            hit_node_limit = true;
+                            break;
+                        }
+                        report.total_matches += 1;
+                        const before_apply = egraph.memo_version;
+                        if (try rule.applyMatch(egraph, &matches.items[sm.match_idx])) {
+                            iter_merges += 1;
+                        }
+                        // No-op matches must not monopolize a rule's beam budget forever.
+                        if (egraph.memo_version != before_apply) productive += 1;
+                        report.peak_nodes = @max(report.peak_nodes, egraph.nodeCount());
+                    }
+                    if (hit_node_limit) break;
+                }
+
+                _ = try egraph.rebuild();
+                report.total_merges += iter_merges;
+
+                if (self.config.prune_cost_factor > 0.0 and self.config.keep_top_k_per_class > 0) {
+                    try self.computeBottomUpCosts(egraph, &class_costs, &cost_queue, &cost_in_queue, allocator);
+                    const cv = egraph.classValues();
+                    for (cv, 0..) |*cls, slot| {
+                        if (cls.nodes.items.len <= self.config.keep_top_k_per_class) continue;
+                        const best_c = class_costs.items[slot];
+                        if (!std.math.isFinite(best_c)) continue;
+
+                        node_ranks.clearRetainingCapacity();
+                        try node_ranks.ensureTotalCapacity(allocator, cls.nodes.items.len);
+                        for (cls.nodes.items, 0..) |*node, ni| {
+                            var nc = self.nodeCostF64(node);
+                            var ok = std.math.isFinite(nc);
+                            if (ok) {
+                                for (node.children()) |ch| {
+                                    const cs = egraph.classSlot(ch) orelse {
+                                        ok = false;
+                                        break;
+                                    };
+                                    nc += class_costs.items[cs];
+                                }
+                            }
+                            node_ranks.appendAssumeCapacity(.{
+                                .idx = ni,
+                                .cost = if (ok and std.math.isFinite(nc)) nc else std.math.inf(f64),
+                            });
+                        }
+                        std.mem.sort(NodeCostIdx, node_ranks.items, {}, NodeCostIdx.lessThan);
+
+                        try keep_mask.resize(allocator, cls.nodes.items.len);
+                        @memset(keep_mask.items, false);
+                        // Preserve every current minimum-cost witness, including acyclic
+                        // witnesses tied with zero-cost cyclic alternatives.
+                        const cutoff = best_c * @max(1.0, self.config.prune_cost_factor) + 1e-12;
+                        for (node_ranks.items, 0..) |nr, rank_pos| {
+                            if (rank_pos < self.config.keep_top_k_per_class or nr.cost <= cutoff) {
+                                keep_mask.items[nr.idx] = true;
+                            }
+                        }
+                        const dropped = egraph.subsumeClassNodes(slot, keep_mask.items);
+                        report.nodes_pruned += dropped;
+                        if (dropped > 0) report.search_limited = true;
+                        if (dropped > 0 and self.config.compact_subsumed) {
+                            report.compacted_bytes += egraph.compactClassNodes(slot);
+                        }
+                    }
+                }
+
+                const cur_nodes = egraph.nodeCount();
+                if (cur_nodes > report.peak_nodes) report.peak_nodes = cur_nodes;
+                report.iterations = iter + 1;
+
+                if (hit_node_limit) {
+                    report.stop_reason = .node_limit;
+                    break;
+                }
+                if (egraph.memo_version == version_before) {
+                    report.stop_reason = .saturated;
+                    break;
+                }
+            } else {
+                report.stop_reason = .iteration_limit;
+            }
+
+            report.final_nodes = egraph.nodeCount();
+            report.final_classes = egraph.classCount();
+            return report;
         }
     };
 }

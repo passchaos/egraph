@@ -2,8 +2,9 @@
 //!
 //! Runs `egglog`-style S-expression programs from `.eg` files, `-e "..."`, or stdin,
 //! including `(datatype ...)`, `(relation ...)`, `(rule ...)`, `(rewrite ...)`, `(run N)`,
-//! `(extract ...)`, `(query ...)`, `(check ...)`, and G8 SHA-256 `EGRPH01` snapshots
-//! (`(save-snapshot "...")` / `(load-snapshot "...")`).
+//! `(extract ...)`, `(extract-treewidth ...)`, `(extract-budget ...)`, `(query ...)`,
+//! `(check ...)`, and SHA-256 `EGRPH01`/`EGRPH02` snapshots
+//! (`(save-snapshot "..." [:slotted])` / `(load-snapshot "...")`).
 
 const std = @import("std");
 const Io = std.Io;
@@ -78,6 +79,8 @@ pub fn main(init: std.process.Init) !u8 {
                     \\  egraph [file.eg ...]       Run one or more S-expression DSL scripts
                     \\  egraph -e "(...)"          Evaluate inline S-expression script
                     \\  egraph -                   Read S-expression script from stdin
+                    \\Exact extraction: (extract-treewidth expr), (extract-budget expr (caps...))
+                    \\Slotted snapshots: (save-snapshot "path" :slotted), (load-snapshot "path")
                     \\
                 , .{});
                 try out.flush();

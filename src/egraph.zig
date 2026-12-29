@@ -527,6 +527,53 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
             return self.class_ids.items.len;
         }
 
+        /// Subsumes e-nodes selected by the caller's keep mask from `class_values[slot]`.
+        /// Retains memo/origin entries for Id stability and deduplication; matched live
+        /// node lists no longer include the removed alternatives. The caller is responsible
+        /// for preserving extraction witnesses. At least one node must remain in the class.
+        pub fn subsumeClassNodes(self: *Self, slot: usize, keep_mask: []const bool) usize {
+            var cls = &self.class_values.items[slot];
+            if (!cls.nodes.isHeap() or cls.nodes.items.len <= 1) return 0;
+            std.debug.assert(keep_mask.len == cls.nodes.items.len);
+
+            var kept_count: usize = 0;
+            for (keep_mask) |k| {
+                if (k) kept_count += 1;
+            }
+            if (kept_count == 0 or kept_count == cls.nodes.items.len) return 0;
+
+            var write_idx: usize = 0;
+            var dropped: usize = 0;
+            for (cls.nodes.items, 0..) |*node, i| {
+                if (keep_mask[i]) {
+                    if (write_idx != i) cls.nodes.items[write_idx] = node.*;
+                    write_idx += 1;
+                } else {
+                    lang_mod.deinitNode(Language, node, self.allocator);
+                    dropped += 1;
+                }
+            }
+            cls.nodes.shrinkRetainingCapacity(write_idx);
+            self.total_nodes -= dropped;
+            if (dropped > 0) {
+                self.op_index_dirty = true;
+                self.memo_version += 1;
+            }
+            return dropped;
+        }
+
+        /// Shrinks a live class's heap node buffer in place when supported by the
+        /// allocator. Does not renumber Ids or discard memo/origin records.
+        /// Returns the number of bytes reclaimed (zero when resize is unsupported).
+        pub fn compactClassNodes(self: *Self, slot: usize) usize {
+            const nodes = &self.class_values.items[slot].nodes;
+            if (!nodes.isHeap() or nodes.capacity <= nodes.items.len) return 0;
+            const old_cap = nodes.capacity;
+            if (!self.allocator.resize(nodes.items.ptr[0..old_cap], nodes.items.len)) return 0;
+            nodes.capacity = @intCast(nodes.items.len);
+            return (old_cap - nodes.items.len) * @sizeOf(Language);
+        }
+
         /// Total number of e-nodes across all live e-classes in O(1).
         pub inline fn nodeCount(self: *const Self) usize {
             return self.total_nodes;

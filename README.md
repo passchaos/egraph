@@ -40,8 +40,13 @@ A standalone, zero-dependency **Zig 0.16.0** E-Graph, Equality Saturation, and R
   - Minimizes total DAG latency subject to **simultaneous `K`-dimensional (`K = 1..4`) hard cumulative & per-node hardware ceilings** (e.g. Thor SM110 `[SMEM <= 227 KiB, Regs <= 128, Workspace <= 4 MiB]`) using `(K + 1)`-D Pareto-frontier dominance pruning, coordinate-ascent / projected-subgradient Lagrangian dual multipliers (`λ ∈ R^K_+`), weak Lagrangian dual lower bounds, and hard feasibility pruning — solving an 8-layer GPU pipeline under 1D SMEM (`227 KiB`) in **`0.062 ms`** and simultaneous 3D `[SMEM, Regs, Scratch]` ceilings in **`0.116 ms`** (`exact=true`), returning `error.InfeasibleBudget` when unsatisfiable.
 - **Parallel Polynomial-Time Min-Fill Treewidth DP Exact Solver (`src/treewidth.zig`: `TreewidthDagExtractor`, `extractTreewidthOptimal`, `extractTreewidthOptimalParallel`, `extractOptimalAuto`)**:
   - Computes a heap-accelerated incremental Min-Fill elimination tree decomposition (`O(N · tw^3 + N log N)`) and runs a compact sparse 3-state (`{inactive, need_node, has_node}`) bottom-up bag DP backed by dense `AutoArrayHashMapUnmanaged` tables and zero-contention per-worker `ArenaAllocator`s across `ParallelPool` — delivering **bit-exact `1T == 4T == 8T` determinism** and solving **`64L` in `0.780 ms`**, **`128L` in `1.553 ms`**, **`256L` in `2.361 ms` (4T)**, and **`512L` in `4.729 ms` (4T)** (`tw = 4, exact = true`), with `extractOptimalAuto` seamlessly falling back to `OptimalDagExtractor` (BnB) on high-treewidth or cyclic graphs.
-- **SHA-256 Slotted E-Graph Binary Snapshots (`EGRPH02` in `src/snapshot.zig`: `saveSlottedSnapshot`, `loadSlottedSnapshot`, `verifySlottedSnapshot`, `verifyAnySnapshot`)**:
-  - Persists & restores `SlottedEGraph` (`Slot`, `SlotMap` Union-Find chains, `SymmetryGroup` automorphisms, canonical binder/public slots, and hashcons rebuild) with constant-time SHA-256 tamper rejection (`59.9 KB` snapshot: **`save 0.132 ms`**, **`sha256 0.039 ms`**, **`load 0.184 ms`**).
+- **Cost-Guided / Beam-Pruned Equality Saturation (`GuidedRunner`, `GuidedRuleBudget`, `EGraph.subsumeClassNodes` / `compactClassNodes`)**:
+  - Worklist bottom-up additive costs, a lowest-cost frontier plus pinned roots/their current representative cone, deterministic rule priorities, and productive-application budgets prevent no-op matches from starving useful rewrites. Current tree-cost witnesses survive subsumption; unused class-node buffer capacity is compacted when the allocator supports in-place shrinking.
+  - The AC/distributivity fixture reaches **cost `3` with both Zig schedules**, using **`32` vs `202` live nodes (`6.3×` fewer)** in **`0.034–0.035` vs `0.284–0.309 ms` (`8.3×–8.8×` faster)**. This is an **opt-in heuristic**, not a completeness proof for unrestricted saturation or global shared-DAG extraction. Memo/origin records remain for stable Ids and deduplication, so live-node reduction is not a claim of proportional RSS reduction. `GuidedRunReport.search_limited` exposes restricted search.
+- **Incremental Slotted Congruence & Higher-Order Reductions (`src/slotted.zig`)**:
+  - Parent-adjacency dirty-class worklists repair only affected classes and their upward cone, with OOM-safe mutation commits and full-rebuild retry/audit support. Merged memo aliases remain visible throughout each apply batch; identity slot frames are reparented directly, and live-node budget checks are O(1). Capture-avoiding `subst`, `betaReduce` / `etaReduce` / `betaEtaSaturate`, and Einsum `contractKroneckerStep` normalize **256 Einsums + 256 lambda applications in `1.998–2.118 ms`** (`512` merges). Paired 20-run measurements of a local mutation in a 4k-class graph take **`3.63 µs`** vs **`1002.3 µs`** for a full audit (**`276.5×`**), touching **`1` vs `4096`** classes.
+- **SHA-256 Slotted E-Graph Binary Snapshots & Exact-Extraction CLI (`EGRPH02`, `src/cli_dsl.zig`)**:
+  - Persists `SlotMap` UF chains, `SymmetryGroup` automorphisms, and canonical binder/public slots with constant-time digest comparison (`59.9 KB`: **`save 0.131 ms`**, **`verify 0.039 ms`**, **`load 0.209 ms`**). CLI commands include `(save-snapshot ... :slotted)`, auto-detected `(load-snapshot ...)`, `(verify-snapshot ...)`, `(extract-treewidth ...)`, and 1–4D `(extract-budget ...)`, including `(roots e1 e2 ...)` multi-output extraction. The reproducible multi-pass compiler script runs in **`32.3–39.0 µs`** in-process.
 - **Zero-Dependency Extended C99 ABI Library (`libegraph.a` / `libegraph.so`, `include/egraph.h`, `src/c_abi.zig`)**:
   - Opaque-handle C99 ABI (`egraph_new`, `egraph_free`, `egraph_add_node`, `egraph_union`, `egraph_find`, `egraph_rebuild`, `egraph_extract_dag`, `egraph_extract_optimal`, `egraph_extract_multi_budget`, `egraph_extract_treewidth`, `egraph_save_snapshot`, `egraph_load_snapshot`, `egraph_verify_snapshot`, `egraph_dsl_eval`) with zero runtime dependencies (embeddable directly from C/C++/MLIR/Python/Rust; core round-trip **`6.1 µs`**, full Opt + 3D MultiBudget + Treewidth + Verify **`128.9 µs`**).
 - **Standalone Zero-Dependency `egraph` CLI & S-Expression DSL (`zig-out/bin/egraph`, `src/cli.zig`, `src/cli_dsl.zig`)**:
@@ -84,14 +89,20 @@ Measured back-to-back on **ARM64 Linux (`aarch64`, 14 cores, 2.6 GHz)** comparin
 | **G9b. Slotted Lambda Capture-Avoiding Beta + Eta (`50` redexes)** | **0.070 ms** | *(requires de Bruijn)* | *(requires de Bruijn)* | **Zero de Bruijn shifting explosion** |
 | **G9c. Reactive `addAndReSaturate` (`10k` saturated nodes)** | **65.0 µs** (vs `288.7 µs` full) | — | — | **4.4× faster incremental O(delta) re-saturation** |
 | **G9d. Standalone CLI S-Expr DSL End-to-End (+`EGRPH01`)** | **25.8 µs** | — | — | **Zero-dep native `zig-out/bin/egraph` binary** |
-| **G10a. Parallel `SlottedRunner` (128 Einsums, `1T==4T==8T`)** | **9.05 ms** (`896 cls, 1792 nodes`) | *(no slotted saturation)* | *(no slotted saturation)* | **Bit-exact parallel loop-interchange + LICM** |
+| **G10a. Parallel `SlottedRunner` (128 Einsums, `1T==4T==8T`, current G13)** | **6.268–6.543 ms (1T)** (`896 cls, 1792 nodes`) | *(no slotted saturation)* | *(no slotted saturation)* | **G12 retained-node parity restored; all tested thread counts below 9.2 ms** |
 | **G10b. `extractConstrainedOptimal` (8L, `227 KiB` SMEM cap)** | **0.062 ms** (`lat=112 µs, 224 KiB`) | *(requires external ILP)* | *(requires external ILP)* | **Exact hardware-budgeted GPU DAG extraction** |
 | **G11a. 3D `extractMultiBudgetOptimal` (8L `[SMEM, Regs, Scratch]`)** | **0.116 ms** (`lat=138 µs, [212,560,296]`) | *(requires external ILP)* | *(requires external ILP)* | **Simultaneous 3D hardware-budget exact extraction** |
 | **G11b. Treewidth DP Exact 3-Root (`64L` / `128L` Shared Diamonds)** | **0.780 ms (64L)** / **1.553 ms (128L)** | *(requires external ILP)* | *(requires external ILP)* | **`O(N · 2^tw)` exact (`tw=4, max_st=14`, 3.8× faster in G12)** |
 | **G11c. C99 ABI `libegraph` End-to-End (+Extract+`EGRPH01`)** | **6.1 µs** | *(no C99 ABI)* | *(no C99 ABI)* | **Zero-dep `libegraph.{a,so}` + `include/egraph.h`** |
 | **G12a. `EGRPH02` Slotted Snapshot (59.9 KB, SHA-256)** | **0.132 ms save / 0.039 ms verify / 0.184 ms load** | *(no slotted snapshot)* | *(no slotted snapshot)* | **Preserves `SlotMap` + `SymmetryGroup` + tamper-rejected** |
 | **G12b. Parallel Treewidth DP Exact (`256L` / `512L`, 1T → 4T)** | **2.361 ms (256L 4T)** / **4.729 ms (512L 4T)** | *(requires external ILP)* | *(requires external ILP)* | **Bit-exact `1T == 4T == 8T` (`tw=4, max_st=8`)** |
-| **G12c. Extended C99 ABI (`Opt` + 3D `MultiBudget` + `TW` + `Verify`)** | **128.9 µs** | *(no C99 ABI)* | *(no C99 ABI)* | **Full exact hardware-budget & snapshot C99 ABI** |
+| **G12c. Extended C99 ABI (`Opt` + 3D `MultiBudget` + `TW` + `Verify`)** | **136.9 µs** | *(no C99 ABI)* | *(no C99 ABI)* | **Full exact hardware-budget & snapshot C99 ABI** |
+| **G13a. Guided vs Unguided Zig Saturation (AC + Distributivity)** | **0.034–0.035 vs 0.284–0.309 ms (`32` vs `202` live nodes)** | — | — | **`8.3×–8.8×` faster & `6.3×` fewer live nodes; cost `3` for both** |
+| **G13b. 256-Einsum + 256-Lambda Incremental Normalization** | **1.998–2.118 ms** (`512` merges) | *(no native slotted e-graph)* | *(no native slotted e-graph)* | **Parent-worklist slotted congruence + capture-avoiding reductions** |
+| **G13b. Local Mutation vs Full Slotted Rebuild (4k Classes)** | **3.63 vs 1002.3 µs (20 paired runs)** (`1` vs `4096` classes touched) | — | — | **Identical local mutation; sparse-worklist benefit** |
+| **G13c. CLI Multi-Pass (`extract-treewidth` + 2D `extract-budget` + `EGRPH02`)** | **32.3–39.0 µs (in-process)** | — | — | **`bench/dsl/compiler_multipass.eg`; native CLI smoke-tested** |
+
+G13's guided/full and incremental/full comparisons are **Zig-to-Zig comparisons**, not new Rust measurements. Earlier rows retain their verified milestone readings. The dense regression came from prematurely evicting merged-owner memo aliases during a rewrite batch, plus repeated full-class scans for node-limit checks; both are fixed. The unchanged three-iteration G10 forest now retains G12's `1792` nodes and runs in `6.268–6.543 ms` (1T), versus about `9.05 ms` in G12. Full-rebuild parity and `1T == 4T == 8T` tests pass. Shared-host timings vary: cached five-run suites measured sparse repair at `3.9–4.0 µs` vs `937.6–981.7 µs`, while paired 20-run measurements of the byte-identical final implementation measured `3.63` vs `1002.3 µs` (`276.5×`). The first post-build suite had an `8.2 µs` short-kernel timing outlier; unchanged cached reruns and paired measurements verified that this was not a persistent sparse regression. See the [G13 diagnostic report](docs/benchmark-vs-egg-egglog.md#g13-follow-up-dense-slotted-regression-diagnosis-and-fix).
 
 ### Head-to-Head Standalone CLI Benchmark (`zig-out/bin/egraph` ReleaseFast vs Rust `egglog 3.0.0` `--release`)
 
@@ -300,6 +311,32 @@ defer opt.deinit(allocator);
 
 ---
 
+### 4. Multi-Pass CLI, Exact Hardware Budgets & Slotted Snapshots
+
+The checked script [`bench/dsl/compiler_multipass.eg`](bench/dsl/compiler_multipass.eg) runs ordinary `(datatype)`, `(rewrite)`, `(run)`, and `(union)` passes, followed by the native exact-extraction and slotted-snapshot extensions:
+
+```bash
+# Reproduce on this ARM64 host with the pinned Zig 0.16.0 toolchain:
+ZIG=/nav_env/tmp/opencode/zig-aarch64-linux-0.16.0/zig
+"$ZIG" build -Doptimize=ReleaseSafe
+./zig-out/bin/egraph bench/dsl/compiler_multipass.eg
+rm -f /tmp/egraph-g13-slotted.egsnap
+```
+
+Output:
+```text
+(FastSmem (FastSmem x))
+(FastSmem (Balanced x))
+ok EGRPH02
+```
+
+- `(set-cost Ctor latency)` and `(set-resource Ctor dim amount)` set finite nonnegative weights (`dim = 0..3`).
+- `(extract-treewidth expr [max_tw])` requests exact treewidth DAG extraction.
+- `(extract-budget expr (total_caps...) [(node_caps...)])` (alias: `extract-multi-budget`) enforces 1–4 cumulative DAG resource limits plus optional per-node limits; shared nodes are charged once. It is not a lifetime-aware kernel scheduler.
+- Use `(roots e1 e2 ...)` instead of `expr` for shared multi-output extraction.
+- `(slotted-add name op (binders...) (slots...) (children...))`, `(slotted-union a b)`, and `(slotted-check-equiv a b)` construct and audit slotted terms.
+- `(save-snapshot "path" :slotted)` writes `EGRPH02`; `(load-snapshot "path")` auto-detects `EGRPH01`/`EGRPH02`; `(verify-snapshot "path")` checks the header and SHA-256 digest. Snapshots store graph state, not constructor schemas, cost tables, symbol names, or DSL bindings; redeclare the script context in a fresh process. These extraction/slotted commands are extensions, not commands accepted by unmodified Rust `egglog`.
+
 ## Architecture & Module Map
 
 | File | Responsibility |
@@ -309,11 +346,11 @@ defer opt.deinit(allocator);
 | `src/language.zig` | Comptime language validation, fast FxHash/wyhash mixer, `opTag`, `SmallIds(N)`, `RecExpr`, `DagExpr` |
 | `src/hashcons.zig` | Single-allocation SIMD `@Vector(16, u8)` Swiss-Tag open-addressed `FlatHashcons` (NEON `CMEQ.16B` / SSE2 `PCMPEQB`) |
 | `src/analysis.zig` | `DidMerge`, `NoAnalysis`, `KnownSign`, `I64Interval`, `F64FiniteRange`, `IntervalData`, `ProductAnalysis`, `IntervalAnalysis`, & `ConditionalPredicates` |
-| `src/egraph.zig` | `EGraph(Language, Analysis)`, chunked node slab, 8-byte parent handles, deferred congruence closure, op-tag index, epoch tracking |
+| `src/egraph.zig` | `EGraph(Language, Analysis)`, chunked node slab, 8-byte parent handles, deferred congruence closure, op-tag index, epoch tracking, live-node subsumption/compaction |
 | `src/machine.zig` | Flat-bytecode compiled E-Machine (`CompiledProgram`) with clean-egraph fast paths & ground-constant hoisting |
 | `src/pattern.zig` | `Var`, inline `Subst`, `Pattern`, `PatternBuilder`, `Rewrite`, `MultiPattern`, `MultiRewrite` |
-| `src/schedule.zig` | Composable `RulesetId` and `Schedule` combinators (`run_ruleset`, `seq`, `repeat`, `saturate`) |
-| `src/runner.zig` | Bounded `Runner` (`run`, `runWithPool`, `runSchedule`, `runScheduleWithPool`), pre-warmed `ParallelDeltaRunner`, `SimpleScheduler`, `BackoffScheduler` |
+| `src/schedule.zig` | Composable `RulesetId`/`Schedule` combinators and per-rule `GuidedRuleBudget` priorities/limits |
+| `src/runner.zig` | Bounded `Runner`, pre-warmed `ParallelDeltaRunner`, backoff scheduling, and opt-in cost-guided `GuidedRunner` |
 | `src/parallel.zig` | Zero-dependency futex-backed `ParallelPool` for deterministic multi-core search & WCOJ |
 | `src/relational.zig` | Columnar SoA `Relation`/`Database`, `delete`/`subsume`/compaction, adaptive congruence closure, radix-sorted `PackedTrie`, WCOJ `FreeJoin`, semi-naive `runRules`/`runSchedule` |
 | `src/semi_naive.zig` | Semi-naive `DeltaNodeTracker`, relational `DeltaPlan`/`DeltaPartition`, and version-validated persistent `TrieCache` |
@@ -321,7 +358,12 @@ defer opt.deinit(allocator);
 | `src/extract.zig` | `CostOps`, `AstSize`, `AstDepth`, `MeasuredCost`, `TreeExtractor`, `DagExtractor`, & Bitset-Dominator/Tarjan-SCC `OptimalDagExtractor` / `extractMultiRootOptimal` |
 | `src/explain.zig` | Opt-in Nieuwenhuis-Oliveras LCA `ExplanationForest` + BFS shortest-proof compression |
 | `src/serialize.zig` | Zero-dependency Graphviz `.dot` and `egraph-serialize`-compatible JSON exporters |
-| `src/tests.zig` | 43 unit, ML fusion, physics/symbolic, relational, semi-naive, colored E-graph, lattice interval, parallel delta, 24L exact multi-root DAG, & exhaustive OOM tests |
+| `src/snapshot.zig` | SHA-256 `EGRPH01`/`EGRPH02` persistence and zero-allocation verification |
+| `src/slotted.zig` | Slot-mapped alpha-equivalence, symmetry groups, incremental congruence, higher-order/Einsum reductions, and `SlottedRunner` |
+| `src/treewidth.zig` | Min-Fill tree decomposition, serial/parallel bag DP, and hybrid exact extraction |
+| `src/cli_dsl.zig`, `src/cli.zig` | Standalone DSL/CLI, resource-cost tables, exact extraction, and slotted snapshots |
+| `src/c_abi.zig`, `include/egraph.h` | Opaque-handle C99 ABI for `libegraph.a`/`libegraph.so` |
+| `src/tests.zig` | 84 tests covering engine, relational/parallel/colored/slotted capabilities, snapshots, exact extraction, C ABI, guided scheduling, exhaustive OOM paths, and atomic mutation retries |
 | `bench/bench.zig` | Core microbenchmark suite (`zig build bench -Doptimize=ReleaseFast`) |
 | `bench/vs_egg_egglog.zig` | Reproducible head-to-head + 1T/4T/8T parallel suite (`zig build bench-vs -Doptimize=ReleaseFast`) |
 

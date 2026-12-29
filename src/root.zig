@@ -72,8 +72,12 @@ pub const IterationStats = runner.IterationStats;
 pub const RunReport = runner.RunReport;
 pub const Runner = runner.Runner;
 pub const ParallelDeltaRunner = runner.ParallelDeltaRunner;
+pub const GuidedConfig = runner.GuidedConfig;
+pub const GuidedRunReport = runner.GuidedRunReport;
+pub const GuidedRunner = runner.GuidedRunner;
 pub const RulesetId = schedule.RulesetId;
 pub const Schedule = schedule.Schedule;
+pub const GuidedRuleBudget = schedule.GuidedRuleBudget;
 
 pub const ExtractError = extract.ExtractError;
 pub const CostOps = extract.CostOps;
