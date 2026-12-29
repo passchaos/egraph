@@ -1286,6 +1286,9 @@ pub fn DagExtractor(comptime Language: type, comptime Analysis: type, comptime C
                         var cycle_hit = false;
 
                         for (swap_buf.items) |sw| {
+                            // An earlier ancestor swap can deactivate a later parent.
+                            // Inactive choices own no child references to remove.
+                            if (inc.ref_cnt[sw.u] == 0) continue;
                             const old_cand = candidates_per_class[sw.u][node_to_cand[sw.u][sw.old_ni]];
                             const new_cand = candidates_per_class[sw.u][node_to_cand[sw.u][sw.new_ni]];
                             const new_ch = all_children.items[new_cand.children_start .. new_cand.children_start + new_cand.children_len];
@@ -1306,6 +1309,9 @@ pub fn DagExtractor(comptime Language: type, comptime Analysis: type, comptime C
                             best_choice[sw.u] = sw.new_ni;
                             delta_add = Ops.add(delta_add, Ops.add(new_cand.self_cost, try inc.addChildren(new_ch)));
                             delta_rem = Ops.add(delta_rem, Ops.add(old_cand.self_cost, try inc.removeChildren(old_ch)));
+                            // Keep only actually applied swaps in the rollback prefix;
+                            // skipped inactive entries need not form a contiguous prefix.
+                            swap_buf.items[applied] = sw;
                             applied += 1;
                         }
 
@@ -1320,6 +1326,8 @@ pub fn DagExtractor(comptime Language: type, comptime Analysis: type, comptime C
                             while (k > 0) {
                                 k -= 1;
                                 const sw = swap_buf.items[k];
+                                // Undoing later swaps restores this class's live state.
+                                std.debug.assert(inc.ref_cnt[sw.u] != 0);
                                 const old_cand = candidates_per_class[sw.u][node_to_cand[sw.u][sw.old_ni]];
                                 const new_cand = candidates_per_class[sw.u][node_to_cand[sw.u][sw.new_ni]];
                                 const old_ch = all_children.items[old_cand.children_start .. old_cand.children_start + old_cand.children_len];

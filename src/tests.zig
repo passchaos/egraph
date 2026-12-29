@@ -6520,3 +6520,775 @@ test "G13 Slotted union stages symmetry and UF updates atomically across OOM ret
     try testing.expectEqual(alias_seg.stats().total_nodes, alias_seg.nodeCount());
     try testing.expect(try alias_seg.areEquiv(alias_keep, alias_drop));
 }
+
+const PeakSmallCost = struct {
+    pub const Cost = f64;
+    pub fn nodeCost(_: *const @This(), node: *const Math) f64 {
+        return switch (node.*) {
+            .sym => 1,
+            .add => 1,
+            .mul => 2,
+            else => 0,
+        };
+    }
+    pub fn outputBytes(_: *const @This(), node: *const Math) u64 {
+        return switch (node.*) {
+            .sym => 80,
+            .add => 64,
+            .mul => 16,
+            else => 0,
+        };
+    }
+};
+
+fn peakSmallGraph(allocator: Allocator) !struct { graph: EGraph(Math, NoAnalysis), root: Id } {
+    var graph = EGraph(Math, NoAnalysis).init(allocator);
+    errdefer graph.deinit();
+    const a = try graph.add(.{ .sym = 1 });
+    const b = try graph.add(.{ .sym = 2 });
+    const root = try graph.add(.{ .add = .{ a, b } });
+    const compact = try graph.add(.{ .mul = .{ a, b } });
+    _ = try graph.union_(root, compact);
+    _ = try graph.rebuild();
+    return .{ .graph = graph, .root = root };
+}
+
+test "G14 peak-live-memory extraction chooses latency subject to actual liveness" {
+    var fixture = try peakSmallGraph(testing.allocator);
+    defer fixture.graph.deinit();
+    const cost = PeakSmallCost{};
+    var limited = try eg.extractPeakMemoryOptimal(Math, NoAnalysis, PeakSmallCost, testing.allocator, &fixture.graph, &cost, &.{fixture.root}, .{ .memory_budget = 200 });
+    defer limited.deinit(testing.allocator);
+    try testing.expect(limited.is_exact);
+    try testing.expectEqual(@as(f64, 4), limited.cost);
+    try testing.expectEqual(@as(u64, 176), limited.peak_bytes);
+    try testing.expectEqual(limited.peak_bytes, try eg.verifyPeakSchedule(Math, PeakSmallCost, testing.allocator, &cost, &limited.dag, limited.schedule));
+    var roomy = try eg.extractPeakMemoryOptimal(Math, NoAnalysis, PeakSmallCost, testing.allocator, &fixture.graph, &cost, &.{fixture.root}, .{ .memory_budget = 224 });
+    defer roomy.deinit(testing.allocator);
+    try testing.expect(roomy.is_exact);
+    try testing.expectEqual(@as(f64, 3), roomy.cost);
+    try testing.expectEqual(@as(u64, 224), roomy.peak_bytes);
+    try testing.expectError(error.InfeasibleBudget, eg.extractPeakMemoryOptimal(Math, NoAnalysis, PeakSmallCost, testing.allocator, &fixture.graph, &cost, &.{fixture.root}, .{ .memory_budget = 175 }));
+    try testing.expectError(error.SearchLimitExceeded, eg.extractPeakMemoryOptimal(Math, NoAnalysis, PeakSmallCost, testing.allocator, &fixture.graph, &cost, &.{fixture.root}, .{ .memory_budget = 224, .max_states = 1 }));
+}
+
+fn oomPeakSmall(allocator: Allocator) !void {
+    var fixture = try peakSmallGraph(allocator);
+    defer fixture.graph.deinit();
+    const cost = PeakSmallCost{};
+    var result = try eg.extractPeakMemoryOptimal(Math, NoAnalysis, PeakSmallCost, allocator, &fixture.graph, &cost, &.{fixture.root}, .{ .memory_budget = 200 });
+    defer result.deinit(allocator);
+    try testing.expectEqual(@as(u64, 176), result.peak_bytes);
+    try testing.expect(result.is_exact);
+}
+
+test "OOM safety: G14 peak-live-memory frontier extraction" {
+    try testing.checkAllAllocationFailures(testing.allocator, oomPeakSmall, .{});
+}
+
+const PeakOracleCost = struct {
+    pub const Cost = f64;
+    pub fn nodeCost(_: *const @This(), node: *const Math) f64 {
+        return switch (node.*) {
+            .add => 1,
+            .sub => 2,
+            .div => 3,
+            .mul => 4,
+            else => 0,
+        };
+    }
+    pub fn outputBytes(_: *const @This(), node: *const Math) u64 {
+        return switch (node.*) {
+            .sym => |s| 15 + @as(u64, s % 5) * 7,
+            .add => 23,
+            .sub => 9,
+            .div => 13,
+            .mul => 5,
+            else => 0,
+        };
+    }
+    pub fn scratchBytes(_: *const @This(), node: *const Math) u64 {
+        return switch (node.*) {
+            .sub => 6,
+            .div => 4,
+            .num, .sym => 0,
+            else => 2,
+        };
+    }
+};
+
+// Independent exhaustive oracle: choose every e-node assignment, determine its
+// root cone, then enumerate every legal execution order. Liveness is recomputed
+// from future consumers, rather than using the extractor's frontier state.
+fn brutePeakOracle(comptime Language: type, comptime CF: type, graph: *const EGraph(Language, NoAnalysis), cf: *const CF, roots: []const Id, budget: u64) struct { cost: f64, peak: u64 } {
+    const Context = struct {
+        graph: *const EGraph(Language, NoAnalysis),
+        cf: *const CF,
+        count: usize,
+        root_bits: u16 = 0,
+        active: u16 = 0,
+        choices: [8]usize = .{0} ** 8,
+        budget: u64,
+        current_cost: f64 = 0,
+        best_cost: f64 = std.math.inf(f64),
+        best_peak: u64 = std.math.maxInt(u64),
+        fn bit(u: usize) u16 {
+            return @as(u16, 1) << @as(u4, @intCast(u));
+        }
+        fn node(c: *@This(), u: usize) *const Language {
+            return &c.graph.classValues()[u].nodes.items[c.choices[u]];
+        }
+        fn hasChild(c: *@This(), parent: usize, child: usize) bool {
+            for (c.node(parent).children()) |id| if (c.graph.classSlot(id).? == child) return true;
+            return false;
+        }
+        fn liveBytes(c: *@This(), executed: u16) u64 {
+            var sum: u64 = 0;
+            for (0..c.count) |u| {
+                if (executed & bit(u) == 0) continue;
+                var keep = c.root_bits & bit(u) != 0;
+                for (0..c.count) |p| {
+                    if (c.active & bit(p) != 0 and executed & bit(p) == 0 and c.hasChild(p, u)) keep = true;
+                }
+                if (keep) sum += c.cf.outputBytes(c.node(u));
+            }
+            return sum;
+        }
+        fn schedule(c: *@This(), executed: u16, peak: u64) void {
+            if (executed == c.active) {
+                if (c.current_cost < c.best_cost or (c.current_cost == c.best_cost and peak < c.best_peak)) {
+                    c.best_cost = c.current_cost;
+                    c.best_peak = peak;
+                }
+                return;
+            }
+            for (0..c.count) |u| {
+                if (c.active & bit(u) == 0 or executed & bit(u) != 0) continue;
+                var ready = true;
+                for (c.node(u).children()) |ch| {
+                    if (executed & bit(c.graph.classSlot(ch).?) == 0) ready = false;
+                }
+                if (!ready) continue;
+                const scratch = if (@hasDecl(CF, "scratchBytes")) c.cf.scratchBytes(c.node(u)) else 0;
+                const next_peak = @max(peak, c.liveBytes(executed) + c.cf.outputBytes(c.node(u)) + scratch);
+                if (next_peak <= c.budget) c.schedule(executed | bit(u), next_peak);
+            }
+        }
+        fn select(c: *@This(), u: usize) void {
+            if (u < c.count) {
+                for (0..c.graph.classValues()[u].nodes.items.len) |choice| {
+                    c.choices[u] = choice;
+                    c.select(u + 1);
+                }
+                return;
+            }
+            c.active = c.root_bits;
+            var changed = true;
+            while (changed) {
+                changed = false;
+                for (0..c.count) |v| {
+                    if (c.active & bit(v) == 0) continue;
+                    for (c.node(v).children()) |ch| {
+                        const mask = bit(c.graph.classSlot(ch).?);
+                        if (c.active & mask == 0) {
+                            c.active |= mask;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            c.current_cost = 0;
+            for (0..c.count) |v| {
+                if (c.active & bit(v) != 0) c.current_cost += c.cf.nodeCost(c.node(v));
+            }
+            c.schedule(0, 0);
+        }
+    };
+    std.debug.assert(graph.classValues().len <= 8);
+    var context = Context{ .graph = graph, .cf = cf, .count = graph.classValues().len, .budget = budget };
+    for (roots) |r| context.root_bits |= Context.bit(graph.classSlot(r).?);
+    context.select(0);
+    return .{ .cost = context.best_cost, .peak = context.best_peak };
+}
+
+test "G14 peak extractor matches exhaustive kernel-choice and topological-order oracles" {
+    const cf = PeakOracleCost{};
+    var graph = EGraph(Math, NoAnalysis).init(testing.allocator);
+    defer graph.deinit();
+    const a = try graph.add(.{ .sym = 1 });
+    const b = try graph.add(.{ .sym = 2 });
+    const left = try graph.add(.{ .sub = .{ a, b } });
+    const right = try graph.add(.{ .div = .{ a, a } });
+    const root = try graph.add(.{ .add = .{ left, right } });
+    const compact = try graph.add(.{ .mul = .{ left, right } });
+    _ = try graph.union_(root, compact);
+    _ = try graph.rebuild();
+    for ([_]u64{ 32, 40, 48, 64, 80, 96, 128 }) |budget| {
+        for (0..2) |pinned| {
+            const root_list: []const Id = if (pinned == 0) &.{root} else &.{ root, a };
+            const oracle = brutePeakOracle(Math, PeakOracleCost, &graph, &cf, root_list, budget);
+            if (!std.math.isFinite(oracle.cost)) {
+                try testing.expectError(error.InfeasibleBudget, eg.extractPeakMemoryOptimal(Math, NoAnalysis, PeakOracleCost, testing.allocator, &graph, &cf, root_list, .{ .memory_budget = budget }));
+            } else {
+                var result = try eg.extractPeakMemoryOptimal(Math, NoAnalysis, PeakOracleCost, testing.allocator, &graph, &cf, root_list, .{ .memory_budget = budget });
+                defer result.deinit(testing.allocator);
+                try testing.expect(result.is_exact);
+                try testing.expectEqual(oracle.cost, result.cost);
+                try testing.expect(result.peak_bytes <= budget);
+                try testing.expectEqual(result.peak_bytes, try eg.verifyPeakSchedule(Math, PeakOracleCost, testing.allocator, &cf, &result.dag, result.schedule));
+            }
+        }
+    }
+    // Dependency-changing shortcut: the unneeded B/left/right classes must not execute.
+    const shortcut = try graph.add(.{ .sub = .{ a, a } });
+    _ = try graph.union_(root, shortcut);
+    _ = try graph.rebuild();
+    for ([_]u64{ 32, 40, 48, 64, 96 }) |budget| {
+        const oracle = brutePeakOracle(Math, PeakOracleCost, &graph, &cf, &.{root}, budget);
+        if (!std.math.isFinite(oracle.cost)) {
+            try testing.expectError(error.InfeasibleBudget, eg.extractPeakMemoryOptimal(Math, NoAnalysis, PeakOracleCost, testing.allocator, &graph, &cf, &.{root}, .{ .memory_budget = budget }));
+        } else {
+            var result = try eg.extractPeakMemoryOptimal(Math, NoAnalysis, PeakOracleCost, testing.allocator, &graph, &cf, &.{root}, .{ .memory_budget = budget });
+            defer result.deinit(testing.allocator);
+            try testing.expect(result.is_exact);
+            try testing.expectEqual(oracle.cost, result.cost);
+            try testing.expect(result.peak_bytes <= budget);
+        }
+    }
+}
+
+test "G14 peak extractor rejects cyclic assignments without misreporting memory infeasibility" {
+    var graph = EGraph(Math, NoAnalysis).init(testing.allocator);
+    defer graph.deinit();
+    const a = try graph.add(.{ .sym = 1 });
+    const b = try graph.add(.{ .sym = 2 });
+    const a_loop = try graph.add(.{ .add = .{ b, b } });
+    _ = try graph.union_(a, a_loop);
+    const b_loop = try graph.add(.{ .mul = .{ a, a } });
+    _ = try graph.union_(b, b_loop);
+    _ = try graph.rebuild();
+    const cf = PeakOracleCost{};
+    var result = try eg.extractPeakMemoryOptimal(Math, NoAnalysis, PeakOracleCost, testing.allocator, &graph, &cf, &.{a}, .{ .memory_budget = 22 });
+    defer result.deinit(testing.allocator);
+    try testing.expectEqual(@as(f64, 0), result.cost);
+    _ = graph.subsumeClassNodes(graph.classSlot(a).?, &.{ false, true });
+    _ = graph.subsumeClassNodes(graph.classSlot(b).?, &.{ false, true });
+    try testing.expectError(error.NoAcyclicExtraction, eg.extractPeakMemoryOptimal(Math, NoAnalysis, PeakOracleCost, testing.allocator, &graph, &cf, &.{a}, .{}));
+}
+
+const maintenanceSpecs14 = [_]eg.relational.AggregateSpec{
+    .{ .source = @enumFromInt(0), .target = @enumFromInt(1), .group_cols = &.{0}, .value_col = 2, .op = .sum },
+    .{ .source = @enumFromInt(0), .target = @enumFromInt(2), .group_cols = &.{0}, .op = .count },
+    .{ .source = @enumFromInt(0), .target = @enumFromInt(3), .group_cols = &.{0}, .value_col = 2, .op = .min },
+    .{ .source = @enumFromInt(0), .target = @enumFromInt(4), .group_cols = &.{0}, .value_col = 2, .op = .max },
+};
+const maintenanceRules14 = [_]eg.relational.RelationalRule{.{
+    .name = "count-to-summary",
+    .query = .{ .atoms = &.{.{ .table = @enumFromInt(2), .terms = &.{ .{ .variable = 0 }, .{ .variable = 1 } } }} },
+    .actions = &.{.{ .insert = .{ .table = @enumFromInt(5), .args = &.{ .{ .variable = 0 }, .{ .variable = 1 } } } }},
+}};
+fn setupMaintenance14(db: *eg.relational.Database) !void {
+    _ = try db.addTable(.{ .name = "records", .arity = 3, .n_keys = 3 });
+    for ([_][]const u8{ "sum", "count", "min", "max" }) |name| {
+        _ = try db.addTable(.{ .name = name, .arity = 2, .n_keys = 1, .merge = .overwrite });
+    }
+    _ = try db.addTable(.{ .name = "summary", .arity = 2, .n_keys = 2 });
+    const unrelated = try db.addTable(.{ .name = "unrelated", .arity = 1, .n_keys = 1 });
+    _ = try db.insert(@enumFromInt(0), &.{ 0, 11, 5 });
+    _ = try db.insert(@enumFromInt(0), &.{ 0, 12, 7 });
+    _ = try db.insert(@enumFromInt(0), &.{ 1, 13, 9 });
+    for (100..110) |k| _ = try db.insert(unrelated, &.{@intCast(k)});
+}
+fn aggregateValue14(db: *const eg.relational.Database, table: usize, key: u32) !u32 {
+    const id = eg.relational.TableId.fromIndex(table);
+    const row = db.lookup(id, &.{key}) orelse return error.TestExpectedEqual;
+    return db.getTable(id).getCell(row, 1);
+}
+
+test "G14 relational maintenance retracts derived facts and updates stratified sum/min/max/count exactly" {
+    const R = eg.relational;
+    var db = R.Database.init(testing.allocator);
+    defer db.deinit();
+    try setupMaintenance14(&db);
+    var maintenance = try db.beginMaintenance(&maintenanceRules14, &maintenanceSpecs14, .{});
+    defer maintenance.deinit();
+    const initial = try maintenance.run(16);
+    try testing.expect(initial.saturated);
+    try testing.expectEqual(@as(u32, 12), try aggregateValue14(&db, 1, 0));
+    try testing.expectEqual(@as(u32, 2), try aggregateValue14(&db, 2, 0));
+    try testing.expectEqual(@as(u32, 5), try aggregateValue14(&db, 3, 0));
+    try testing.expectEqual(@as(u32, 7), try aggregateValue14(&db, 4, 0));
+    try testing.expect(db.lookup(@enumFromInt(5), &.{ 0, 2 }) != null);
+    const untouched = db.getTable(@enumFromInt(6)).cols[0].items.ptr;
+    const untouched_version = db.getTable(@enumFromInt(6)).version;
+    const noop = try maintenance.run(16);
+    try testing.expectEqual(@as(usize, 0), noop.total_matches);
+    try testing.expectEqual(@as(usize, 0), noop.aggregate_groups_touched);
+    try testing.expect(try maintenance.retractFact(@enumFromInt(0), &.{ 0, 12, 7 }));
+    const deleted = try maintenance.run(16);
+    try testing.expect(deleted.saturated);
+    try testing.expectEqual(@as(usize, 1), deleted.reset_tables);
+    try testing.expectEqual(@as(usize, 4), deleted.aggregate_groups_touched);
+    for (1..5) |table| try testing.expectEqual(@as(u32, if (table == 2) 1 else 5), try aggregateValue14(&db, table, 0));
+    try testing.expect(db.lookup(@enumFromInt(5), &.{ 0, 2 }) == null);
+    try testing.expect(db.lookup(@enumFromInt(5), &.{ 0, 1 }) != null);
+    try testing.expectEqual(untouched, db.getTable(@enumFromInt(6)).cols[0].items.ptr);
+    try testing.expectEqual(untouched_version, db.getTable(@enumFromInt(6)).version);
+    try testing.expect(!try maintenance.insertFact(@enumFromInt(0), &.{ 0, 11, 5 }));
+    _ = try maintenance.run(16);
+    try testing.expectEqual(@as(u32, 5), try aggregateValue14(&db, 1, 0));
+    try testing.expect(try maintenance.updateFact(@enumFromInt(0), &.{ 1, 13, 9 }, &.{ 1, 13, 4 }));
+    _ = try maintenance.run(16);
+    try testing.expectEqual(@as(u32, 4), try aggregateValue14(&db, 1, 1));
+    // Saturation must be reversible: track the exact sum, not a lossy saturated accumulator.
+    _ = try maintenance.insertFact(@enumFromInt(0), &.{ 2, 21, std.math.maxInt(u32) });
+    _ = try maintenance.insertFact(@enumFromInt(0), &.{ 2, 22, 10 });
+    _ = try maintenance.run(16);
+    try testing.expectEqual(std.math.maxInt(u32), try aggregateValue14(&db, 1, 2));
+    _ = try maintenance.retractFact(@enumFromInt(0), &.{ 2, 21, std.math.maxInt(u32) });
+    _ = try maintenance.run(16);
+    try testing.expectEqual(@as(u32, 10), try aggregateValue14(&db, 1, 2));
+    maintenance.compact();
+    try testing.expect((try maintenance.run(16)).saturated);
+    try testing.expectEqual(@as(u32, 10), try aggregateValue14(&db, 1, 2));
+    var attached = try db.beginMaintenance(&maintenanceRules14, &maintenanceSpecs14, .{ .fact_tables = &.{ @enumFromInt(0), @enumFromInt(6) } });
+    defer attached.deinit();
+    try testing.expect((try attached.run(16)).saturated);
+    try testing.expectEqual(@as(u32, 10), try aggregateValue14(&db, 1, 2));
+}
+
+fn oomMaintenance14(allocator: Allocator) !void {
+    var db = eg.relational.Database.init(allocator);
+    defer db.deinit();
+    try setupMaintenance14(&db);
+    var maintenance = try db.beginMaintenance(&maintenanceRules14, &maintenanceSpecs14, .{});
+    defer maintenance.deinit();
+    try testing.expect((try maintenance.run(16)).saturated);
+    _ = try maintenance.retractFact(@enumFromInt(0), &.{ 0, 12, 7 });
+    try testing.expect((try maintenance.run(16)).saturated);
+    try testing.expectEqual(@as(u32, 1), try aggregateValue14(&db, 2, 0));
+    _ = try maintenance.updateFact(@enumFromInt(0), &.{ 1, 13, 9 }, &.{ 1, 13, 4 });
+    _ = try maintenance.run(16);
+    maintenance.compact();
+    _ = try maintenance.run(16);
+    try testing.expectEqual(@as(u32, 4), try aggregateValue14(&db, 1, 1));
+}
+
+test "OOM safety: G14 incremental relational retraction and stratified aggregation" {
+    try testing.checkAllAllocationFailures(testing.allocator, oomMaintenance14, .{});
+}
+
+test "G14 maintenance uses positive deltas and rederives alternative proofs after retraction" {
+    const R = eg.relational;
+    var db = R.Database.init(testing.allocator);
+    defer db.deinit();
+    const edge = try db.addTable(.{ .name = "Edge", .arity = 2, .n_keys = 2 });
+    const path = try db.addTable(.{ .name = "Path", .arity = 2, .n_keys = 2 });
+    const rules = [_]R.RelationalRule{
+        .{ .name = "seed", .query = .{ .atoms = &.{.{ .table = edge, .terms = &.{ .{ .variable = 0 }, .{ .variable = 1 } } }} }, .actions = &.{.{ .insert = .{ .table = path, .args = &.{ .{ .variable = 0 }, .{ .variable = 1 } } } }} },
+        .{ .name = "extend", .query = .{ .atoms = &.{ .{ .table = path, .terms = &.{ .{ .variable = 0 }, .{ .variable = 1 } } }, .{ .table = edge, .terms = &.{ .{ .variable = 1 }, .{ .variable = 2 } } } } }, .actions = &.{.{ .insert = .{ .table = path, .args = &.{ .{ .variable = 0 }, .{ .variable = 2 } } } }} },
+    };
+    _ = try db.insert(edge, &.{ 0, 1 });
+    _ = try db.insert(edge, &.{ 1, 2 });
+    var maintenance = try db.beginMaintenance(&rules, &.{}, .{});
+    defer maintenance.deinit();
+    try testing.expect((try maintenance.run(16)).saturated);
+    const layout = db.getTable(path).layout_version;
+    _ = try maintenance.insertFact(edge, &.{ 2, 3 });
+    const inserted = try maintenance.run(16);
+    try testing.expect(inserted.saturated);
+    try testing.expectEqual(@as(usize, 0), inserted.reset_tables);
+    try testing.expectEqual(@as(usize, 3), inserted.total_matches);
+    try testing.expectEqual(layout, db.getTable(path).layout_version);
+    try testing.expectEqual(@as(usize, 6), db.getTable(path).rowCount());
+    _ = try maintenance.insertFact(edge, &.{ 0, 2 });
+    _ = try maintenance.run(16);
+    _ = try maintenance.retractFact(edge, &.{ 1, 2 });
+    const deleted = try maintenance.run(16);
+    try testing.expect(deleted.saturated);
+    try testing.expectEqual(@as(usize, 1), deleted.reset_tables);
+    try testing.expect(db.lookup(path, &.{ 0, 3 }) != null); // direct 0->2 proof survives
+    try testing.expect(db.lookup(path, &.{ 1, 3 }) == null);
+    _ = try maintenance.retractFact(edge, &.{ 0, 2 });
+    _ = try maintenance.run(16);
+    try testing.expectEqual(@as(usize, 2), db.getTable(path).rowCount());
+    try testing.expect(db.lookup(path, &.{ 0, 3 }) == null);
+    try testing.expectError(error.KeyAlreadyExists, maintenance.updateFact(edge, &.{ 0, 1 }, &.{ 2, 3 }));
+    _ = try db.insert(edge, &.{ 9, 10 });
+    try testing.expectError(error.ExternalMutation, maintenance.run(16));
+}
+
+test "G14 maintenance stratifies negation and rejects unsafe or cyclic reductions" {
+    const R = eg.relational;
+    var db = R.Database.init(testing.allocator);
+    defer db.deinit();
+    const node = try db.addTable(.{ .name = "Node", .arity = 1, .n_keys = 1 });
+    const blocked = try db.addTable(.{ .name = "Blocked", .arity = 1, .n_keys = 1 });
+    const allowed = try db.addTable(.{ .name = "Allowed", .arity = 1, .n_keys = 1 });
+    _ = try db.insert(node, &.{0});
+    _ = try db.insert(node, &.{1});
+    _ = try db.insert(blocked, &.{0});
+    const rules = [_]R.RelationalRule{.{ .name = "not-blocked", .query = .{ .atoms = &.{.{ .table = node, .terms = &.{.{ .variable = 0 }} }}, .not_in = &.{.{ .table = blocked, .terms = &.{.{ .variable = 0 }} }} }, .actions = &.{.{ .insert = .{ .table = allowed, .args = &.{.{ .variable = 0 }} } }} }};
+    var maintenance = try db.beginMaintenance(&rules, &.{}, .{});
+    defer maintenance.deinit();
+    _ = try maintenance.run(16);
+    try testing.expect(db.lookup(allowed, &.{1}) != null);
+    _ = try maintenance.insertFact(blocked, &.{1});
+    _ = try maintenance.run(16);
+    try testing.expectEqual(@as(usize, 0), db.getTable(allowed).rowCount());
+    _ = try maintenance.retractFact(blocked, &.{0});
+    _ = try maintenance.run(16);
+    try testing.expect(db.lookup(allowed, &.{0}) != null);
+    try testing.expect(db.lookup(allowed, &.{1}) == null);
+    const cyclic = [_]R.RelationalRule{.{ .name = "cycle", .query = .{ .atoms = &.{.{ .table = node, .terms = &.{.{ .variable = 0 }} }}, .not_in = &.{.{ .table = allowed, .terms = &.{.{ .variable = 0 }} }} }, .actions = &.{.{ .insert = .{ .table = allowed, .args = &.{.{ .variable = 0 }} } }} }};
+    try testing.expectError(error.NegativeCycle, db.beginMaintenance(&cyclic, &.{}, .{ .fact_tables = &.{ node, blocked } }));
+    const unsafe = [_]R.RelationalRule{.{ .name = "unsafe", .query = .{ .atoms = &.{.{ .table = node, .terms = &.{.{ .variable = 0 }} }}, .not_in = &.{.{ .table = blocked, .terms = &.{.{ .variable = 1 }} }} }, .actions = &.{.{ .insert = .{ .table = allowed, .args = &.{.{ .variable = 0 }} } }} }};
+    try testing.expectError(error.UnboundNegatedVar, db.beginMaintenance(&unsafe, &.{}, .{ .fact_tables = &.{ node, blocked } }));
+}
+
+test "G14 lattice-valued recursive strata finish before dependent facts are materialized" {
+    const R = eg.relational;
+    var db = R.Database.init(testing.allocator);
+    defer db.deinit();
+    const edge = try db.addTable(.{ .name = "Edge", .arity = 3, .n_keys = 3 });
+    const dist = try db.addTable(.{ .name = "Dist", .arity = 2, .n_keys = 1, .merge = .min });
+    const seen = try db.addTable(.{ .name = "Seen", .arity = 2, .n_keys = 2 });
+    _ = try db.insert(dist, &.{ 0, 0 });
+    _ = try db.insert(edge, &.{ 0, 1, 5 });
+    _ = try db.insert(edge, &.{ 0, 1, 10 });
+    _ = try db.insert(edge, &.{ 1, 2, 10 });
+    _ = try db.insert(edge, &.{ 0, 2, 20 });
+    const rules = [_]R.RelationalRule{
+        .{ .name = "relax", .query = .{ .atoms = &.{ .{ .table = dist, .terms = &.{ .{ .variable = 0 }, .{ .variable = 3 } } }, .{ .table = edge, .terms = &.{ .{ .variable = 0 }, .{ .variable = 1 }, .{ .variable = 2 } } } } }, .actions = &.{.{ .insert = .{ .table = dist, .args = &.{ .{ .variable = 1 }, .{ .add_vars = .{ 3, 2 } } } } }} },
+        .{ .name = "finish", .query = .{ .atoms = &.{.{ .table = dist, .terms = &.{ .{ .variable = 0 }, .{ .variable = 1 } } }} }, .actions = &.{.{ .insert = .{ .table = seen, .args = &.{ .{ .variable = 0 }, .{ .variable = 1 } } } }} },
+    };
+    var maintenance = try db.beginMaintenance(&rules, &.{}, .{});
+    defer maintenance.deinit();
+    try testing.expect((try maintenance.run(32)).saturated);
+    try testing.expect(db.lookup(seen, &.{ 2, 15 }) != null);
+    try testing.expect(db.lookup(seen, &.{ 2, 20 }) == null);
+    _ = try maintenance.retractFact(edge, &.{ 0, 1, 5 });
+    try testing.expect((try maintenance.run(32)).saturated);
+    try testing.expect(db.lookup(seen, &.{ 2, 15 }) == null);
+    try testing.expect(db.lookup(seen, &.{ 2, 20 }) != null);
+    const dist_layout = db.getTable(dist).layout_version;
+    _ = try maintenance.insertFact(edge, &.{ 0, 1, 2 });
+    const updated = try maintenance.run(32);
+    try testing.expect(updated.saturated);
+    try testing.expectEqual(@as(usize, 1), updated.reset_tables); // only the dependent Seen table
+    try testing.expectEqual(dist_layout, db.getTable(dist).layout_version);
+    try testing.expect(db.lookup(seen, &.{ 2, 12 }) != null);
+    try testing.expect(db.lookup(seen, &.{ 2, 20 }) == null);
+}
+
+const guidedLhs14 = [_]eg.c_abi.EGraphPatternNode{
+    .{ .kind = 0, .variable = 0 },
+    .{ .kind = 1, .op = 0, .payload = 0 },
+    .{ .kind = 1, .op = 3, .arity = 2, .children = .{ 0, 1, 0, 0 } },
+};
+const guidedRhs14 = [_]eg.c_abi.EGraphPatternNode{.{ .kind = 0, .variable = 0 }};
+const guidedRules14 = [_]eg.c_abi.EGraphRewrite{.{ .lhs = &guidedLhs14, .num_lhs = guidedLhs14.len, .rhs = &guidedRhs14, .num_rhs = guidedRhs14.len, .priority = 10 }};
+fn guideHandle14(allocator: Allocator) !struct { h: *eg.c_abi.EGraphHandle, symbol: u32, root: u32 } {
+    const c = eg.c_abi;
+    const h = try c.createHandle(allocator);
+    errdefer c.destroyHandle(h);
+    const symbol = c.egraph_add_node(h, 1, 42, null, 0);
+    if (symbol == c.EGRAPH_INVALID_ID) return error.OutOfMemory;
+    const zero = c.egraph_add_node(h, 0, 0, null, 0);
+    if (zero == c.EGRAPH_INVALID_ID) return error.OutOfMemory;
+    const children = [_]u32{ symbol, zero };
+    const root = c.egraph_add_node(h, 3, 0, &children, 2);
+    if (root == c.EGRAPH_INVALID_ID) return error.OutOfMemory;
+    return .{ .h = h, .symbol = symbol, .root = root };
+}
+fn slottedTerms14(h: *eg.c_abi.EGraphSlottedHandle, apps: *[8]eg.c_abi.EGraphSlottedApplied) !void {
+    const c = eg.c_abi;
+    apps[0] = try c.addSlottedWithAllocator(h, 1, 1, &.{}, &.{ 10, 11 }, &.{});
+    apps[1] = try c.addSlottedWithAllocator(h, 1, 2, &.{}, &.{ 11, 12 }, &.{});
+    apps[2] = try c.addSlottedWithAllocator(h, 2, 0, &.{}, &.{}, apps[0..2]);
+    apps[3] = try c.addSlottedWithAllocator(h, 3, 0, &.{ 10, 11 }, &.{}, apps[2..3]);
+    apps[4] = try c.addSlottedWithAllocator(h, 1, 1, &.{}, &.{ 20, 21 }, &.{});
+    apps[5] = try c.addSlottedWithAllocator(h, 1, 2, &.{}, &.{ 21, 12 }, &.{});
+    apps[6] = try c.addSlottedWithAllocator(h, 2, 0, &.{}, &.{}, apps[4..6]);
+    apps[7] = try c.addSlottedWithAllocator(h, 3, 0, &.{ 20, 21 }, &.{}, apps[6..7]);
+}
+
+test "G14 C99 ABI supports native guided patterns and EGRPH02 slotted handles" {
+    const c = eg.c_abi;
+    const fixture = try guideHandle14(testing.allocator);
+    defer c.destroyHandle(fixture.h);
+    var config: c.EGraphGuidedConfig = .{};
+    c.egraph_guided_config_default(&config);
+    config.iter_limit = 4;
+    config.keep_top_k_per_class = 1;
+    config.prune_cost_factor = 1.5;
+    const costs = [_]f64{ 1, 1, 1, 1 };
+    var report: c.EGraphGuidedReport = .{};
+    const roots = [_]u32{fixture.root};
+    try testing.expectEqual(c.EGRAPH_OK, c.egraph_guided_saturate(fixture.h, &guidedRules14, 1, &costs, costs.len, &roots, 1, &config, &report));
+    try testing.expect(report.total_merges > 0 and report.nodes_pruned > 0);
+    try testing.expectEqual(c.egraph_find(fixture.h, fixture.symbol), c.egraph_find(fixture.h, fixture.root));
+    try testing.expectEqual(@as(usize, 2), report.final_nodes);
+    const bad_rhs = [_]c.EGraphPatternNode{.{ .kind = 0, .variable = 1 }};
+    const bad_rules = [_]c.EGraphRewrite{.{ .lhs = &guidedLhs14, .num_lhs = 3, .rhs = &bad_rhs, .num_rhs = 1 }};
+    try testing.expectEqual(c.EGRAPH_ERR_INVALID_ARGS, c.egraph_guided_saturate(fixture.h, &bad_rules, 1, &costs, costs.len, &roots, 1, &config, &report));
+    const h = try c.createSlottedHandle(testing.allocator);
+    defer c.destroySlottedHandle(h);
+    var apps = [_]c.EGraphSlottedApplied{.{}} ** 8;
+    defer for (&apps) |*app| c.freeSlottedAppliedWithAllocator(h, app);
+    try slottedTerms14(h, &apps);
+    var equivalent: c_int = 0;
+    try testing.expectEqual(c.EGRAPH_OK, c.egraph_slotted_equiv(h, &apps[3], &apps[7], &equivalent));
+    try testing.expectEqual(@as(c_int, 1), equivalent);
+    var bytes: ?[*]u8 = null;
+    var len: usize = 0;
+    try testing.expectEqual(c.EGRAPH_OK, c.egraph_slotted_save_snapshot(h, &bytes, &len));
+    defer testing.allocator.free(bytes.?[0..len]);
+    try testing.expectEqual(c.EGRAPH_OK, c.egraph_verify_snapshot(bytes, len));
+    var loaded: ?*c.EGraphSlottedHandle = null;
+    try testing.expectEqual(c.EGRAPH_OK, c.egraph_slotted_load_snapshot(bytes, len, &loaded));
+    defer c.egraph_slotted_free(loaded);
+    try testing.expectEqual(c.EGRAPH_OK, c.egraph_slotted_equiv(loaded, &apps[3], &apps[7], &equivalent));
+    try testing.expectEqual(@as(c_int, 1), equivalent);
+    try testing.expectEqual(c.egraph_slotted_node_count(h), c.egraph_slotted_node_count(loaded));
+    bytes.?[len - 1] ^= 1;
+    var rejected: ?*c.EGraphSlottedHandle = null;
+    try testing.expectEqual(c.EGRAPH_ERR_INVALID_SNAPSHOT, c.egraph_slotted_load_snapshot(bytes, len, &rejected));
+    try testing.expect(rejected == null);
+}
+
+fn oomCAbi14(allocator: Allocator) !void {
+    const c = eg.c_abi;
+    const fixture = try guideHandle14(allocator);
+    defer c.destroyHandle(fixture.h);
+    const report = try c.guidedSaturateWithAllocator(fixture.h, &guidedRules14, &.{ 1, 1, 1, 1 }, &.{fixture.root}, .{ .iter_limit = 4, .keep_top_k_per_class = 1, .prune_cost_factor = 1.5 });
+    try testing.expectEqual(@as(usize, 2), report.final_nodes);
+    const h = try c.createSlottedHandle(allocator);
+    defer c.destroySlottedHandle(h);
+    var apps = [_]c.EGraphSlottedApplied{.{}} ** 8;
+    defer for (&apps) |*app| c.freeSlottedAppliedWithAllocator(h, app);
+    try slottedTerms14(h, &apps);
+    const bytes = try eg.saveSlottedSnapshot(allocator, &h.egraph);
+    defer allocator.free(bytes);
+    const loaded = try c.loadSlottedWithAllocator(allocator, bytes);
+    defer c.destroySlottedHandle(loaded);
+    var equivalent: c_int = 0;
+    const status = c.egraph_slotted_equiv(loaded, &apps[3], &apps[7], &equivalent);
+    if (status == c.EGRAPH_ERR_OUT_OF_MEMORY) return error.OutOfMemory;
+    try testing.expectEqual(c.EGRAPH_OK, status);
+    try testing.expectEqual(@as(c_int, 1), equivalent);
+}
+
+test "OOM safety: G14 native guided C ABI and slotted snapshot handles" {
+    try testing.checkAllAllocationFailures(testing.allocator, oomCAbi14, .{});
+}
+
+const PeakCompilerCost14 = struct {
+    pub const Cost = f64;
+    pub fn nodeCost(_: *const @This(), node: *const eg.dsl.DynNode) f64 {
+        return switch (node.op) {
+            1 => 10,
+            2 => 14,
+            3 => 2,
+            4 => 1,
+            5 => 2,
+            6 => 5,
+            7 => 8,
+            else => 0,
+        };
+    }
+    pub fn outputBytes(_: *const @This(), node: *const eg.dsl.DynNode) u64 {
+        return 1024 * switch (node.op) {
+            0 => @as(u64, if (node.payload == 0) 64 else 0),
+            1, 4 => @as(u64, 96),
+            else => @as(u64, 64),
+        };
+    }
+    pub fn scratchBytes(_: *const @This(), node: *const eg.dsl.DynNode) u64 {
+        return 1024 * switch (node.op) {
+            1 => @as(u64, 64),
+            6 => @as(u64, 128),
+            7 => @as(u64, 32),
+            else => @as(u64, 0),
+        };
+    }
+};
+fn compilerNode14(op: u16, payload: i64, children: []const Id) eg.dsl.DynNode {
+    var node = eg.dsl.DynNode{ .op = op, .payload = payload, .arity = @intCast(children.len) };
+    for (children, 0..) |c, i| node.children_buf[i] = c;
+    return node;
+}
+fn buildPeakCompiler14(graph: *EGraph(eg.dsl.DynNode, NoAnalysis), layers: usize) !Id {
+    var previous = try graph.add(compilerNode14(0, 0, &.{}));
+    for (0..layers) |layer| {
+        const weight = try graph.add(compilerNode14(0, @intCast(layer * 2 + 1), &.{}));
+        const bias_param = try graph.add(compilerNode14(0, @intCast(layer * 2 + 2), &.{}));
+        const mm = try graph.add(compilerNode14(1, 0, &.{ previous, weight }));
+        const mm_compact = try graph.add(compilerNode14(2, 0, &.{ previous, weight }));
+        _ = try graph.union_(mm, mm_compact);
+        const bias = try graph.add(compilerNode14(3, 0, &.{ mm, bias_param }));
+        const residual = try graph.add(compilerNode14(4, 0, &.{ previous, bias }));
+        const residual_compact = try graph.add(compilerNode14(5, 0, &.{ previous, bias }));
+        _ = try graph.union_(residual, residual_compact);
+        const norm = try graph.add(compilerNode14(6, 0, &.{residual}));
+        const norm_compact = try graph.add(compilerNode14(7, 0, &.{residual}));
+        _ = try graph.union_(norm, norm_compact);
+        previous = norm;
+    }
+    _ = try graph.rebuild();
+    return previous;
+}
+
+test "G14 peak-live Transformer kernel extraction scales exactly to 16L-64L" {
+    const CF = PeakCompilerCost14;
+    const cf = CF{};
+    for ([_]usize{ 1, 16, 32, 64 }) |layers| {
+        var graph = EGraph(eg.dsl.DynNode, NoAnalysis).init(testing.allocator);
+        defer graph.deinit();
+        const root = try buildPeakCompiler14(&graph, layers);
+        for ([_]u64{ 192, 227, 256, 288 }) |kib| {
+            var result = try eg.extractPeakMemoryOptimal(eg.dsl.DynNode, NoAnalysis, CF, testing.allocator, &graph, &cf, &.{root}, .{ .memory_budget = kib * 1024 });
+            defer result.deinit(testing.allocator);
+            const per_layer: f64 = switch (kib) {
+                192 => 26,
+                227 => 21,
+                256 => 19,
+                else => 18,
+            };
+            try testing.expect(result.is_exact);
+            try testing.expectEqual(per_layer * @as(f64, @floatFromInt(layers)), result.cost);
+            try testing.expect(result.peak_bytes <= kib * 1024);
+            try testing.expect(result.search_states <= layers * 10 + 4);
+            try testing.expectEqual(@as(usize, layers * 6 + 1), result.dag.nodes.items.len);
+            if (layers == 1) {
+                const oracle = brutePeakOracle(eg.dsl.DynNode, CF, &graph, &cf, &.{root}, kib * 1024);
+                try testing.expectEqual(oracle.cost, result.cost);
+                try testing.expectEqual(oracle.peak, result.peak_bytes);
+            }
+        }
+    }
+}
+
+// Associative cliques can make a coordinated ancestor swap deactivate a later
+// parent. Keep the inactive-parent guard and sparse rollback prefix covered.
+const CliqueSwapLang14 = union(enum) {
+    input: u32,
+    add: [2]Id,
+    keep: [1]Id,
+    pub fn children(self: *const @This()) []const Id {
+        return switch (self.*) {
+            .input => &.{},
+            .add => |*c| c,
+            .keep => |*c| c,
+        };
+    }
+    pub fn childrenMut(self: *@This()) []Id {
+        return switch (self.*) {
+            .input => &.{},
+            .add => |*c| c,
+            .keep => |*c| c,
+        };
+    }
+};
+const CliqueSwapCost14 = struct {
+    pub const Cost = usize;
+    pub fn nodeCost(_: *const @This(), node: *const CliqueSwapLang14) usize {
+        return switch (node.*) {
+            .input => |key| if (key == 200) 7 else 1,
+            else => 1,
+        };
+    }
+};
+fn verifySwapDag14(dag: *const eg.DagExpr(CliqueSwapLang14), expected: usize) !void {
+    var cost: usize = 0;
+    const cf = CliqueSwapCost14{};
+    for (dag.nodes.items, 0..) |node, ni| {
+        cost += cf.nodeCost(&node);
+        for (node.children()) |ch| try testing.expect(ch.index() < ni);
+        for (dag.eclass_ids.items[0..ni]) |previous| try testing.expect(previous != dag.eclass_ids.items[ni]);
+    }
+    for (dag.roots.items) |root| try testing.expect(root.index() < dag.nodes.items.len);
+    try testing.expectEqual(expected, cost);
+}
+fn associativeClique14(allocator: Allocator, width: usize) !void {
+    var graph = EGraph(CliqueSwapLang14, NoAnalysis).init(allocator);
+    defer graph.deinit();
+    const limit = @as(usize, 1) << @as(u6, @intCast(width));
+    var subsets: [64]Id = undefined;
+    for (1..limit) |mask| {
+        if (@popCount(mask) == 1) {
+            subsets[mask] = try graph.add(.{ .input = @intCast(@ctz(mask)) });
+            continue;
+        }
+        var representative: ?Id = null;
+        var left = (mask - 1) & mask;
+        while (left > 0) : (left = (left - 1) & mask) {
+            const node = try graph.add(.{ .add = .{ subsets[left], subsets[mask ^ left] } });
+            if (representative) |first| {
+                _ = try graph.union_(first, node);
+            } else representative = node;
+        }
+        subsets[mask] = representative.?;
+    }
+    _ = try graph.rebuild();
+    const cf = CliqueSwapCost14{};
+    const root = subsets[limit - 1];
+    const expected = width * 2 - 1;
+    var heuristic = try DagExtractor(CliqueSwapLang14, NoAnalysis, CliqueSwapCost14).init(allocator, &graph, &cf, .{ .exact_state_budget = 0, .max_local_iters = 4 }).extract(root);
+    defer heuristic.deinit(allocator);
+    try testing.expectEqual(expected, heuristic.cost);
+    try verifySwapDag14(&heuristic.dag, expected);
+    // The dense dependency clique exceeds width one and seeds the BnB fallback
+    // with the same coordinated-swap DagExtractor before its capped search.
+    var automatic = try eg.extractOptimalAuto(CliqueSwapLang14, NoAnalysis, CliqueSwapCost14, allocator, &graph, &cf, &.{root}, .{ .max_treewidth = 1 }, .{ .state_budget = 1, .init_local_iters = 4 });
+    defer automatic.deinit(allocator);
+    try testing.expectEqual(expected, automatic.cost);
+    try verifySwapDag14(&automatic.dag, expected);
+}
+fn coordinatedRollback14(allocator: Allocator) !void {
+    var graph = EGraph(CliqueSwapLang14, NoAnalysis).init(allocator);
+    defer graph.deinit();
+    const shared = try graph.add(.{ .input = 200 });
+    const y = try graph.add(.{ .input = 1 });
+    const v = try graph.add(.{ .input = 2 });
+    const w = try graph.add(.{ .input = 8 });
+    const middle = try graph.add(.{ .add = .{ y, v } });
+    const middle_shared = try graph.add(.{ .add = .{ shared, w } });
+    _ = try graph.union_(middle, middle_shared);
+    const x = try graph.add(.{ .input = 3 });
+    const z = try graph.add(.{ .input = 9 });
+    const ancestor = try graph.add(.{ .add = .{ middle, x } });
+    const ancestor_shared = try graph.add(.{ .add = .{ shared, z } });
+    _ = try graph.union_(ancestor, ancestor_shared);
+    const f = try graph.add(.{ .input = 4 });
+    const g = try graph.add(.{ .input = 5 });
+    const h = try graph.add(.{ .input = 10 });
+    const later = try graph.add(.{ .add = .{ f, g } });
+    const later_shared = try graph.add(.{ .add = .{ shared, h } });
+    _ = try graph.union_(later, later_shared);
+    const retained_root = try graph.add(.{ .keep = .{later} });
+    _ = try graph.rebuild();
+    const cf = CliqueSwapCost14{};
+    // Applied order is ancestor, [inactive middle skipped], later. The trial
+    // costs twelve versus nine, forcing rollback of the non-contiguous entries.
+    var result = try DagExtractor(CliqueSwapLang14, NoAnalysis, CliqueSwapCost14).init(allocator, &graph, &cf, .{ .exact_state_budget = 0, .max_local_iters = 4 }).extractMulti(&.{ ancestor, retained_root });
+    defer result.deinit(allocator);
+    try testing.expectEqual(@as(usize, 9), result.cost);
+    try testing.expectEqual(@as(usize, 9), result.dag.nodes.items.len);
+    try verifySwapDag14(&result.dag, 9);
+}
+fn oomCoordinatedSwap14(allocator: Allocator) !void {
+    try associativeClique14(allocator, 5);
+    try coordinatedRollback14(allocator);
+}
+
+test "G14 associative-clique coordinated swaps and automatic extraction fallback" {
+    try associativeClique14(testing.allocator, 4);
+    try associativeClique14(testing.allocator, 5);
+}
+test "G14 coordinated swaps skip inactive middle parents and rollback actual entries" {
+    try coordinatedRollback14(testing.allocator);
+}
+test "OOM safety: G14 associative-clique and sparse coordinated rollback" {
+    try testing.checkAllAllocationFailures(testing.allocator, oomCoordinatedSwap14, .{});
+}

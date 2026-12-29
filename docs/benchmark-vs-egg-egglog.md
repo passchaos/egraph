@@ -1,5 +1,7 @@
-# `egraph` G3 Head-to-Head Benchmark & Architecture Report
-**Zig 0.16.0 (`egraph` G3, zero dependencies) vs Rust `egg 0.11.0` vs Rust `egglog 3.0.0`**
+# `egraph` Benchmark & Architecture Report (G3–G14)
+**Zero-dependency Zig 0.16.0 vs Rust `egg 0.11.0` and Rust `egglog 3.0.0`**
+
+The G3 and G13 sections preserve their historical verified measurements. The [G14 section](#g14-production-scale-compiler-extraction-and-exact-maintenance) contains current lifetime-aware extraction, exact relational maintenance, native C99 verification, and a freshly rebuilt isolated Rust comparison.
 
 ## 1. Environment & Reproducibility
 - **Host**: `aarch64` Linux (14 ARM64 CPU cores, 2.6 GHz, 14 MiB L2)
@@ -9,7 +11,7 @@
 
 ### Exact Reproduction Commands
 ```bash
-# 1. Verify all 25 unit, integration, parallel determinism, & exhaustive OOM tests (Debug & ReleaseSafe)
+# 1. Verify all current 99 unit/integration/oracle/regression/OOM tests (Debug & ReleaseSafe)
 cd /home/passchaos/project-z/egraph
 /nav_env/tmp/opencode/zig-aarch64-linux-0.16.0/zig build test
 /nav_env/tmp/opencode/zig-aarch64-linux-0.16.0/zig build test -Doptimize=ReleaseSafe
@@ -20,9 +22,10 @@ git diff --check
 /nav_env/tmp/opencode/zig-aarch64-linux-0.16.0/zig build bench -Doptimize=ReleaseFast
 /nav_env/tmp/opencode/zig-aarch64-linux-0.16.0/zig build bench-vs -Doptimize=ReleaseFast
 
-# 3. Run companion Rust --release benchmarks back-to-back
-/tmp/egraph_bench_rust/egg_bench/target/release/egg_bench
-/tmp/egraph_bench_rust/egglog_bench/target/release/egglog_bench
+# 3. Historical G3 companion paths (not available in the current workspace):
+# /tmp/egraph_bench_rust/egg_bench/target/release/egg_bench
+# /tmp/egraph_bench_rust/egglog_bench/target/release/egglog_bench
+# Reconstruct the current Rust runner from bench/egglog_g14.rs as shown below.
 ```
 
 ---
@@ -139,3 +142,128 @@ git diff --check
 ./zig-out/bin/egraph bench/dsl/compiler_multipass.eg
 rm -f /tmp/egraph-g13-slotted.egsnap
 ```
+
+---
+
+## G14: Production-Scale Compiler Extraction and Exact Maintenance
+
+G14 adds `src/optimal_extract.zig`, `src/relational_maintenance.zig`, native guided/slotted C99 APIs, and the upstream coordinated-swap fix. Existing consumer signatures, cumulative-resource extractors, and snapshot formats remain unchanged; the Zig engine still has no external dependencies. Rust measurements below are newly executed, not copied historical baselines. The read-only local `egglog 3.0.0` checkout is **`04249aea16fe81575301e8e8efa48d879d757d1d`**, built with **rustc 1.99.0 / cargo 1.99.0**, without default features, into an isolated `/tmp` target directory.
+
+### Peak-Live-Buffer Extraction Model and Verification
+
+`extractPeakMemoryOptimal(Language, Analysis, CF, allocator, graph, cost_fn, roots, config)` minimizes additive `CF.nodeCost` while selecting kernels and an execution order. `CF.outputBytes` supplies nonnegative integral bytes; optional `CF.scratchBytes` defaults to zero. Each selected class executes once. Output and scratch allocations overlap its live inputs, last-use inputs are freed after execution, and requested roots stay live until completion. Returned DAG/schedule ownership is released by `result.deinit(allocator)`; `verifyPeakSchedule` independently audits a schedule over DAG node IDs.
+
+Min-fill is only a search priority, **not** a restriction on legal schedules. Identical-dependency alternatives use joint kernel/schedule frontier DP; general dependency-changing alternatives use exact choice branching and the same scheduling DP. Worst-case search remains exponential. State/choice caps honestly produce either a feasible `is_exact=false` result or `SearchLimitExceeded` without a witness; they do not masquerade as `InfeasibleBudget`. The model is serial, executes each class once, and does not model in-place aliases or parallel device execution.
+
+The Transformer fixture has MatMul/compact-MatMul, bias, residual/compact-residual, and norm/compact-norm alternatives. Initial activation is 64 KiB; persistent parameter handles have zero workspace output. Latency values are illustrative cost units, not GPU measurements. Five extractions per cell, three paired standalone repetitions, and two complete `bench-vs` runs give:
+
+| 227 KiB hard budget | Extraction time | Optimal latency | Verified actual peak | Width / states |
+| --- | ---: | ---: | ---: | --- |
+| 16L | **0.094–0.101 ms** | 336 | 224 KiB | 2 / 98 |
+| 32L | **0.307–0.327 ms** | 672 | 224 KiB | 2 / 194 |
+| 64L | **0.888–0.923 ms** | 1344 | 224 KiB | 2 / 386 |
+
+At 64L, budgets **192 / 227 / 256 / 288 KiB** select exact costs **1664 / 1344 / 1216 / 1152**, with peaks **192 / 224 / 256 / 288 KiB**. Independent exhaustive kernel-choice/topological-order oracles cover small DAGs, alternate dependencies, repeated inputs, retained roots, cycles, infeasible budgets, and honest caps. The 1L compiler fixture is independently enumerated; 16L–64L cases also check the analytical per-layer optimum. Exhaustive allocation-failure tests cover extraction and DAG ownership.
+
+### Exact Relational Maintenance and Honest Rust Comparison
+
+`Database.beginMaintenance(rules, aggregate_specs, config)` owns authoritative base-fact copies and borrows rule/spec descriptors. Empty `fact_tables` is accepted only before materialization (epoch zero); an existing materialized database must explicitly identify its authoritative fact tables, including any seeds in derived tables. Mutations use `insertFact`, `retractFact`, or `updateFact`; unsupported mutable-UF/fresh-ID/custom actions and unexpected external mutation are rejected.
+
+Positive set insertions use semi-naive epochs. Retractions, replacements, changed functional dependencies, and negative/aggregate dependencies conservatively rederive affected produced relations from base truth, preserving unrelated tables. This is **relation-granularity maintenance, not per-proof DRed**. Grouped `sum`/`count`/`min`/`max` use distinct active rows, membership indexes, bitset deltas, and dirty groups. Sum/count are **group reductions, not idempotent lattice joins**; sum saturates at `maxInt(Value)`. Existing lattice merge policies remain available and unchanged.
+
+The closure workload contains **16 independent 16-node chains**, 240 base edges, and **5000 unrelated Payload facts**. Deleting edge `7 -> 8` removes exactly `8 * 8 = 64` of 1920 paths, so the correct answer is **1856**. Zig resets only the produced Path relation; unrelated Payload pointer/version checks remain unchanged. Three paired **closure-only process** repetitions, five internal runs each:
+
+| Correct-answer comparison | Zig ReleaseFast | Rust egglog `--release` | Notes |
+| --- | ---: | ---: | --- |
+| Exact stateful retraction / correct fresh recomputation | **209.7–212.2 µs** | **39.344–40.213 ms** | Approximately **188×** at 1856 paths for both |
+| Correct fresh recomputation / correct fresh recomputation | **370.8–373.5 µs** | **39.344–40.213 ms** | Approximately **106×**, identical facts and rules |
+| Closure-only child Peak RSS | **10,624–10,752 KiB** | **14,608 KiB** | **26%–27% less RSS**; measured with `wait4` |
+
+Rust parsing and builtin registration are excluded from its internal timer; typed command processing, fact insertion, plan compilation/execution, and size reporting remain included. Zig fresh timing includes database creation/fact insertion/rule execution; stateful timing includes the fact retraction and maintenance run. This is a native compiled-rule versus typed dynamic-command comparison, **not an isolated Free-Join kernel speedup claim**. Whole-process work counts differ, so process-wall timings are retained for diagnostics/RSS, not promoted as a cold-start speedup.
+
+Rust `delete + run` takes **0.030–0.043 ms** but retains **1920 stale paths**. It is not treated as a semantically equivalent baseline. Fresh reconstruction is the measured correct-answer baseline. Standalone full-G14 allocator/cache state measured stateful retraction at 188.8–189.5 µs versus 401.3–404.7 µs fresh; complete `bench-vs` runs measured 185.8–186.5 µs versus 333.7–336.5 µs fresh. These variants are retained rather than cherry-picking one number.
+
+The separate aggregation workload has **1000 groups * 100 members = 100,000 functional Metric rows**. Replacing `(42,0,1)` with `(42,0,101)` touches only **4 of 4000 aggregate groups**, with exact `[sum,count,min,max] = [5150,100,2,101]`. Update timing is **19.1–36.9 µs**, versus **38.2–44.5 ms** for fresh database construction/base capture/group materialization. This comparison is **Zig-to-Zig**, not a Rust aggregation claim; the fresh baseline includes initialization. Full G14 processes reach about **45,000 KiB RSS** because they include this larger 100k-row workload, which must not be compared to the smaller Rust closure process.
+
+### Native C99 and Coordinated-Swap Regression
+
+Native guided descriptors require topological child indexes, bound RHS variables, and bounded expansion/depth; the C report exposes restricted heuristic search explicitly. Slotted handles expose add/find/union/equivalence/rebuild and `EGRPH02` save/load. Native applied results own slot arrays; free them with their producing handle before freeing that handle. Default-handle snapshot bytes use `egraph_bytes_free`.
+
+- Native guided saturation: **2.9–3.7 µs**, checking merges, pruning, and final equivalence.
+- Native 128-binder EGRPH02: **49.0–52.7 µs save / 72.6–85.9 µs load**, **20,808 bytes / 256 nodes**, SHA-256 and slot-frame roundtrip verified.
+- Strict live **`cc -std=c99 -O2 -Wall -Wextra -Werror`** dynamic linking of `bench/c99_g14.c` prints **`C99_G14_NATIVE_OK`**, including unbound-variable and tampered-snapshot rejection.
+
+The upstream failure occurs when an earlier coordinated ancestor swap deactivates a later `sw.u`; the inactive choice owns no child references to remove. The application loop now checks `inc.ref_cnt[sw.u] == 0`. **A guard alone is insufficient:** skipped records need not form a contiguous prefix. Successfully applied records are compacted into the rollback prefix and undone in reverse order, with a live-state assertion.
+
+An isolated copy of G13's `extract.zig` panics at **`removeChildren:1140`** on the five-input associative clique. A deliberately guard-only copy fails the rollback live-state assertion on a separate **ancestor, skipped-middle, retained-later-parent** batch. The complete fix passes both cases and exhaustive allocation failures, including the automatic treewidth-to-BnB fallback. The single-class swap pass and parent-gathering pass already check activity; no blanket refcount-decrement suppression hides inconsistent bookkeeping.
+
+### Final Validation and Reproduction
+
+- **Debug: 99/99**, run 18s / 127 MiB MaxRSS; compile 36s / 2 GiB.
+- **ReleaseSafe: 99/99**, run 2s / 58 MiB MaxRSS; compile approximately 4m / 4 GiB. No allocator leaks or double frees; exhaustive OOM is included.
+- ReleaseSafe CLI/static/shared libraries and installed header: **8/8 build steps**. Strict live C99 passes; all **5/5 CLI scripts** pass, and missing load/save paths plus an unknown command exit cleanly without allocator diagnostics.
+- ReleaseFast `bench` and `bench-vs`: **3/3 steps each**. Core cached M1 is **83.4 ns/node**; the dense slotted fixture retains **1792 nodes**, with current complete runs at **6.544–7.101 / 7.946–8.400 / 8.265–8.571 ms (1T/4T/8T)**. Sparse slotted repair remains **3.5–3.6 versus 949.7–968.8 µs**, touching **1 versus 4096 classes**; guided saturation keeps **32 versus 202 nodes, cost 3**.
+- Formatting and diff hygiene checks pass. Historical Rust egg/G3 rows are not remeasured G14 claims. Current complete-binary serial RSS is about 12,752–12,760 KiB, above historical G13's smaller compiled image; the matched G14 closure RSS comparison is reported separately.
+
+```bash
+cd /home/passchaos/project-z/egraph
+ZIG=/nav_env/tmp/opencode/zig-aarch64-linux-0.16.0/zig
+"$ZIG" fmt --check src/ bench/ build.zig build.zig.zon
+git diff --check
+"$ZIG" build test --summary all
+"$ZIG" build test -Doptimize=ReleaseSafe --summary all
+"$ZIG" build -Doptimize=ReleaseSafe
+# Pipe combined build/app output to avoid seekable-log writer offsets.
+set -o pipefail
+"$ZIG" build bench -Doptimize=ReleaseFast --summary all 2>&1 | tee /tmp/egraph-g14-bench.log
+"$ZIG" build bench-vs -Doptimize=ReleaseFast --summary all 2>&1 | tee /tmp/egraph-g14-bench-vs.log
+cc -std=c99 -O2 -Wall -Wextra -Werror -Iinclude bench/c99_g14.c \
+  -Lzig-out/lib -Wl,-rpath,"$PWD/zig-out/lib" -legraph -o /tmp/egraph-c99-g14
+/tmp/egraph-c99-g14
+
+# Standalone G14 and the matched closure-only process.
+"$ZIG" build-exe -O ReleaseFast --dep egraph -Mroot=bench/g14.zig \
+  -Megraph=src/root.zig -femit-bin=/tmp/egraph-g14-native
+/tmp/egraph-g14-native
+/tmp/egraph-g14-native --closure-only
+
+# Persisted companion source; no edits/build artifacts in ~/Work/egglog.
+RUST_DIR=/tmp/egraph-g14-rust-ba4c
+mkdir -p "$RUST_DIR/src"
+cp bench/egglog_g14.rs "$RUST_DIR/src/main.rs"
+cat > "$RUST_DIR/Cargo.toml" <<'TOML'
+[workspace]
+[package]
+name = "egraph-g14-egglog-bench"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+egglog = { path = "/home/passchaos/Work/egglog", default-features = false }
+TOML
+CARGO_HOME=/nav_env/.cargo CARGO_TARGET_DIR="$RUST_DIR/target" \
+  /nav_env/.cargo/bin/cargo build --release --offline --manifest-path "$RUST_DIR/Cargo.toml"
+"$RUST_DIR/target/release/egraph-g14-egglog-bench"
+```
+
+For true per-child RSS (Linux `ru_maxrss` is KiB), keep commands serialized and do not benchmark concurrently with compilation:
+
+```python
+import os, subprocess, time
+commands = [
+    ["/tmp/egraph-g14-native", "--closure-only"],
+    ["/tmp/egraph-g14-rust-ba4c/target/release/egraph-g14-egglog-bench"],
+]
+for repetition in range(3):
+    for command in commands:
+        start = time.perf_counter()
+        child = subprocess.Popen(command, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, text=True)
+        output = child.stdout.read()
+        _, status, usage = os.wait4(child.pid, 0)
+        child.returncode = os.waitstatus_to_exitcode(status)
+        print(repetition, output, "wall_ms", (time.perf_counter()-start)*1000,
+              "peak_rss_KiB", usage.ru_maxrss, "exit", child.returncode)
+        assert child.returncode == 0
+```
+
+Retained artifacts: `/tmp/egraph-g14-final-{debug,safe,build-safe,bench,bench-vs}.log`, `/tmp/egraph-g14-{paired,closure-paired}.log`, and `/tmp/egraph-g14-swap-regression/{old-clique,guard-only-rollback}.log`. No Git commit/push or sibling-repository edits were performed.

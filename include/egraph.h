@@ -27,6 +27,7 @@ typedef uint32_t EGraphId;
 #define EGRAPH_ERR_INFEASIBLE_BUDGET (-3)
 #define EGRAPH_ERR_TREEWIDTH_EXCEEDED (-4)
 #define EGRAPH_ERR_INVALID_SNAPSHOT (-5)
+#define EGRAPH_ERR_OUT_OF_MEMORY (-6)
 
 typedef struct EGraphNode {
     uint16_t op;
@@ -70,6 +71,97 @@ typedef struct EGraphTreewidthResult {
     size_t shared_classes;
     int is_exact;
 } EGraphTreewidthResult;
+
+/* G14 native guided saturation. Patterns are topological (root is last),
+ * children refer to earlier pattern nodes, and variables are numbered 0..63.
+ * Descriptor limits: 4096 nodes, depth 512, 65536 expanded tree nodes.
+ * RHS variables must be bound in the reachable LHS. Guided fixpoints are
+ * heuristic, not completeness proofs; inspect search_limited. */
+#define EGRAPH_PATTERN_VARIABLE 0
+#define EGRAPH_PATTERN_ENODE 1
+#define EGRAPH_GUIDED_SATURATED 0
+#define EGRAPH_GUIDED_ITERATION_LIMIT 1
+#define EGRAPH_GUIDED_NODE_LIMIT 2
+typedef struct EGraphPatternNode {
+    uint8_t kind;
+    uint8_t arity;
+    uint16_t variable;
+    uint16_t op;
+    uint16_t _pad;
+    int64_t payload;
+    uint32_t children[4];
+} EGraphPatternNode;
+typedef struct EGraphRewrite {
+    const EGraphPatternNode *lhs;
+    size_t num_lhs;
+    const EGraphPatternNode *rhs;
+    size_t num_rhs;
+    const char *name;
+    size_t name_len;
+    int priority; /* must fit int16_t */
+    size_t max_matches_per_iter; /* 0 uses config default; both 0 means unlimited */
+} EGraphRewrite;
+typedef struct EGraphGuidedConfig {
+    size_t iter_limit;
+    size_t node_limit;
+    size_t beam_width; /* 0 = all classes */
+    size_t keep_top_k_per_class;
+    double prune_cost_factor;
+    size_t default_max_matches_per_iter;
+    double max_cost_ratio;
+} EGraphGuidedConfig;
+typedef struct EGraphGuidedReport {
+    uint32_t stop_reason;
+    int search_limited;
+    size_t iterations;
+    size_t total_matches;
+    size_t total_merges;
+    size_t nodes_pruned;
+    size_t compacted_bytes;
+    size_t peak_nodes;
+    size_t final_nodes;
+    size_t final_classes;
+} EGraphGuidedReport;
+void egraph_guided_config_default(EGraphGuidedConfig *out_config);
+int egraph_guided_saturate(EGraphHandle *handle,
+    const EGraphRewrite *rules, size_t num_rules,
+    const double *op_costs, size_t num_op_costs,
+    const EGraphId *roots, size_t num_roots,
+    const EGraphGuidedConfig *config, EGraphGuidedReport *out_report);
+
+/* Slot-mapped opaque graphs. Named slots must be < 0x80000000; binder names
+ * are unique. Input applied IDs borrow their slot arrays. Native add/find
+ * results own their slot arrays: free them with the producing handle BEFORE
+ * freeing that handle. Out records must not alias input records. */
+typedef struct EGraphSlottedHandle EGraphSlottedHandle;
+typedef struct EGraphSlotPair { uint32_t key; uint32_t value; } EGraphSlotPair;
+typedef struct EGraphSlottedApplied {
+    EGraphId id;
+    const EGraphSlotPair *slots;
+    size_t num_slots;
+} EGraphSlottedApplied;
+EGraphSlottedHandle *egraph_slotted_new(void);
+void egraph_slotted_free(EGraphSlottedHandle *handle);
+void egraph_slotted_applied_free(EGraphSlottedHandle *handle, EGraphSlottedApplied *applied);
+int egraph_slotted_add(EGraphSlottedHandle *handle, uint32_t op, int64_t payload,
+    const uint32_t *binders, size_t num_binders,
+    const uint32_t *slots, size_t num_slots,
+    const EGraphSlottedApplied *children, size_t num_children,
+    EGraphSlottedApplied *out_applied);
+int egraph_slotted_find(const EGraphSlottedHandle *handle,
+    const EGraphSlottedApplied *input, EGraphSlottedApplied *out_applied);
+int egraph_slotted_union(EGraphSlottedHandle *handle,
+    const EGraphSlottedApplied *a, const EGraphSlottedApplied *b, int *out_changed);
+int egraph_slotted_equiv(const EGraphSlottedHandle *handle,
+    const EGraphSlottedApplied *a, const EGraphSlottedApplied *b, int *out_equivalent);
+int egraph_slotted_rebuild(EGraphSlottedHandle *handle, size_t *out_merges);
+size_t egraph_slotted_node_count(const EGraphSlottedHandle *handle);
+/* EGRPH02 snapshots preserve IDs, UF slot maps, and symmetry groups. Bytes
+ * returned by the default C handle are released with egraph_bytes_free. */
+int egraph_slotted_save_snapshot(const EGraphSlottedHandle *handle,
+    uint8_t **out_bytes, size_t *out_len);
+int egraph_slotted_load_snapshot(const uint8_t *bytes, size_t len,
+    EGraphSlottedHandle **out_handle);
 
 /* Lifecycle */
 EGraphHandle *egraph_new(void);

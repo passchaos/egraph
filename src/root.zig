@@ -22,6 +22,7 @@ pub const snapshot = @import("snapshot.zig");
 pub const slotted = @import("slotted.zig");
 pub const dsl = @import("cli_dsl.zig");
 pub const treewidth = @import("treewidth.zig");
+pub const optimal_extract = @import("optimal_extract.zig");
 pub const c_abi = @import("c_abi.zig");
 
 pub const Justification = explain.Justification;
@@ -103,6 +104,11 @@ pub const TreewidthDagExtractor = treewidth.TreewidthDagExtractor;
 pub const extractTreewidthOptimal = treewidth.extractTreewidthOptimal;
 pub const extractTreewidthOptimalParallel = treewidth.extractTreewidthOptimalParallel;
 pub const extractOptimalAuto = treewidth.extractOptimalAuto;
+pub const PeakMemoryConfig = optimal_extract.PeakMemoryConfig;
+pub const PeakExtractError = optimal_extract.PeakExtractError;
+pub const PeakMemoryDagExtractor = optimal_extract.PeakMemoryDagExtractor;
+pub const extractPeakMemoryOptimal = optimal_extract.extractPeakMemoryOptimal;
+pub const verifyPeakSchedule = optimal_extract.verifyPeakSchedule;
 
 pub const DeltaNodeTracker = semi_naive.DeltaNodeTracker;
 pub const DeltaPartition = semi_naive.DeltaPartition;

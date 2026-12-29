@@ -19,6 +19,10 @@ const snap = @import("snapshot.zig");
 const extract_mod = @import("extract.zig");
 const treewidth_mod = @import("treewidth.zig");
 const lang_mod = @import("language.zig");
+const pattern_mod = @import("pattern.zig");
+const runner_mod = @import("runner.zig");
+const schedule_mod = @import("schedule.zig");
+const slotted_mod = @import("slotted.zig");
 
 pub const EGRAPH_INVALID_ID: u32 = std.math.maxInt(u32);
 pub const EGRAPH_OK: c_int = 0;
@@ -27,6 +31,7 @@ pub const EGRAPH_ERR_INTERNAL: c_int = -2;
 pub const EGRAPH_ERR_INFEASIBLE_BUDGET: c_int = -3;
 pub const EGRAPH_ERR_TREEWIDTH_EXCEEDED: c_int = -4;
 pub const EGRAPH_ERR_INVALID_SNAPSHOT: c_int = -5;
+pub const EGRAPH_ERR_OUT_OF_MEMORY: c_int = -6;
 
 pub const EGraphNode = extern struct {
     op: u16,
@@ -621,5 +626,303 @@ pub export fn egraph_dsl_eval(
     const res = dslEvalWithAllocator(defaultAllocator(), s[0..src_len]) catch return EGRAPH_ERR_INTERNAL;
     ob.* = if (res.len > 0) res.ptr else null;
     ol.* = res.len;
+    return EGRAPH_OK;
+}
+
+// G14: native guided patterns and slot-mapped opaque handles.
+pub const EGraphPatternNode = extern struct {
+    kind: u8, // 0 = variable, 1 = enode
+    arity: u8 = 0,
+    variable: u16 = 0,
+    op: u16 = 0,
+    _pad: u16 = 0,
+    payload: i64 = 0,
+    children: [4]u32 = .{ 0, 0, 0, 0 },
+};
+pub const EGraphRewrite = extern struct {
+    lhs: ?[*]const EGraphPatternNode,
+    num_lhs: usize,
+    rhs: ?[*]const EGraphPatternNode,
+    num_rhs: usize,
+    name: ?[*]const u8 = null,
+    name_len: usize = 0,
+    priority: c_int = 0,
+    max_matches_per_iter: usize = 0,
+};
+pub const EGraphGuidedConfig = extern struct {
+    iter_limit: usize = 30,
+    node_limit: usize = 10_000,
+    beam_width: usize = 64,
+    keep_top_k_per_class: usize = 4,
+    prune_cost_factor: f64 = 1.75,
+    default_max_matches_per_iter: usize = 64,
+    max_cost_ratio: f64 = 0,
+};
+pub const EGraphGuidedReport = extern struct {
+    stop_reason: u32 = 0,
+    search_limited: c_int = 0,
+    iterations: usize = 0,
+    total_matches: usize = 0,
+    total_merges: usize = 0,
+    nodes_pruned: usize = 0,
+    compacted_bytes: usize = 0,
+    peak_nodes: usize = 0,
+    final_nodes: usize = 0,
+    final_classes: usize = 0,
+};
+fn nativePattern(allocator: Allocator, nodes: []const EGraphPatternNode) !struct { pattern: pattern_mod.Pattern(DynNode), vars: u64 } {
+    if (nodes.len == 0 or nodes.len > 4096) return error.InvalidArgs;
+    const built = try allocator.alloc(pattern_mod.PatternNode(DynNode), nodes.len);
+    const expanded = try allocator.alloc(usize, nodes.len);
+    const depth = try allocator.alloc(usize, nodes.len);
+    for (nodes, 0..) |node, ni| {
+        if (node.kind == 0) {
+            if (node.variable >= 64 or node.arity != 0) return error.InvalidArgs;
+            built[ni] = .{ .variable = @enumFromInt(node.variable) };
+            expanded[ni] = 1;
+            depth[ni] = 1;
+        } else if (node.kind == 1) {
+            if (node.arity > DynNode.max_arity) return error.InvalidArgs;
+            var enode = DynNode{ .op = node.op, .payload = node.payload, .arity = node.arity };
+            var size: usize = 1;
+            var height: usize = 1;
+            for (0..node.arity) |ci| {
+                const child = node.children[ci];
+                if (child >= ni) return error.InvalidArgs;
+                enode.children_buf[ci] = @enumFromInt(child);
+                size +|= expanded[child];
+                height = @max(height, depth[child] + 1);
+            }
+            if (size > 65_536 or height > 512) return error.InvalidArgs;
+            built[ni] = .{ .enode = enode };
+            expanded[ni] = size;
+            depth[ni] = height;
+        } else return error.InvalidArgs;
+    }
+    const reachable = try allocator.alloc(bool, nodes.len);
+    @memset(reachable, false);
+    reachable[nodes.len - 1] = true;
+    var vars: u64 = 0;
+    var ni = nodes.len;
+    while (ni > 0) {
+        ni -= 1;
+        if (!reachable[ni]) continue;
+        const node = nodes[ni];
+        if (node.kind == 0) {
+            vars |= @as(u64, 1) << @as(u6, @intCast(node.variable));
+        } else {
+            for (node.children[0..node.arity]) |ch| reachable[ch] = true;
+        }
+    }
+    return .{ .pattern = .fromSlice(built), .vars = vars };
+}
+/// Uses the handle's allocator, allowing exhaustive OOM tests to exercise the
+/// exact same native-pattern conversion and guided runner as the exported ABI.
+pub fn guidedSaturateWithAllocator(h: *EGraphHandle, rules: []const EGraphRewrite, costs: []const f64, roots: []const u32, config: EGraphGuidedConfig) !EGraphGuidedReport {
+    for (costs) |cost| if (!std.math.isFinite(cost) or cost < 0) return error.InvalidArgs;
+    if (!std.math.isFinite(config.prune_cost_factor) or config.prune_cost_factor < 0 or
+        !std.math.isFinite(config.max_cost_ratio) or config.max_cost_ratio < 0) return error.InvalidArgs;
+    for (roots) |id| if (id >= h.egraph.slab_len) return error.InvalidArgs;
+    var arena = std.heap.ArenaAllocator.init(h.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rewrites = try a.alloc(pattern_mod.Rewrite(DynNode, NoAnalysis), rules.len);
+    const budgets = try a.alloc(schedule_mod.GuidedRuleBudget, rules.len);
+    for (rules, 0..) |rule, ri| {
+        const lp = rule.lhs orelse return error.InvalidArgs;
+        const rp = rule.rhs orelse return error.InvalidArgs;
+        if (rule.name == null and rule.name_len != 0) return error.InvalidArgs;
+        const priority = std.math.cast(i16, rule.priority) orelse return error.InvalidArgs;
+        const lhs = try nativePattern(a, lp[0..rule.num_lhs]);
+        const rhs = try nativePattern(a, rp[0..rule.num_rhs]);
+        if (rhs.vars & ~lhs.vars != 0) return error.InvalidArgs;
+        const name = if (rule.name) |p| p[0..rule.name_len] else "c-guided";
+        rewrites[ri] = .init(name, lhs.pattern, rhs.pattern);
+        budgets[ri] = .{ .priority = priority, .max_matches_per_iter = if (rule.max_matches_per_iter == 0) config.default_max_matches_per_iter else rule.max_matches_per_iter, .max_cost_ratio = config.max_cost_ratio };
+    }
+    const pinned = try a.alloc(Id, roots.len);
+    for (roots, 0..) |r, ri| pinned[ri] = @enumFromInt(r);
+    const cf = TableCost{ .costs = costs };
+    const runner = runner_mod.GuidedRunner(DynNode, NoAnalysis, TableCost).init(&cf, .{
+        .iter_limit = config.iter_limit,
+        .node_limit = config.node_limit,
+        .beam_width = config.beam_width,
+        .keep_top_k_per_class = config.keep_top_k_per_class,
+        .prune_cost_factor = config.prune_cost_factor,
+        .preserve_roots = pinned,
+    });
+    const report = try runner.run(&h.egraph, rewrites, budgets);
+    return .{ .stop_reason = @intFromEnum(report.stop_reason), .search_limited = @intFromBool(report.search_limited), .iterations = report.iterations, .total_matches = report.total_matches, .total_merges = report.total_merges, .nodes_pruned = report.nodes_pruned, .compacted_bytes = report.compacted_bytes, .peak_nodes = report.peak_nodes, .final_nodes = report.final_nodes, .final_classes = report.final_classes };
+}
+fn nativeStatus(err: anyerror) c_int {
+    return switch (err) {
+        error.InvalidArgs => EGRAPH_ERR_INVALID_ARGS,
+        error.OutOfMemory => EGRAPH_ERR_OUT_OF_MEMORY,
+        else => EGRAPH_ERR_INTERNAL,
+    };
+}
+pub export fn egraph_guided_config_default(out: ?*EGraphGuidedConfig) callconv(.c) void {
+    if (out) |p| p.* = .{};
+}
+pub export fn egraph_guided_saturate(handle: ?*EGraphHandle, rules: ?[*]const EGraphRewrite, num_rules: usize, op_costs: ?[*]const f64, num_costs: usize, roots: ?[*]const u32, num_roots: usize, config: ?*const EGraphGuidedConfig, out: ?*EGraphGuidedReport) callconv(.c) c_int {
+    const h = handle orelse return EGRAPH_ERR_INVALID_ARGS;
+    const report = out orelse return EGRAPH_ERR_INVALID_ARGS;
+    if ((num_rules != 0 and rules == null) or (num_costs != 0 and op_costs == null) or (num_roots != 0 and roots == null)) return EGRAPH_ERR_INVALID_ARGS;
+    const rule_slice: []const EGraphRewrite = if (rules) |p| p[0..num_rules] else &.{};
+    const cost_slice: []const f64 = if (op_costs) |p| p[0..num_costs] else &.{};
+    const root_slice: []const u32 = if (roots) |p| p[0..num_roots] else &.{};
+    report.* = guidedSaturateWithAllocator(h, rule_slice, cost_slice, root_slice, if (config) |p| p.* else .{}) catch |err| return nativeStatus(err);
+    return EGRAPH_OK;
+}
+
+pub const EGraphSlotPair = extern struct { key: u32, value: u32 };
+pub const EGraphSlottedApplied = extern struct { id: u32 = EGRAPH_INVALID_ID, slots: ?[*]const EGraphSlotPair = null, num_slots: usize = 0 };
+pub const EGraphSlottedHandle = struct { allocator: Allocator, egraph: slotted_mod.SlottedEGraph };
+pub fn createSlottedHandle(allocator: Allocator) Allocator.Error!*EGraphSlottedHandle {
+    const h = try allocator.create(EGraphSlottedHandle);
+    h.* = .{ .allocator = allocator, .egraph = .init(allocator) };
+    return h;
+}
+pub fn destroySlottedHandle(h: *EGraphSlottedHandle) void {
+    const a = h.allocator;
+    h.egraph.deinit();
+    a.destroy(h);
+}
+pub fn loadSlottedWithAllocator(allocator: Allocator, bytes: []const u8) !*EGraphSlottedHandle {
+    var graph = try snap.loadSlottedSnapshot(allocator, bytes);
+    errdefer graph.deinit();
+    const h = try allocator.create(EGraphSlottedHandle);
+    h.* = .{ .allocator = allocator, .egraph = graph };
+    return h;
+}
+fn appliedFromNative(allocator: Allocator, h: *const EGraphSlottedHandle, view: EGraphSlottedApplied) !slotted_mod.AppliedId {
+    if (view.id >= h.egraph.uf.items.len or view.num_slots > 65_535 or (view.num_slots != 0 and view.slots == null)) return error.InvalidArgs;
+    const pairs = try allocator.alloc(slotted_mod.SlotPair, view.num_slots);
+    if (view.slots) |raw| {
+        for (raw[0..view.num_slots], 0..) |p, i| {
+            if (p.key >= slotted_mod.Slot.binder_base or p.value >= slotted_mod.Slot.binder_base) return error.InvalidArgs;
+            pairs[i] = .{ .key = @enumFromInt(p.key), .val = @enumFromInt(p.value) };
+        }
+    }
+    std.mem.sort(slotted_mod.SlotPair, pairs, {}, struct {
+        fn less(_: void, l: slotted_mod.SlotPair, r: slotted_mod.SlotPair) bool {
+            return @intFromEnum(l.key) < @intFromEnum(r.key);
+        }
+    }.less);
+    for (pairs, 0..) |p, i| if (i != 0 and p.key == pairs[i - 1].key) return error.InvalidArgs;
+    const cls = &h.egraph.classes.items[view.id];
+    if (cls.alive) {
+        if (pairs.len != cls.public_slots.len) return error.InvalidArgs;
+        for (pairs, 0..) |p, i| if (@intFromEnum(p.key) != i) return error.InvalidArgs;
+    }
+    return .{ .id = @enumFromInt(view.id), .slots = .{ .pairs = pairs } };
+}
+fn transferApplied(app: slotted_mod.AppliedId) EGraphSlottedApplied {
+    comptime {
+        std.debug.assert(@sizeOf(EGraphSlotPair) == @sizeOf(slotted_mod.SlotPair));
+        std.debug.assert(@alignOf(EGraphSlotPair) == @alignOf(slotted_mod.SlotPair));
+    }
+    return .{ .id = @intFromEnum(app.id), .slots = if (app.slots.pairs.len == 0) null else @ptrCast(app.slots.pairs.ptr), .num_slots = app.slots.pairs.len };
+}
+pub fn addSlottedWithAllocator(h: *EGraphSlottedHandle, op: u32, payload: i64, binders: []const u32, slots: []const u32, children: []const EGraphSlottedApplied) !EGraphSlottedApplied {
+    if (binders.len > 4096 or slots.len > 65_535 or children.len > 64) return error.InvalidArgs;
+    var arena = std.heap.ArenaAllocator.init(h.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bs = try a.alloc(slotted_mod.Slot, binders.len);
+    for (binders, 0..) |b, i| {
+        if (b >= slotted_mod.Slot.binder_base or std.mem.indexOfScalar(u32, binders[0..i], b) != null) return error.InvalidArgs;
+        bs[i] = @enumFromInt(b);
+    }
+    const ss = try a.alloc(slotted_mod.Slot, slots.len);
+    for (slots, 0..) |s, i| {
+        if (s >= slotted_mod.Slot.binder_base) return error.InvalidArgs;
+        ss[i] = @enumFromInt(s);
+    }
+    const chs = try a.alloc(slotted_mod.AppliedId, children.len);
+    for (children, 0..) |c, i| chs[i] = try appliedFromNative(a, h, c);
+    return transferApplied(try h.egraph.add(.{ .op = op, .payload = payload, .binders = bs, .direct_slots = ss, .children = chs }));
+}
+pub fn freeSlottedAppliedWithAllocator(h: *EGraphSlottedHandle, app: *EGraphSlottedApplied) void {
+    if (app.slots) |ptr| if (app.num_slots != 0) h.allocator.free(@as([*]slotted_mod.SlotPair, @ptrCast(@constCast(ptr)))[0..app.num_slots]);
+    app.* = .{};
+}
+pub export fn egraph_slotted_new() callconv(.c) ?*EGraphSlottedHandle {
+    return createSlottedHandle(defaultAllocator()) catch null;
+}
+pub export fn egraph_slotted_free(handle: ?*EGraphSlottedHandle) callconv(.c) void {
+    if (handle) |h| destroySlottedHandle(h);
+}
+pub export fn egraph_slotted_applied_free(handle: ?*EGraphSlottedHandle, app: ?*EGraphSlottedApplied) callconv(.c) void {
+    const h = handle orelse return;
+    const out = app orelse return;
+    freeSlottedAppliedWithAllocator(h, out);
+}
+pub export fn egraph_slotted_add(handle: ?*EGraphSlottedHandle, op: u32, payload: i64, binders: ?[*]const u32, num_binders: usize, slots: ?[*]const u32, num_slots: usize, children: ?[*]const EGraphSlottedApplied, num_children: usize, out: ?*EGraphSlottedApplied) callconv(.c) c_int {
+    const h = handle orelse return EGRAPH_ERR_INVALID_ARGS;
+    const result = out orelse return EGRAPH_ERR_INVALID_ARGS;
+    if ((num_binders != 0 and binders == null) or (num_slots != 0 and slots == null) or (num_children != 0 and children == null)) return EGRAPH_ERR_INVALID_ARGS;
+    result.* = addSlottedWithAllocator(h, op, payload, if (binders) |p| p[0..num_binders] else &.{}, if (slots) |p| p[0..num_slots] else &.{}, if (children) |p| p[0..num_children] else &.{}) catch |err| return nativeStatus(err);
+    return EGRAPH_OK;
+}
+pub export fn egraph_slotted_find(handle: ?*const EGraphSlottedHandle, input: ?*const EGraphSlottedApplied, out: ?*EGraphSlottedApplied) callconv(.c) c_int {
+    const h = handle orelse return EGRAPH_ERR_INVALID_ARGS;
+    const view = input orelse return EGRAPH_ERR_INVALID_ARGS;
+    const result = out orelse return EGRAPH_ERR_INVALID_ARGS;
+    var arena = std.heap.ArenaAllocator.init(h.allocator);
+    defer arena.deinit();
+    const app = appliedFromNative(arena.allocator(), h, view.*) catch |err| return nativeStatus(err);
+    result.* = transferApplied(h.egraph.findApplied(app) catch |err| return nativeStatus(err));
+    return EGRAPH_OK;
+}
+pub export fn egraph_slotted_union(handle: ?*EGraphSlottedHandle, a: ?*const EGraphSlottedApplied, b: ?*const EGraphSlottedApplied, changed: ?*c_int) callconv(.c) c_int {
+    const h = handle orelse return EGRAPH_ERR_INVALID_ARGS;
+    const av = a orelse return EGRAPH_ERR_INVALID_ARGS;
+    const bv = b orelse return EGRAPH_ERR_INVALID_ARGS;
+    var arena = std.heap.ArenaAllocator.init(h.allocator);
+    defer arena.deinit();
+    const aa = appliedFromNative(arena.allocator(), h, av.*) catch |err| return nativeStatus(err);
+    const bb = appliedFromNative(arena.allocator(), h, bv.*) catch |err| return nativeStatus(err);
+    const merged = h.egraph.unionApplied(aa, bb) catch |err| return nativeStatus(err);
+    if (changed) |p| p.* = @intFromBool(merged);
+    return EGRAPH_OK;
+}
+pub export fn egraph_slotted_equiv(handle: ?*const EGraphSlottedHandle, a: ?*const EGraphSlottedApplied, b: ?*const EGraphSlottedApplied, equivalent: ?*c_int) callconv(.c) c_int {
+    const h = handle orelse return EGRAPH_ERR_INVALID_ARGS;
+    const av = a orelse return EGRAPH_ERR_INVALID_ARGS;
+    const bv = b orelse return EGRAPH_ERR_INVALID_ARGS;
+    const out = equivalent orelse return EGRAPH_ERR_INVALID_ARGS;
+    var arena = std.heap.ArenaAllocator.init(h.allocator);
+    defer arena.deinit();
+    const aa = appliedFromNative(arena.allocator(), h, av.*) catch |err| return nativeStatus(err);
+    const bb = appliedFromNative(arena.allocator(), h, bv.*) catch |err| return nativeStatus(err);
+    out.* = @intFromBool(h.egraph.areEquiv(aa, bb) catch |err| return nativeStatus(err));
+    return EGRAPH_OK;
+}
+pub export fn egraph_slotted_rebuild(handle: ?*EGraphSlottedHandle, merges: ?*usize) callconv(.c) c_int {
+    const h = handle orelse return EGRAPH_ERR_INVALID_ARGS;
+    const count = h.egraph.rebuild() catch |err| return nativeStatus(err);
+    if (merges) |p| p.* = count;
+    return EGRAPH_OK;
+}
+pub export fn egraph_slotted_node_count(handle: ?*const EGraphSlottedHandle) callconv(.c) usize {
+    return if (handle) |h| h.egraph.nodeCount() else 0;
+}
+pub export fn egraph_slotted_save_snapshot(handle: ?*const EGraphSlottedHandle, out_bytes: ?*?[*]u8, out_len: ?*usize) callconv(.c) c_int {
+    const h = handle orelse return EGRAPH_ERR_INVALID_ARGS;
+    const bytes = out_bytes orelse return EGRAPH_ERR_INVALID_ARGS;
+    const len = out_len orelse return EGRAPH_ERR_INVALID_ARGS;
+    bytes.* = null;
+    len.* = 0;
+    const encoded = snap.saveSlottedSnapshot(h.allocator, &h.egraph) catch |err| return nativeStatus(err);
+    bytes.* = encoded.ptr;
+    len.* = encoded.len;
+    return EGRAPH_OK;
+}
+pub export fn egraph_slotted_load_snapshot(bytes: ?[*]const u8, len: usize, out_handle: ?*?*EGraphSlottedHandle) callconv(.c) c_int {
+    const input = bytes orelse return EGRAPH_ERR_INVALID_ARGS;
+    const out = out_handle orelse return EGRAPH_ERR_INVALID_ARGS;
+    out.* = null;
+    out.* = loadSlottedWithAllocator(defaultAllocator(), input[0..len]) catch |err| return if (err == error.OutOfMemory) EGRAPH_ERR_OUT_OF_MEMORY else EGRAPH_ERR_INVALID_SNAPSHOT;
     return EGRAPH_OK;
 }

@@ -16,6 +16,12 @@ const schedule_mod = @import("schedule.zig");
 const semi_naive = @import("semi_naive.zig");
 pub const RulesetId = schedule_mod.RulesetId;
 pub const Schedule = schedule_mod.Schedule;
+pub const AggregateOp = @import("relational_maintenance.zig").AggregateOp;
+pub const AggregateSpec = @import("relational_maintenance.zig").AggregateSpec;
+pub const MaintenanceConfig = @import("relational_maintenance.zig").MaintenanceConfig;
+pub const MaintenanceError = @import("relational_maintenance.zig").MaintenanceError;
+pub const MaintenanceStats = @import("relational_maintenance.zig").MaintenanceStats;
+pub const Maintenance = @import("relational_maintenance.zig").Maintenance;
 
 pub const Value = u32;
 pub const RowId = u32;
@@ -186,6 +192,9 @@ pub const Relation = struct {
     subsumed_rows: u32 = 0,
     /// Monotonic mutation counter invalidating cached PackedTrie snapshots on any change.
     version: u64 = 0,
+    /// Changes whenever row IDs are renumbered; incremental reducers use it to
+    /// invalidate membership snapshots without taxing ordinary insertion paths.
+    layout_version: u64 = 0,
 
     /// Monotonic row counts at epoch boundaries: rows inserted during epoch `e`
     /// lie in `epoch_offsets[e] .. epoch_offsets[e + 1]`.
@@ -572,6 +581,7 @@ pub const Relation = struct {
     pub fn compact(self: *Relation) void {
         if (self.live_rows == self.num_rows) return;
         self.version +|= 1;
+        self.layout_version +|= 1;
 
         const arity = self.spec.arity;
         const old_num = self.num_rows;
@@ -2205,6 +2215,43 @@ pub const Database = struct {
         max_iters: usize,
     ) Allocator.Error!RunStats {
         return self.runRulesWithPool(rules, max_iters, null);
+    }
+
+    /// Begins authoritative-base-fact maintenance. Initialize before saturation,
+    /// or explicitly identify fact tables in an already materialized database.
+    pub fn beginMaintenance(self: *Database, rules: []const RelationalRule, aggregates: []const AggregateSpec, config: MaintenanceConfig) MaintenanceError!Maintenance {
+        return Maintenance.init(self, rules, aggregates, config);
+    }
+
+    pub fn runStratifiedAggregated(self: *Database, rules: []const RelationalRule, aggregates: []const AggregateSpec, max_iters: usize) MaintenanceError!MaintenanceStats {
+        var maintenance = try self.beginMaintenance(rules, aggregates, .{});
+        defer maintenance.deinit();
+        return maintenance.run(max_iters);
+    }
+
+    /// Semi-naive evaluation from an explicit completed checkpoint. Closing the
+    /// new epoch first makes post-fixpoint inserts visible on the first iteration.
+    pub fn runRulesFromEpoch(self: *Database, rules: []const RelationalRule, max_iters: usize, checkpoint: usize) (Allocator.Error || error{InvalidEpoch})!RunStats {
+        if (checkpoint > self.epoch) return error.InvalidEpoch;
+        var stats = RunStats{};
+        if (rules.len == 0) {
+            stats.saturated = true;
+            return stats;
+        }
+        _ = try self.rebuild();
+        try self.advanceEpoch();
+        var previous = checkpoint;
+        for (0..max_iters) |iter| {
+            const current = self.epoch;
+            const mutated = try self.stepRulesetOnce(rules, previous, &stats.total_matches, null);
+            stats.iterations = iter + 1;
+            previous = current;
+            if (!mutated) {
+                stats.saturated = true;
+                break;
+            }
+        }
+        return stats;
     }
 
     /// Evaluates a Datalog / Relational E-Graph rule set containing stratified negation

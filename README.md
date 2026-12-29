@@ -49,6 +49,16 @@ A standalone, zero-dependency **Zig 0.16.0** E-Graph, Equality Saturation, and R
   - Persists `SlotMap` UF chains, `SymmetryGroup` automorphisms, and canonical binder/public slots with constant-time digest comparison (`59.9 KB`: **`save 0.131 ms`**, **`verify 0.039 ms`**, **`load 0.209 ms`**). CLI commands include `(save-snapshot ... :slotted)`, auto-detected `(load-snapshot ...)`, `(verify-snapshot ...)`, `(extract-treewidth ...)`, and 1–4D `(extract-budget ...)`, including `(roots e1 e2 ...)` multi-output extraction. The reproducible multi-pass compiler script runs in **`32.3–39.0 µs`** in-process.
 - **Zero-Dependency Extended C99 ABI Library (`libegraph.a` / `libegraph.so`, `include/egraph.h`, `src/c_abi.zig`)**:
   - Opaque-handle C99 ABI (`egraph_new`, `egraph_free`, `egraph_add_node`, `egraph_union`, `egraph_find`, `egraph_rebuild`, `egraph_extract_dag`, `egraph_extract_optimal`, `egraph_extract_multi_budget`, `egraph_extract_treewidth`, `egraph_save_snapshot`, `egraph_load_snapshot`, `egraph_verify_snapshot`, `egraph_dsl_eval`) with zero runtime dependencies (embeddable directly from C/C++/MLIR/Python/Rust; core round-trip **`6.1 µs`**, full Opt + 3D MultiBudget + Treewidth + Verify **`128.9 µs`**).
+- **Lifetime-Aware Peak-Live-Memory Extraction (`extractPeakMemoryOptimal`, `src/optimal_extract.zig`)**:
+  - Jointly selects kernels and a topological schedule minimizing additive latency under a hard live-buffer budget. Each selected class executes once; output plus scratch is allocated while inputs are live, last-use inputs are freed afterward, and requested roots remain live to completion. `CF.outputBytes` is required; `CF.scratchBytes` defaults to zero.
+  - Min-fill orders the search without restricting valid schedules. Frontier DP handles identical-dependency alternatives; general dependency-changing choices use exact branching plus schedule DP. Caps return a feasible `is_exact=false` result or `SearchLimitExceeded`, never a false infeasibility claim. Independent exhaustive small-DAG oracles and OOM tests verify the model.
+  - The 16L/32L/64L Transformer fixture extracts exactly at a 227 KiB ceiling in **`0.094–0.101 / 0.307–0.327 / 0.888–0.923 ms`**, with **224 KiB actual peak**, treewidth 2, and 98/194/386 states. Fixture latency units are illustrative, not measured GPU times.
+- **Authoritative-Base Incremental Relational Maintenance (`Database.beginMaintenance`, `src/relational_maintenance.zig`)**:
+  - `insertFact`, `retractFact`, and `updateFact` preserve exact derived truth across positive rules, stratified negation, and functional lattice strata. Positive set insertions use semi-naive deltas; destructive changes conservatively rederive affected produced relations while preserving unrelated tables. This is relation-granularity maintenance, not per-proof DRed.
+  - Grouped `sum`/`count`/`min`/`max` consume distinct active rows once, maintaining row memberships and dirty groups. Sum/count are reductions, **not idempotent lattice joins**; the existing `MergePolicy` APIs remain unchanged. Unsupported mutable-UF/fresh-ID/custom actions are rejected explicitly, and pre-materialized databases require explicit authoritative fact tables.
+- **Native Guided/Slotted C99 Extensions**:
+  - `egraph_guided_saturate` consumes native topological pattern descriptors, rule priorities, costs, roots, and an explicit heuristic report (including `search_limited`). Native slotted handles expose add/find/union/equivalence/rebuild and checked `EGRPH02` save/load. Producing handles own returned slot arrays; free them before freeing those handles.
+  - Strict live `cc -std=c99 -O2 -Wall -Wextra -Werror` dynamic linking passes [`bench/c99_g14.c`](bench/c99_g14.c), including alpha-equivalence, roundtrip ownership, unbound-variable rejection, and tamper rejection.
 - **Standalone Zero-Dependency `egraph` CLI & S-Expression DSL (`zig-out/bin/egraph`, `src/cli.zig`, `src/cli_dsl.zig`)**:
   - Runs `egglog`-style S-expression scripts from `.eg` files, `-e "..."`, or stdin: `(datatype ...)`, `(relation ...)`, `(function ... :merge ...)`, `(let ...)`, `(union ...)`, `(set ...)`, `(delete ...)`, `(subsume ...)`, `(rewrite ...)`, `(rule ... (not ...) ...)`, `(run N)`, `(extract ...)`, `(query ...)`, `(check ...)`, and `(save-snapshot ...)` / `(load-snapshot ...)` backed by G8's SHA-256 `EGRPH01` binary format.
 - **Reactive Incremental Re-Saturation & Self-Checking Proof Certificates (`addAndReSaturate`, `ProofCertificate`, `ExplanationForest`, `serialize`)**:
@@ -103,6 +113,23 @@ Measured back-to-back on **ARM64 Linux (`aarch64`, 14 cores, 2.6 GHz)** comparin
 | **G13c. CLI Multi-Pass (`extract-treewidth` + 2D `extract-budget` + `EGRPH02`)** | **32.3–39.0 µs (in-process)** | — | — | **`bench/dsl/compiler_multipass.eg`; native CLI smoke-tested** |
 
 G13's guided/full and incremental/full comparisons are **Zig-to-Zig comparisons**, not new Rust measurements. Earlier rows retain their verified milestone readings. The dense regression came from prematurely evicting merged-owner memo aliases during a rewrite batch, plus repeated full-class scans for node-limit checks; both are fixed. The unchanged three-iteration G10 forest now retains G12's `1792` nodes and runs in `6.268–6.543 ms` (1T), versus about `9.05 ms` in G12. Full-rebuild parity and `1T == 4T == 8T` tests pass. Shared-host timings vary: cached five-run suites measured sparse repair at `3.9–4.0 µs` vs `937.6–981.7 µs`, while paired 20-run measurements of the byte-identical final implementation measured `3.63` vs `1002.3 µs` (`276.5×`). The first post-build suite had an `8.2 µs` short-kernel timing outlier; unchanged cached reruns and paired measurements verified that this was not a persistent sparse regression. See the [G13 diagnostic report](docs/benchmark-vs-egg-egglog.md#g13-follow-up-dense-slotted-regression-diagnosis-and-fix).
+
+### G14: Production-Scale Compiler Extraction & Exact Relational Updates
+
+`bench/g14.zig` runs standalone or within `bench-vs`; [`bench/egglog_g14.rs`](bench/egglog_g14.rs) reconstructs the live isolated Rust runner. The current unmodified `egglog 3.0.0` checkout is `04249aea16fe81575301e8e8efa48d879d757d1d`.
+
+| Workload | Zig `egraph` ReleaseFast | Baseline / verification |
+| --- | ---: | --- |
+| Peak-live Transformer, 16L / 32L / 64L @ 227 KiB | **0.094–0.101 / 0.307–0.327 / 0.888–0.923 ms** | Exact costs 336/672/1344, peak 224 KiB; no native comparable Rust lifetime solver |
+| Exact closure retraction, 16 independent chains + 5k unrelated facts | **209.7–212.2 µs** (closure-only process) | Correct Rust fresh recomputation **39.344–40.213 ms**; approximately **188×** faster at identical 1856 paths. Zig fresh recomputation is 370.8–373.5 µs |
+| Matched closure-process Peak RSS | **10,624–10,752 KiB** | Rust **14,608 KiB**; **26%–27% less RSS**. This is not the larger 100k-row benchmark's RSS |
+| One functional update, 100k rows, 4 grouped reducers | **19.1–36.9 µs** | Zig fresh construction/materialization **38.2–44.5 ms**; only 4/4000 groups touched, exact sum/count/min/max values. This comparison is **Zig-to-Zig** |
+| Native guided C ABI | **2.9–3.7 µs** | Native descriptors, merges, pruning, and final equivalence checked |
+| Native 128-binder `EGRPH02` save / load | **49.0–52.7 / 72.6–85.9 µs** | 20,808 bytes, 256 nodes; SHA-256 and slot-mapped roundtrip checked |
+
+The Rust comparison excludes parsing and builtin initialization, but includes typed command processing and plan execution; Zig uses compiled rules. Rust's faster `delete + run` retains **1920 stale paths** rather than the required **1856**, so it is **not** presented as a semantically equivalent baseline. The fresh-recompute comparison is honest, not a claim of a 188× isolated Free-Join kernel speedup. Native timings vary with allocator/cache state: full suites measured 185.8–189.5 µs for retraction versus 333.7–404.7 µs fresh. The larger complete G14 binary's serial RSS is about 12,752–12,760 KiB, above historical G13's smaller image; the 100k-row G14 process reaches about 45,000 KiB, so neither is silently compared to the smaller Rust closure workload. Detailed commands and retained measurements are in the [G14 report](docs/benchmark-vs-egg-egglog.md#g14-production-scale-compiler-extraction-and-exact-maintenance).
+
+The upstream associative-clique coordinated-swap underflow is fixed: inactive parents are skipped, and only actually applied swaps occupy the rollback prefix. A five-input clique reproduces the old underflow at `removeChildren`; a separate skipped-middle-parent fixture proves why the guard alone is insufficient. Both fixtures and exhaustive allocation failures pass in **Debug and ReleaseSafe (99/99)**. The dense G10 forest still retains **1792 nodes** at **6.544–7.101 / 7.946–8.400 / 8.265–8.571 ms (1T/4T/8T)**; sparse slotted repair remains **3.5–3.6 vs 949.7–968.8 µs**, touching **1 vs 4096 classes**.
 
 ### Head-to-Head Standalone CLI Benchmark (`zig-out/bin/egraph` ReleaseFast vs Rust `egglog 3.0.0` `--release`)
 
@@ -352,7 +379,8 @@ ok EGRPH02
 | `src/schedule.zig` | Composable `RulesetId`/`Schedule` combinators and per-rule `GuidedRuleBudget` priorities/limits |
 | `src/runner.zig` | Bounded `Runner`, pre-warmed `ParallelDeltaRunner`, backoff scheduling, and opt-in cost-guided `GuidedRunner` |
 | `src/parallel.zig` | Zero-dependency futex-backed `ParallelPool` for deterministic multi-core search & WCOJ |
-| `src/relational.zig` | Columnar SoA `Relation`/`Database`, `delete`/`subsume`/compaction, adaptive congruence closure, radix-sorted `PackedTrie`, WCOJ `FreeJoin`, semi-naive `runRules`/`runSchedule` |
+| `src/relational.zig` | Columnar SoA `Relation`/`Database`, `delete`/`subsume`/compaction, adaptive congruence closure, radix-sorted `PackedTrie`, WCOJ `FreeJoin`, semi-naive `runRules`/`runSchedule`, and `beginMaintenance` |
+| `src/relational_maintenance.zig` | Authoritative base facts, exact retraction/update maintenance, stratification, and incremental grouped sum/count/min/max |
 | `src/semi_naive.zig` | Semi-naive `DeltaNodeTracker`, relational `DeltaPlan`/`DeltaPartition`, and version-validated persistent `TrieCache` |
 | `src/colored.zig` | Copy-on-Write `ColoredEGraph`, `ColorId`, `Assumption`, scoped congruence closure, guarded rewrites, & color-scoped extraction |
 | `src/extract.zig` | `CostOps`, `AstSize`, `AstDepth`, `MeasuredCost`, `TreeExtractor`, `DagExtractor`, & Bitset-Dominator/Tarjan-SCC `OptimalDagExtractor` / `extractMultiRootOptimal` |
@@ -360,20 +388,31 @@ ok EGRPH02
 | `src/serialize.zig` | Zero-dependency Graphviz `.dot` and `egraph-serialize`-compatible JSON exporters |
 | `src/snapshot.zig` | SHA-256 `EGRPH01`/`EGRPH02` persistence and zero-allocation verification |
 | `src/slotted.zig` | Slot-mapped alpha-equivalence, symmetry groups, incremental congruence, higher-order/Einsum reductions, and `SlottedRunner` |
-| `src/treewidth.zig` | Min-Fill tree decomposition, serial/parallel bag DP, and hybrid exact extraction |
+| `src/treewidth.zig` | Min-Fill tree decomposition, serial/parallel bag DP, hybrid exact extraction, and reusable schedule-search ordering |
+| `src/optimal_extract.zig` | Exact latency/peak-live-buffer frontier DP, general kernel-choice branching, and independent schedule verification |
 | `src/cli_dsl.zig`, `src/cli.zig` | Standalone DSL/CLI, resource-cost tables, exact extraction, and slotted snapshots |
 | `src/c_abi.zig`, `include/egraph.h` | Opaque-handle C99 ABI for `libegraph.a`/`libegraph.so` |
-| `src/tests.zig` | 84 tests covering engine, relational/parallel/colored/slotted capabilities, snapshots, exact extraction, C ABI, guided scheduling, exhaustive OOM paths, and atomic mutation retries |
+| `src/tests.zig` | 99 tests covering engine, relational/parallel/colored/slotted capabilities, snapshots, exact/peak-live extraction, independent DAG oracles, native C ABI, coordinated-swap regressions, exhaustive OOM paths, and atomic mutation retries |
 | `bench/bench.zig` | Core microbenchmark suite (`zig build bench -Doptimize=ReleaseFast`) |
 | `bench/vs_egg_egglog.zig` | Reproducible head-to-head + 1T/4T/8T parallel suite (`zig build bench-vs -Doptimize=ReleaseFast`) |
+| `bench/g14.zig` | G14 peak-live compiler, exact closure/aggregation maintenance, and native C ABI benchmarks; standalone `--closure-only` mode |
+| `bench/egglog_g14.rs` | Reproducible Rust closure companion built in an isolated `/tmp` Cargo workspace |
+| `bench/c99_g14.c` | Strict live C99 dynamic-link guided/slotted snapshot verification |
 
 ## Build, Test & Benchmark
 
 ```bash
-zig fmt --check src/ bench/ build.zig build.zig.zon
+ZIG=/nav_env/tmp/opencode/zig-aarch64-linux-0.16.0/zig
+"$ZIG" fmt --check src/ bench/ build.zig build.zig.zon
 git diff --check
-zig build test --summary all
-zig build test -Doptimize=ReleaseSafe --summary all
-zig build bench -Doptimize=ReleaseFast
-zig build bench-vs -Doptimize=ReleaseFast
+"$ZIG" build test --summary all
+"$ZIG" build test -Doptimize=ReleaseSafe --summary all
+"$ZIG" build -Doptimize=ReleaseSafe
+"$ZIG" build bench -Doptimize=ReleaseFast
+"$ZIG" build bench-vs -Doptimize=ReleaseFast
+cc -std=c99 -O2 -Wall -Wextra -Werror -Iinclude bench/c99_g14.c \
+  -Lzig-out/lib -Wl,-rpath,"$PWD/zig-out/lib" -legraph -o /tmp/egraph-c99-g14
+/tmp/egraph-c99-g14
 ```
+
+See the [G14 reproduction commands](docs/benchmark-vs-egg-egglog.md#g14-production-scale-compiler-extraction-and-exact-maintenance) for isolated native/Rust comparisons and child Peak RSS measurement.

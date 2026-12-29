@@ -1137,3 +1137,115 @@ pub fn extractOptimalAuto(
         else => |e| return e,
     }
 }
+
+/// Min-fill ordering for schedule/frontier solvers. This ordering only prioritizes
+/// search: a wide graph never silently restricts the set of legal schedules.
+pub const MinFillOrdering = struct {
+    order: []u32,
+    rank: []u32,
+    treewidth: usize,
+
+    pub fn deinit(self: *MinFillOrdering, allocator: Allocator) void {
+        allocator.free(self.order);
+        allocator.free(self.rank);
+        self.* = undefined;
+    }
+};
+
+pub fn minFillOrdering(
+    out_allocator: Allocator,
+    num_vertices: usize,
+    edges: []const [2]u32,
+) (Allocator.Error || error{InvalidGraph})!MinFillOrdering {
+    if (num_vertices > 0xFF_FFFF) return error.InvalidGraph;
+    var arena = std.heap.ArenaAllocator.init(out_allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const adj = try allocator.alloc(std.ArrayList(u32), num_vertices);
+    for (adj) |*a| a.* = .empty;
+    for (edges) |edge| {
+        const a = edge[0];
+        const b = edge[1];
+        if (a >= num_vertices or b >= num_vertices) return error.InvalidGraph;
+        if (a == b) continue;
+        if (std.mem.indexOfScalar(u32, adj[a].items, b) == null) {
+            try adj[a].append(allocator, b);
+            try adj[b].append(allocator, a);
+        }
+    }
+    const eliminated = try allocator.alloc(bool, num_vertices);
+    const dirty = try allocator.alloc(bool, num_vertices);
+    @memset(eliminated, false);
+    const Score = struct {
+        fn get(lists: []const std.ArrayList(u32), gone: []const bool, v: usize) u64 {
+            var nbrs: [64]u32 = undefined;
+            var degree: usize = 0;
+            for (lists[v].items) |nb| {
+                if (gone[nb]) continue;
+                if (degree < nbrs.len) nbrs[degree] = nb;
+                degree += 1;
+            }
+            var fill: u64 = 0;
+            if (degree > nbrs.len) {
+                fill = 0xFF_FFFF;
+            } else {
+                for (nbrs[0..degree], 0..) |a, i| {
+                    for (nbrs[i + 1 .. degree]) |b| {
+                        if (std.mem.indexOfScalar(u32, lists[a].items, b) == null) fill += 1;
+                    }
+                }
+            }
+            return (fill << 40) | (@as(u64, @intCast(@min(degree, 0xFFFF))) << 24) | @as(u64, @intCast(v));
+        }
+    };
+    var heap = MinHeap{};
+    for (0..num_vertices) |v| try heap.push(allocator, .{ .score = Score.get(adj, eliminated, v), .v = @intCast(v) });
+    const order = try out_allocator.alloc(u32, num_vertices);
+    errdefer out_allocator.free(order);
+    const rank = try out_allocator.alloc(u32, num_vertices);
+    errdefer out_allocator.free(rank);
+    var nbrs: std.ArrayList(u32) = .empty;
+    var width: usize = 0;
+    for (0..num_vertices) |step| {
+        var vertex: u32 = undefined;
+        while (true) {
+            const item = heap.pop() orelse return error.InvalidGraph;
+            if (eliminated[item.v]) continue;
+            const score = Score.get(adj, eliminated, item.v);
+            if (score != item.score) {
+                try heap.push(allocator, .{ .score = score, .v = item.v });
+                continue;
+            }
+            vertex = item.v;
+            break;
+        }
+        order[step] = vertex;
+        rank[vertex] = @intCast(step);
+        nbrs.clearRetainingCapacity();
+        @memset(dirty, false);
+        for (adj[vertex].items) |nb| {
+            if (eliminated[nb]) continue;
+            try nbrs.append(allocator, nb);
+            dirty[nb] = true;
+            for (adj[nb].items) |other| {
+                if (!eliminated[other]) dirty[other] = true;
+            }
+        }
+        width = @max(width, nbrs.items.len);
+        for (nbrs.items, 0..) |a, i| {
+            for (nbrs.items[i + 1 ..]) |b| {
+                if (std.mem.indexOfScalar(u32, adj[a].items, b) == null) {
+                    try adj[a].append(allocator, b);
+                    try adj[b].append(allocator, a);
+                }
+            }
+        }
+        eliminated[vertex] = true;
+        for (dirty, 0..) |changed, v| {
+            if (changed and !eliminated[v]) {
+                try heap.push(allocator, .{ .score = Score.get(adj, eliminated, v), .v = @intCast(v) });
+            }
+        }
+    }
+    return .{ .order = order, .rank = rank, .treewidth = width };
+}

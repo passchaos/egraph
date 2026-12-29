@@ -2880,5 +2880,6 @@ pub fn main(init: std.process.Init) !void {
         try out.print("G13c.CLI DSL (TW + 2D Budget + EGRPH02):   {d:6.1} us\n", .{avg_us});
     }
 
+    try @import("g14.zig").run(gpa, io, out);
     try out.flush();
 }
