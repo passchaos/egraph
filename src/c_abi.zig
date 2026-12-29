@@ -23,6 +23,7 @@ const pattern_mod = @import("pattern.zig");
 const runner_mod = @import("runner.zig");
 const schedule_mod = @import("schedule.zig");
 const slotted_mod = @import("slotted.zig");
+const ac_mod = @import("ac.zig");
 const optimal_mod = @import("optimal_extract.zig");
 const stream_mod = @import("stream_extract.zig");
 const parallel_mod = @import("parallel.zig");
@@ -1204,4 +1205,261 @@ pub export fn egraph_extract_peak_memory(
 pub export fn egraph_peak_memory_result_free(result: ?*EGraphPeakMemoryResult) callconv(.c) void {
     const r = result orelse return;
     freePeakMemoryResultWithAllocator(defaultAllocator(), r);
+}
+
+// ============================================================================
+// G17: Generalized Associative-Commutative (AC) E-Graph C99 ABI
+// ============================================================================
+
+pub const EGraphAcHandle = struct {
+    allocator: Allocator,
+    ac: ac_mod.AcEGraph,
+};
+
+pub const EGraphAcNode = extern struct {
+    op: u16 = 0,
+    is_fused_ac: u8 = 0,
+    _pad: u8 = 0,
+    child_start: u32 = 0,
+    child_len: u32 = 0,
+    _pad2: u32 = 0,
+    payload: i64 = 0,
+};
+
+pub const EGraphAcExtractResult = extern struct {
+    nodes: ?[*]EGraphAcNode = null,
+    num_nodes: usize = 0,
+    child_pool: ?[*]u32 = null,
+    num_child_pool: usize = 0,
+    roots: ?[*]u32 = null,
+    num_roots: usize = 0,
+    total_cost: f64 = 0.0,
+    max_depth: u32 = 0,
+    _pad: u32 = 0,
+    fused_ac_nodes: usize = 0,
+    binary_ac_nodes: usize = 0,
+    is_exact: c_int = 0,
+};
+
+pub fn createAcHandle(allocator: Allocator) Allocator.Error!*EGraphAcHandle {
+    const h = try allocator.create(EGraphAcHandle);
+    h.* = .{
+        .allocator = allocator,
+        .ac = ac_mod.AcEGraph.init(allocator),
+    };
+    return h;
+}
+
+pub fn destroyAcHandle(h: *EGraphAcHandle) void {
+    const alloc = h.allocator;
+    h.ac.deinit();
+    alloc.destroy(h);
+}
+
+pub fn freeAcExtractResultWithAllocator(allocator: Allocator, r: *EGraphAcExtractResult) void {
+    if (r.nodes) |p| if (r.num_nodes > 0) allocator.free(p[0..r.num_nodes]);
+    if (r.child_pool) |p| if (r.num_child_pool > 0) allocator.free(p[0..r.num_child_pool]);
+    if (r.roots) |p| if (r.num_roots > 0) allocator.free(p[0..r.num_roots]);
+    r.* = .{};
+}
+
+pub fn extractAcOptimalWithAllocator(
+    allocator: Allocator,
+    h: *const EGraphAcHandle,
+    roots: []const u32,
+    op_costs: []const f64,
+    fused_op_costs: []const f64,
+    max_fused_arity: u32,
+) !EGraphAcExtractResult {
+    if (roots.len == 0) return error.InvalidArgs;
+    const id_roots = try allocator.alloc(Id, roots.len);
+    defer allocator.free(id_roots);
+    for (roots, 0..) |r, i| id_roots[i] = @enumFromInt(r);
+
+    const cf = ac_mod.AcTableCost{
+        .op_costs = op_costs,
+        .fused_op_costs = fused_op_costs,
+        .max_fused_arity = max_fused_arity,
+    };
+    var res = try ac_mod.extractAcOptimal(allocator, &h.ac, &cf, id_roots, .{});
+    defer res.deinit(allocator);
+
+    const out_nodes = try allocator.alloc(EGraphAcNode, res.nodes.len);
+    errdefer allocator.free(out_nodes);
+    for (res.nodes, 0..) |n, i| {
+        out_nodes[i] = .{
+            .op = n.op,
+            .is_fused_ac = if (n.is_fused_ac) 1 else 0,
+            .child_start = n.child_start,
+            .child_len = n.child_len,
+            .payload = n.payload,
+        };
+    }
+    const out_pool = try allocator.alloc(u32, res.child_pool.len);
+    errdefer allocator.free(out_pool);
+    for (res.child_pool, 0..) |cid, i| out_pool[i] = @intFromEnum(cid);
+
+    const out_roots = try allocator.alloc(u32, res.roots.len);
+    for (res.roots, 0..) |rid, i| out_roots[i] = @intFromEnum(rid);
+
+    return .{
+        .nodes = if (out_nodes.len > 0) out_nodes.ptr else null,
+        .num_nodes = out_nodes.len,
+        .child_pool = if (out_pool.len > 0) out_pool.ptr else null,
+        .num_child_pool = out_pool.len,
+        .roots = if (out_roots.len > 0) out_roots.ptr else null,
+        .num_roots = out_roots.len,
+        .total_cost = res.total_cost,
+        .max_depth = res.max_depth,
+        .fused_ac_nodes = res.fused_ac_nodes,
+        .binary_ac_nodes = res.binary_ac_nodes,
+        .is_exact = if (res.is_exact) 1 else 0,
+    };
+}
+
+pub export fn egraph_ac_new() callconv(.c) ?*EGraphAcHandle {
+    return createAcHandle(defaultAllocator()) catch null;
+}
+
+pub export fn egraph_ac_free(handle: ?*EGraphAcHandle) callconv(.c) void {
+    const h = handle orelse return;
+    destroyAcHandle(h);
+}
+
+pub export fn egraph_ac_register_op(
+    handle: ?*EGraphAcHandle,
+    op: u16,
+    identity_id: u32,
+    absorber_id: u32,
+    idempotent: c_int,
+) callconv(.c) c_int {
+    const h = handle orelse return EGRAPH_ERR_INVALID_ARGS;
+    h.ac.registerAc(.{
+        .op = op,
+        .identity = if (identity_id == EGRAPH_INVALID_ID) null else @enumFromInt(identity_id),
+        .absorber = if (absorber_id == EGRAPH_INVALID_ID) null else @enumFromInt(absorber_id),
+        .idempotent = idempotent != 0,
+    }) catch |err| return switch (err) {
+        error.OutOfMemory => EGRAPH_ERR_OUT_OF_MEMORY,
+    };
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_ac_add(
+    handle: ?*EGraphAcHandle,
+    op: u16,
+    payload: i64,
+    children: ?[*]const u32,
+    num_children: usize,
+) callconv(.c) u32 {
+    const h = handle orelse return EGRAPH_INVALID_ID;
+    if (num_children > 0 and children == null) return EGRAPH_INVALID_ID;
+    var stack_buf: [16]Id = undefined;
+    var heap_buf: ?[]Id = null;
+    defer if (heap_buf) |b| h.allocator.free(b);
+    const slice: []Id = if (num_children <= stack_buf.len)
+        stack_buf[0..num_children]
+    else blk: {
+        const b = h.allocator.alloc(Id, num_children) catch return EGRAPH_INVALID_ID;
+        heap_buf = b;
+        break :blk b;
+    };
+    for (0..num_children) |i| slice[i] = @enumFromInt(children.?[i]);
+    const id = h.ac.add(op, payload, slice) catch return EGRAPH_INVALID_ID;
+    return @intFromEnum(id);
+}
+
+pub export fn egraph_ac_add_ac(
+    handle: ?*EGraphAcHandle,
+    op: u16,
+    args: ?[*]const u32,
+    num_args: usize,
+) callconv(.c) u32 {
+    const h = handle orelse return EGRAPH_INVALID_ID;
+    if (num_args > 0 and args == null) return EGRAPH_INVALID_ID;
+    var stack_buf: [32]Id = undefined;
+    var heap_buf: ?[]Id = null;
+    defer if (heap_buf) |b| h.allocator.free(b);
+    const slice: []Id = if (num_args <= stack_buf.len)
+        stack_buf[0..num_args]
+    else blk: {
+        const b = h.allocator.alloc(Id, num_args) catch return EGRAPH_INVALID_ID;
+        heap_buf = b;
+        break :blk b;
+    };
+    for (0..num_args) |i| slice[i] = @enumFromInt(args.?[i]);
+    const id = h.ac.addAc(op, slice) catch return EGRAPH_INVALID_ID;
+    return @intFromEnum(id);
+}
+
+pub export fn egraph_ac_union(handle: ?*EGraphAcHandle, a: u32, b: u32) callconv(.c) c_int {
+    const h = handle orelse return EGRAPH_ERR_INVALID_ARGS;
+    const merged = h.ac.union_(@enumFromInt(a), @enumFromInt(b)) catch |err| return switch (err) {
+        error.InvalidClass => EGRAPH_ERR_INVALID_ARGS,
+        error.OutOfMemory => EGRAPH_ERR_OUT_OF_MEMORY,
+        else => EGRAPH_ERR_INTERNAL,
+    };
+    return if (merged) 1 else 0;
+}
+
+pub export fn egraph_ac_find(handle: ?*const EGraphAcHandle, id: u32) callconv(.c) u32 {
+    const h = handle orelse return EGRAPH_INVALID_ID;
+    if (id >= h.ac.classes.items.len) return EGRAPH_INVALID_ID;
+    return @intFromEnum(h.ac.find(@enumFromInt(id)));
+}
+
+pub export fn egraph_ac_rebuild(handle: ?*EGraphAcHandle) callconv(.c) c_int {
+    const h = handle orelse return EGRAPH_ERR_INVALID_ARGS;
+    const merges = h.ac.rebuild() catch |err| return switch (err) {
+        error.OutOfMemory => EGRAPH_ERR_OUT_OF_MEMORY,
+        else => EGRAPH_ERR_INTERNAL,
+    };
+    return @intCast(@min(merges, @as(usize, std.math.maxInt(c_int))));
+}
+
+pub export fn egraph_ac_node_count(handle: ?*const EGraphAcHandle) callconv(.c) usize {
+    const h = handle orelse return 0;
+    return h.ac.nodeCount();
+}
+
+pub export fn egraph_ac_class_count(handle: ?*const EGraphAcHandle) callconv(.c) usize {
+    const h = handle orelse return 0;
+    return h.ac.classCount();
+}
+
+pub export fn egraph_ac_extract_optimal(
+    handle: ?*const EGraphAcHandle,
+    roots: ?[*]const u32,
+    num_roots: usize,
+    op_costs: ?[*]const f64,
+    fused_op_costs: ?[*]const f64,
+    max_fused_arity: u32,
+    num_ops: usize,
+    out_result: ?*EGraphAcExtractResult,
+) callconv(.c) c_int {
+    const h = handle orelse return EGRAPH_ERR_INVALID_ARGS;
+    const out = out_result orelse return EGRAPH_ERR_INVALID_ARGS;
+    out.* = .{};
+    if (num_roots == 0 or roots == null) return EGRAPH_ERR_INVALID_ARGS;
+    if (num_ops > 0 and op_costs == null) return EGRAPH_ERR_INVALID_ARGS;
+    const costs: []const f64 = if (op_costs) |p| p[0..num_ops] else &.{};
+    const fused: []const f64 = if (fused_op_costs) |p| p[0..num_ops] else &.{};
+    out.* = extractAcOptimalWithAllocator(
+        defaultAllocator(),
+        h,
+        roots.?[0..num_roots],
+        costs,
+        fused,
+        max_fused_arity,
+    ) catch |err| return switch (err) {
+        error.InvalidArgs, error.InvalidClass => EGRAPH_ERR_INVALID_ARGS,
+        error.OutOfMemory => EGRAPH_ERR_OUT_OF_MEMORY,
+        else => EGRAPH_ERR_INTERNAL,
+    };
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_ac_extract_result_free(result: ?*EGraphAcExtractResult) callconv(.c) void {
+    const r = result orelse return;
+    freeAcExtractResultWithAllocator(defaultAllocator(), r);
 }

@@ -1,0 +1,20 @@
+; G17 v1.1.0 CLI Showcase: Congruence-Compressed EGPRF01 Proof Certificates + Zero-Trust Verification
+(enable-explanations)
+(datatype Expr (Sym i64) (Add Expr Expr) (Mul Expr Expr) (Neg Expr))
+
+(let a (Sym 1))
+(let b (Sym 2))
+(let na (Neg a))
+(let nb (Neg b))
+(let ma (Mul na na))
+(let mb (Mul nb nb))
+(let lhs (Add ma ma))
+(let rhs (Add mb mb))
+
+(union a b)
+(run 1)
+(check (= lhs rhs))
+
+(explain lhs rhs)
+(save-proof lhs rhs "g17_diamond.egprf")
+(verify-proof "g17_diamond.egprf")

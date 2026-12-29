@@ -17,7 +17,12 @@ const id_mod = @import("id.zig");
 const Id = id_mod.Id;
 const UnionFind = id_mod.UnionFind;
 const EGraph = @import("egraph.zig").EGraph;
-const NoAnalysis = @import("analysis.zig").NoAnalysis;
+const analysis_mod = @import("analysis.zig");
+const NoAnalysis = analysis_mod.NoAnalysis;
+const DidMerge = analysis_mod.DidMerge;
+const KnownSign = analysis_mod.KnownSign;
+const I64Interval = analysis_mod.I64Interval;
+const F64FiniteRange = analysis_mod.F64FiniteRange;
 const DynNode = @import("cli_dsl.zig").DynNode;
 
 const invalid_u32 = std.math.maxInt(u32);
@@ -27,6 +32,57 @@ pub const AcError = Allocator.Error || error{
     InvalidArity,
     InvalidClass,
     MissingIdentity,
+};
+
+/// Live semilattice domain bounds attached optionally to every `AcEGraph` e-class.
+/// Zero memory overhead when `domain_hooks == null`.
+pub const AcDomainData = struct {
+    sign: KnownSign = .unknown,
+    interval: I64Interval = .top,
+    f64_range: F64FiniteRange = .top,
+    constant: ?i64 = null,
+    /// Optional compiler domain bound (e.g., max tensor dimension / alignment).
+    upper_bound: u64 = std.math.maxInt(u64),
+
+    pub fn isNonZero(self: AcDomainData) bool {
+        return self.sign == .positive or self.sign == .negative or self.interval.isNonZero();
+    }
+    pub fn isNonNegative(self: AcDomainData) bool {
+        return self.sign == .positive or self.sign == .non_negative or self.sign == .zero or self.interval.isNonNegative();
+    }
+    pub fn isPositive(self: AcDomainData) bool {
+        return self.sign == .positive or self.interval.isPositive();
+    }
+    pub fn isFiniteNonNaN(self: AcDomainData) bool {
+        return self.f64_range.isFiniteNonNaN();
+    }
+    pub fn meet(a: *AcDomainData, b: AcDomainData) DidMerge {
+        const old_sign = a.sign;
+        const old_int = a.interval;
+        const old_f64 = a.f64_range;
+        const old_const = a.constant;
+        const old_ub = a.upper_bound;
+
+        a.sign = a.sign.meet(b.sign);
+        a.interval = a.interval.meet(b.interval);
+        a.f64_range = a.f64_range.meet(b.f64_range);
+        if (a.constant == null) a.constant = b.constant;
+        a.upper_bound = @min(a.upper_bound, b.upper_bound);
+
+        const a_changed = a.sign != old_sign or !std.meta.eql(a.interval, old_int) or !std.meta.eql(a.f64_range, old_f64) or a.constant != old_const or a.upper_bound != old_ub;
+        const b_changed = a.sign != b.sign or !std.meta.eql(a.interval, b.interval) or !std.meta.eql(a.f64_range, b.f64_range) or a.constant != b.constant or a.upper_bound != b.upper_bound;
+        return .{ .a_changed = a_changed, .b_changed = b_changed };
+    }
+};
+
+pub const AcDomainHooks = struct {
+    ctx: ?*const anyopaque = null,
+    make: *const fn (ctx: ?*const anyopaque, eg: *const AcEGraph, op: u16, is_ac: bool, payload: i64, children: []const Id) AcDomainData,
+    merge: *const fn (ctx: ?*const anyopaque, a: *AcDomainData, b: AcDomainData) DidMerge = defaultDomainMerge,
+
+    pub fn defaultDomainMerge(_: ?*const anyopaque, a: *AcDomainData, b: AcDomainData) DidMerge {
+        return a.meet(b);
+    }
 };
 
 pub const AcOpSpec = struct {
@@ -135,12 +191,24 @@ pub const AcEGraph = struct {
     memo: MemoTable = .{},
     worklist: std.ArrayList(Id) = .empty,
     scratch: std.ArrayList(Id) = .empty,
+    domain_hooks: ?AcDomainHooks = null,
+    domains: std.ArrayList(AcDomainData) = .empty,
     clean: bool = true,
     live_nodes: usize = 0,
     live_classes: usize = 0,
 
     pub fn init(allocator: Allocator) AcEGraph {
         return .{ .allocator = allocator };
+    }
+
+    pub fn initWithDomain(allocator: Allocator, hooks: AcDomainHooks) AcEGraph {
+        return .{ .allocator = allocator, .domain_hooks = hooks };
+    }
+
+    pub fn classDomain(self: *const AcEGraph, id: Id) AcDomainData {
+        if (self.domain_hooks == null) return .{};
+        const root = self.find(id);
+        return if (root.index() < self.domains.items.len) self.domains.items[root.index()] else .{};
     }
 
     pub fn deinit(self: *AcEGraph) void {
@@ -157,6 +225,7 @@ pub const AcEGraph = struct {
         self.memo.deinit(a);
         self.worklist.deinit(a);
         self.scratch.deinit(a);
+        self.domains.deinit(a);
         self.* = undefined;
     }
 
@@ -325,6 +394,7 @@ pub const AcEGraph = struct {
         try self.classes.ensureUnusedCapacity(a, 1);
         try self.nodes.ensureUnusedCapacity(a, 1);
         try self.child_pool.ensureUnusedCapacity(a, children.len);
+        if (self.domain_hooks != null) try self.domains.ensureUnusedCapacity(a, 1);
         // Reserve parent slots on distinct child classes before mutating anything.
         for (children, 0..) |ch, ci| {
             if (std.mem.indexOfScalar(Id, children[0..ci], ch) == null) {
@@ -335,6 +405,10 @@ pub const AcEGraph = struct {
         const node_idx: u32 = @intCast(self.nodes.items.len);
         try cls.nodes.append(a, node_idx);
         errdefer cls.nodes.deinit(a);
+        const domain_val: AcDomainData = if (self.domain_hooks) |hooks|
+            hooks.make(hooks.ctx, self, op, is_ac, payload, children)
+        else
+            .{};
         const new_id = try self.uf.makeSet(a);
 
         const c_start: u32 = @intCast(self.child_pool.items.len);
@@ -351,6 +425,7 @@ pub const AcEGraph = struct {
             .alive = true,
         });
         self.classes.appendAssumeCapacity(cls);
+        if (self.domain_hooks != null) self.domains.appendAssumeCapacity(domain_val);
         self.memoInsertAssumeCapacity(node_idx);
         for (children, 0..) |ch, ci| {
             if (std.mem.indexOfScalar(Id, children[0..ci], ch) == null) {
@@ -416,6 +491,9 @@ pub const AcEGraph = struct {
         drop_cls.parents.clearRetainingCapacity();
         drop_cls.alive = false;
         self.live_classes -= 1;
+        if (self.domain_hooks) |hooks| {
+            _ = hooks.merge(hooks.ctx, &self.domains.items[keep.index()], self.domains.items[drop.index()]);
+        }
         self.worklist.appendAssumeCapacity(keep);
         self.clean = false;
         return true;
@@ -559,6 +637,25 @@ pub const AcEGraph = struct {
                 }
             }
             cls.parents.shrinkRetainingCapacity(w);
+        }
+        // Propagate live semilattice domain tightening upwards to fixpoint.
+        if (self.domain_hooks) |hooks| {
+            var d_changed = true;
+            var d_iters: usize = 0;
+            while (d_changed and d_iters < 64) : (d_iters += 1) {
+                d_changed = false;
+                for (self.classes.items, 0..) |cls, ci| {
+                    if (!cls.alive) continue;
+                    for (cls.nodes.items) |ni| {
+                        const sn = self.nodes.items[ni];
+                        if (!sn.alive) continue;
+                        const ch = self.nodeChildren(ni);
+                        const cand = hooks.make(hooks.ctx, self, sn.node.op, sn.node.is_ac, sn.node.payload, ch);
+                        const dm = hooks.merge(hooks.ctx, &self.domains.items[ci], cand);
+                        if (dm.a_changed) d_changed = true;
+                    }
+                }
+            }
         }
         self.clean = true;
         return merges;
@@ -814,6 +911,7 @@ pub const AcRunReport = struct {
     iterations: usize = 0,
     total_matches: usize = 0,
     total_merges: usize = 0,
+    domain_pruned_matches: usize = 0,
     final_nodes: usize = 0,
     final_classes: usize = 0,
 };
@@ -1196,7 +1294,10 @@ pub const AcRunner = struct {
                         break;
                     }
                     if (rule.condition) |cond| {
-                        if (!cond(rule.ctx, eg, m)) continue;
+                        if (!cond(rule.ctx, eg, m)) {
+                            report.domain_pruned_matches += 1;
+                            continue;
+                        }
                     }
                     const rhs_id = try instantiateAcPattern(eg, rule.rhs, m);
                     if (try eg.union_(m.root_id, rhs_id)) iter_merges += 1;
@@ -1216,3 +1317,478 @@ pub const AcRunner = struct {
         return report;
     }
 };
+
+// ============================================================================
+// Exact DAG Extraction over AcEGraph (Balanced Binary vs Fused N-Ary AC Trees)
+// ============================================================================
+
+pub const AcExtractConfig = struct {
+    /// Maximum exact BnB states over shared e-classes (0 = unlimited).
+    state_budget: usize = 100_000,
+};
+
+pub const AcTableCost = struct {
+    op_costs: []const f64 = &.{},
+    /// Optional per-op cost for a fused n-ary AC kernel (when `max_fused_arity >= 2`).
+    /// Cost of a fused k-ary op is `fused_base_cost` (cheaper than `(k-1) * binary_cost`
+    /// when hardware supports fused reductions/concats).
+    fused_op_costs: []const f64 = &.{},
+    max_fused_arity: u32 = 1,
+    default_cost: f64 = 1.0,
+
+    pub fn nodeCost(self: *const @This(), op: u16) f64 {
+        const idx: usize = op;
+        return if (idx < self.op_costs.len) self.op_costs[idx] else self.default_cost;
+    }
+
+    pub fn fusedCost(self: *const @This(), op: u16, arity: usize) f64 {
+        const idx: usize = op;
+        if (self.max_fused_arity < 2 or arity < 2) return std.math.inf(f64);
+        if (idx < self.fused_op_costs.len and std.math.isFinite(self.fused_op_costs[idx])) {
+            // Exact level-by-level balanced `max_fused_arity`-way tree node count.
+            const k: usize = @max(@as(usize, 2), @as(usize, self.max_fused_arity));
+            var cur = arity;
+            var chunks: usize = 0;
+            while (cur > 1) {
+                var pos: usize = 0;
+                var next: usize = 0;
+                while (pos < cur) {
+                    const rem = cur - pos;
+                    if (rem == 1) {
+                        next += 1;
+                        break;
+                    }
+                    const take = @min(rem, k);
+                    chunks += 1;
+                    next += 1;
+                    pos += take;
+                }
+                cur = next;
+            }
+            return self.fused_op_costs[idx] * @as(f64, @floatFromInt(chunks));
+        }
+        return std.math.inf(f64);
+    }
+};
+
+pub const AcExtractedNode = struct {
+    op: u16,
+    payload: i64 = 0,
+    is_fused_ac: bool = false,
+    child_start: u32 = 0,
+    child_len: u32 = 0,
+};
+
+pub const AcExtractResult = struct {
+    nodes: []AcExtractedNode,
+    child_pool: []Id,
+    roots: []Id,
+    total_cost: f64,
+    max_depth: u32,
+    fused_ac_nodes: usize,
+    binary_ac_nodes: usize,
+    is_exact: bool,
+
+    pub fn childrenOf(self: *const AcExtractResult, idx: usize) []const Id {
+        const n = self.nodes[idx];
+        return self.child_pool[n.child_start .. n.child_start + n.child_len];
+    }
+
+    pub fn deinit(self: *AcExtractResult, allocator: Allocator) void {
+        allocator.free(self.nodes);
+        allocator.free(self.child_pool);
+        allocator.free(self.roots);
+        self.* = undefined;
+    }
+};
+
+const AcDecompChoice = struct {
+    node_idx: u32,
+    local_cost: f64,
+    use_fused: bool,
+};
+
+fn nodeDecompCost(eg: *const AcEGraph, cf: *const AcTableCost, ni: u32) AcDecompChoice {
+    const sn = eg.nodes.items[ni];
+    if (!sn.node.is_ac) {
+        return .{ .node_idx = ni, .local_cost = cf.nodeCost(sn.node.op), .use_fused = false };
+    }
+    const m: usize = sn.node.child_len;
+    const bin_cost = cf.nodeCost(sn.node.op) * @as(f64, @floatFromInt(if (m > 1) m - 1 else 1));
+    const fused_c = cf.fusedCost(sn.node.op, m);
+    if (fused_c < bin_cost) {
+        return .{ .node_idx = ni, .local_cost = fused_c, .use_fused = true };
+    }
+    return .{ .node_idx = ni, .local_cost = bin_cost, .use_fused = false };
+}
+
+/// Exact multi-root DAG extraction over `AcEGraph`, jointly choosing between regular
+/// nodes, balanced binary AC decompositions, and fused k-ary AC kernels while accounting
+/// for shared e-classes across the DAG.
+pub fn extractAcOptimal(
+    allocator: Allocator,
+    eg: *const AcEGraph,
+    cf: *const AcTableCost,
+    roots: []const Id,
+    config: AcExtractConfig,
+) AcError!AcExtractResult {
+    if (!eg.clean or roots.len == 0) return error.InvalidClass;
+    const n_classes = eg.classes.items.len;
+    for (roots) |r| if (r.index() >= n_classes) return error.InvalidClass;
+
+    // Step 1: Collect reachable canonical classes from `roots`.
+    const reachable = try allocator.alloc(bool, n_classes);
+    defer allocator.free(reachable);
+    @memset(reachable, false);
+    var queue: std.ArrayList(u32) = .empty;
+    defer queue.deinit(allocator);
+    for (roots) |r| {
+        const cr: u32 = @intCast(eg.find(r).index());
+        if (!reachable[cr]) {
+            reachable[cr] = true;
+            try queue.append(allocator, cr);
+        }
+    }
+    var qpos: usize = 0;
+    while (qpos < queue.items.len) : (qpos += 1) {
+        const ci = queue.items[qpos];
+        for (eg.classes.items[ci].nodes.items) |ni| {
+            if (!eg.nodes.items[ni].alive) continue;
+            for (eg.nodeChildren(ni)) |ch| {
+                const fc: u32 = @intCast(eg.find(ch).index());
+                if (!reachable[fc]) {
+                    reachable[fc] = true;
+                    try queue.append(allocator, fc);
+                }
+            }
+        }
+    }
+
+    // Step 2: Bottom-up cycle-free tree cost & baseline feasible acyclic choice per class.
+    const tree_cost = try allocator.alloc(f64, n_classes);
+    defer allocator.free(tree_cost);
+    @memset(tree_cost, std.math.inf(f64));
+    const best_choice = try allocator.alloc(?AcDecompChoice, n_classes);
+    defer allocator.free(best_choice);
+    @memset(best_choice, null);
+
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (queue.items) |ci| {
+            for (eg.classes.items[ci].nodes.items) |ni| {
+                if (!eg.nodes.items[ni].alive) continue;
+                const dc = nodeDecompCost(eg, cf, ni);
+                if (!std.math.isFinite(dc.local_cost)) continue;
+                var total = dc.local_cost;
+                var ok = true;
+                for (eg.nodeChildren(ni)) |ch| {
+                    const fc = eg.find(ch).index();
+                    if (!std.math.isFinite(tree_cost[fc])) {
+                        ok = false;
+                        break;
+                    }
+                    total += tree_cost[fc];
+                }
+                if (ok and total < tree_cost[ci]) {
+                    tree_cost[ci] = total;
+                    best_choice[ci] = dc;
+                    changed = true;
+                }
+            }
+        }
+    }
+    for (roots) |r| {
+        if (best_choice[eg.find(r).index()] == null) return error.InvalidClass;
+    }
+
+    // Step 3: Exact DAG Branch-and-Bound over active classes with >= 2 choices.
+    // Initialize incumbent from the cycle-free bottom-up tree selection.
+    const sel = try allocator.alloc(?AcDecompChoice, n_classes);
+    defer allocator.free(sel);
+    const best_sel = try allocator.alloc(?AcDecompChoice, n_classes);
+    defer allocator.free(best_sel);
+    @memset(sel, null);
+    @memset(best_sel, null);
+
+    // Evaluate baseline DAG cost of `best_choice` (guaranteed acyclic via tree_cost ordering!).
+    const EvalHelper = struct {
+        fn markActive(
+            eg_: *const AcEGraph,
+            choice_map: []const ?AcDecompChoice,
+            ci: usize,
+            seen: []u8,
+            cost_acc: *f64,
+        ) bool {
+            if (seen[ci] == 2) return true;
+            if (seen[ci] == 1) return false; // cycle!
+            seen[ci] = 1;
+            const ch_opt = choice_map[ci] orelse return false;
+            cost_acc.* += ch_opt.local_cost;
+            for (eg_.nodeChildren(ch_opt.node_idx)) |c| {
+                if (!markActive(eg_, choice_map, eg_.find(c).index(), seen, cost_acc)) return false;
+            }
+            seen[ci] = 2;
+            return true;
+        }
+    };
+
+    const seen = try allocator.alloc(u8, n_classes);
+    defer allocator.free(seen);
+    @memset(seen, 0);
+    var best_dag_cost: f64 = 0.0;
+    for (roots) |r| {
+        if (!EvalHelper.markActive(eg, best_choice, eg.find(r).index(), seen, &best_dag_cost)) {
+            return error.InvalidClass;
+        }
+    }
+    for (0..n_classes) |ci| {
+        if (seen[ci] == 2) best_sel[ci] = best_choice[ci];
+    }
+
+    // Collect classes with > 1 live candidate for exact BnB exploration.
+    var branch_classes: std.ArrayList(u32) = .empty;
+    defer branch_classes.deinit(allocator);
+    for (queue.items) |ci| {
+        var live_c: usize = 0;
+        for (eg.classes.items[ci].nodes.items) |ni| {
+            if (eg.nodes.items[ni].alive) live_c += 1;
+        }
+        if (live_c > 1) try branch_classes.append(allocator, ci);
+    }
+
+    var is_exact = true;
+    if (branch_classes.items.len > 0) {
+        const Bnb = struct {
+            eg: *const AcEGraph,
+            cf: *const AcTableCost,
+            roots: []const Id,
+            sel: []?AcDecompChoice,
+            best_sel: []?AcDecompChoice,
+            best_cost: *f64,
+            seen: []u8,
+            states: usize = 0,
+            budget: usize,
+            exact: *bool,
+            order: []const u32,
+
+            fn dfs(self: *@This(), idx: usize, lower_bound: f64) void {
+                if (lower_bound >= self.best_cost.*) return;
+                if (self.budget != 0 and self.states >= self.budget) {
+                    self.exact.* = false;
+                    return;
+                }
+                self.states += 1;
+                // Find next active-needed unassigned class from roots.
+                var next_ci: ?usize = null;
+                @memset(self.seen, 0);
+                var acc: f64 = 0.0;
+                const Probe = struct {
+                    fn walk(b: *@This(), s: *const @TypeOf(self.*), ci: usize, found: *?usize, cost_sum: *f64) bool {
+                        _ = b;
+                        if (s.seen[ci] == 2) return true;
+                        if (s.seen[ci] == 1) return false;
+                        s.seen[ci] = 1;
+                        if (s.sel[ci]) |dc| {
+                            cost_sum.* += dc.local_cost;
+                            for (s.eg.nodeChildren(dc.node_idx)) |c| {
+                                if (!walk(undefined, s, s.eg.find(c).index(), found, cost_sum)) return false;
+                            }
+                            s.seen[ci] = 2;
+                            return true;
+                        } else {
+                            if (found.* == null) found.* = ci;
+                            s.seen[ci] = 0;
+                            return true;
+                        }
+                    }
+                };
+                for (self.roots) |r| {
+                    if (!Probe.walk(undefined, self, self.eg.find(r).index(), &next_ci, &acc)) return;
+                }
+                if (acc >= self.best_cost.*) return;
+                const ci = next_ci orelse {
+                    // Complete acyclic DAG found strictly better than incumbent!
+                    self.best_cost.* = acc;
+                    @memset(self.best_sel, null);
+                    for (0..self.seen.len) |k| {
+                        if (self.seen[k] == 2) self.best_sel[k] = self.sel[k];
+                    }
+                    return;
+                };
+                for (self.eg.classes.items[ci].nodes.items) |ni| {
+                    if (!self.eg.nodes.items[ni].alive) continue;
+                    const dc = nodeDecompCost(self.eg, self.cf, ni);
+                    if (!std.math.isFinite(dc.local_cost)) continue;
+                    if (acc + dc.local_cost >= self.best_cost.*) continue;
+                    self.sel[ci] = dc;
+                    self.dfs(idx + 1, acc + dc.local_cost);
+                    self.sel[ci] = null;
+                }
+            }
+        };
+        var bnb = Bnb{
+            .eg = eg,
+            .cf = cf,
+            .roots = roots,
+            .sel = sel,
+            .best_sel = best_sel,
+            .best_cost = &best_dag_cost,
+            .seen = seen,
+            .budget = config.state_budget,
+            .exact = &is_exact,
+            .order = branch_classes.items,
+        };
+        bnb.dfs(0, 0.0);
+    }
+
+    // Step 4: Emit topological `AcExtractResult` (decomposing AC nodes into balanced
+    // binary trees or balanced k-ary fused trees!).
+    var out_nodes: std.ArrayList(AcExtractedNode) = .empty;
+    errdefer out_nodes.deinit(allocator);
+    var out_pool: std.ArrayList(Id) = .empty;
+    errdefer out_pool.deinit(allocator);
+
+    const emitted = try allocator.alloc(?Id, n_classes);
+    defer allocator.free(emitted);
+    @memset(emitted, null);
+    const depths = try allocator.alloc(u32, n_classes);
+    defer allocator.free(depths);
+    @memset(depths, 0);
+
+    var fused_count: usize = 0;
+    var binary_count: usize = 0;
+
+    const Emitter = struct {
+        allocator: Allocator,
+        eg: *const AcEGraph,
+        cf: *const AcTableCost,
+        best_sel: []const ?AcDecompChoice,
+        emitted: []?Id,
+        depths: []u32,
+        out_nodes: *std.ArrayList(AcExtractedNode),
+        out_pool: *std.ArrayList(Id),
+        fused_count: *usize,
+        binary_count: *usize,
+
+        fn emitClass(self: *@This(), ci: usize) AcError!Id {
+            if (self.emitted[ci]) |id| return id;
+            const dc = self.best_sel[ci] orelse return error.InvalidClass;
+            const sn = self.eg.nodes.items[dc.node_idx];
+            const raw_ch = self.eg.nodeChildren(dc.node_idx);
+
+            var child_ids = try self.allocator.alloc(Id, raw_ch.len);
+            defer self.allocator.free(child_ids);
+            var child_depths = try self.allocator.alloc(u32, raw_ch.len);
+            defer self.allocator.free(child_depths);
+            for (raw_ch, 0..) |c, i| {
+                const fc = self.eg.find(c).index();
+                child_ids[i] = try self.emitClass(fc);
+                child_depths[i] = self.depths[fc];
+            }
+
+            if (!sn.node.is_ac) {
+                const start: u32 = @intCast(self.out_pool.items.len);
+                try self.out_pool.appendSlice(self.allocator, child_ids);
+                const nid = Id.fromIndex(self.out_nodes.items.len);
+                try self.out_nodes.append(self.allocator, .{
+                    .op = sn.node.op,
+                    .payload = sn.node.payload,
+                    .is_fused_ac = false,
+                    .child_start = start,
+                    .child_len = @intCast(child_ids.len),
+                });
+                var max_d: u32 = 0;
+                for (child_depths) |d| max_d = @max(max_d, d);
+                self.emitted[ci] = nid;
+                self.depths[ci] = max_d + 1;
+                return nid;
+            }
+
+            // Balanced k-ary reduction tree (`k = 2` for binary, `k = max_fused_arity` for fused).
+            const k: usize = if (dc.use_fused) @max(@as(usize, 2), @as(usize, self.cf.max_fused_arity)) else 2;
+            var cur_ids: std.ArrayList(Id) = .empty;
+            defer cur_ids.deinit(self.allocator);
+            var cur_depths: std.ArrayList(u32) = .empty;
+            defer cur_depths.deinit(self.allocator);
+            var next_ids: std.ArrayList(Id) = .empty;
+            defer next_ids.deinit(self.allocator);
+            var next_depths: std.ArrayList(u32) = .empty;
+            defer next_depths.deinit(self.allocator);
+            try cur_ids.appendSlice(self.allocator, child_ids);
+            try cur_depths.appendSlice(self.allocator, child_depths);
+
+            while (cur_ids.items.len > 1) {
+                next_ids.clearRetainingCapacity();
+                next_depths.clearRetainingCapacity();
+                var pos: usize = 0;
+                while (pos < cur_ids.items.len) {
+                    const rem = cur_ids.items.len - pos;
+                    if (rem == 1) {
+                        try next_ids.append(self.allocator, cur_ids.items[pos]);
+                        try next_depths.append(self.allocator, cur_depths.items[pos]);
+                        break;
+                    }
+                    const take = @min(rem, k);
+                    const start: u32 = @intCast(self.out_pool.items.len);
+                    try self.out_pool.appendSlice(self.allocator, cur_ids.items[pos .. pos + take]);
+                    const nid = Id.fromIndex(self.out_nodes.items.len);
+                    try self.out_nodes.append(self.allocator, .{
+                        .op = sn.node.op,
+                        .payload = 0,
+                        .is_fused_ac = dc.use_fused,
+                        .child_start = start,
+                        .child_len = @intCast(take),
+                    });
+                    if (dc.use_fused) self.fused_count.* += 1 else self.binary_count.* += 1;
+                    var max_d: u32 = 0;
+                    for (cur_depths.items[pos .. pos + take]) |d| max_d = @max(max_d, d);
+                    try next_ids.append(self.allocator, nid);
+                    try next_depths.append(self.allocator, max_d + 1);
+                    pos += take;
+                }
+                std.mem.swap(std.ArrayList(Id), &cur_ids, &next_ids);
+                std.mem.swap(std.ArrayList(u32), &cur_depths, &next_depths);
+            }
+            self.emitted[ci] = cur_ids.items[0];
+            self.depths[ci] = cur_depths.items[0];
+            return cur_ids.items[0];
+        }
+    };
+
+    var emitter = Emitter{
+        .allocator = allocator,
+        .eg = eg,
+        .cf = cf,
+        .best_sel = best_sel,
+        .emitted = emitted,
+        .depths = depths,
+        .out_nodes = &out_nodes,
+        .out_pool = &out_pool,
+        .fused_count = &fused_count,
+        .binary_count = &binary_count,
+    };
+
+    const out_roots = try allocator.alloc(Id, roots.len);
+    errdefer allocator.free(out_roots);
+    var max_depth: u32 = 0;
+    for (roots, 0..) |r, i| {
+        const fc = eg.find(r).index();
+        out_roots[i] = try emitter.emitClass(fc);
+        max_depth = @max(max_depth, depths[fc]);
+    }
+
+    const owned_nodes = try out_nodes.toOwnedSlice(allocator);
+    errdefer allocator.free(owned_nodes);
+    const owned_pool = try out_pool.toOwnedSlice(allocator);
+    return .{
+        .nodes = owned_nodes,
+        .child_pool = owned_pool,
+        .roots = out_roots,
+        .total_cost = best_dag_cost,
+        .max_depth = max_depth,
+        .fused_ac_nodes = fused_count,
+        .binary_ac_nodes = binary_count,
+        .is_exact = is_exact,
+    };
+}

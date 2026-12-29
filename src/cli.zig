@@ -1,4 +1,4 @@
-//! Standalone Zero-Dependency `egraph` CLI (`zig-out/bin/egraph`, v1.0.0).
+//! Standalone Zero-Dependency `egraph` CLI (`zig-out/bin/egraph`, v1.1.0).
 //!
 //! Runs `egglog`-style S-expression programs from `.eg` files, `-e "..."`, or stdin,
 //! including `(datatype ...)`, `(relation ...)`, `(rule ...)`, `(rewrite ...)`, `(run N)`,
@@ -12,7 +12,7 @@ const Allocator = std.mem.Allocator;
 const eg = @import("egraph");
 const dsl = eg.dsl;
 
-pub const cli_version = "1.0.0";
+pub const cli_version = "1.1.0";
 
 const OutputFormat = enum { text, json };
 
@@ -66,7 +66,7 @@ fn emitJsonOk(out: *Io.Writer, session: *const dsl.DslSession, output_text: []co
     var total_rows: usize = 0;
     for (session.db.tables.items) |*t| total_rows += t.activeRowCount();
     try out.print(
-        "{{\"status\":\"ok\",\"version\":\"" ++ cli_version ++ "\",\"elapsed_ns\":{d},\"commands\":{d},\"checks_passed\":{d},\"egraph\":{{\"nodes\":{d},\"classes\":{d}}},\"slotted\":{{\"nodes\":{d},\"classes\":{d}}},\"relational\":{{\"tables\":{d},\"total_rows\":{d},\"dred_checks\":{d},\"dred_overdeleted\":{d},\"dred_rederived\":{d}}},\"extractions\":{{\"peak\":{d},\"stream\":{d}}},\"output\":",
+        "{{\"status\":\"ok\",\"version\":\"" ++ cli_version ++ "\",\"elapsed_ns\":{d},\"commands\":{d},\"checks_passed\":{d},\"egraph\":{{\"nodes\":{d},\"classes\":{d}}},\"slotted\":{{\"nodes\":{d},\"classes\":{d}}},\"relational\":{{\"tables\":{d},\"total_rows\":{d},\"dred_checks\":{d},\"dred_overdeleted\":{d},\"dred_rederived\":{d}}},\"extractions\":{{\"peak\":{d},\"stream\":{d}}},\"proofs_verified\":{d},\"output\":",
         .{
             elapsed_ns,
             session.telemetry.commands_executed,
@@ -82,6 +82,7 @@ fn emitJsonOk(out: *Io.Writer, session: *const dsl.DslSession, output_text: []co
             session.telemetry.dred_rederived,
             session.telemetry.peak_extractions,
             session.telemetry.stream_extractions,
+            session.telemetry.proofs_verified,
         },
     );
     try writeJsonString(out, output_text);

@@ -280,6 +280,69 @@ void egraph_bytes_free(uint8_t *ptr, size_t len);
 EGraphHandle *egraph_load_snapshot(const uint8_t *bytes, size_t len);
 int egraph_verify_snapshot(const uint8_t *bytes, size_t len);
 
+/* Generalized Associative-Commutative (AC) E-Graph + Exact Fused/Binary Extraction (G17) */
+typedef struct EGraphAcHandle EGraphAcHandle;
+
+typedef struct EGraphAcNode {
+    uint16_t op;
+    uint8_t is_fused_ac;
+    uint8_t _pad;
+    uint32_t child_start;
+    uint32_t child_len;
+    uint32_t _pad2;
+    int64_t payload;
+} EGraphAcNode;
+
+typedef struct EGraphAcExtractResult {
+    EGraphAcNode *nodes;
+    size_t num_nodes;
+    EGraphId *child_pool;
+    size_t num_child_pool;
+    EGraphId *roots;
+    size_t num_roots;
+    double total_cost;
+    uint32_t max_depth;
+    uint32_t _pad;
+    size_t fused_ac_nodes;
+    size_t binary_ac_nodes;
+    int is_exact;
+} EGraphAcExtractResult;
+
+EGraphAcHandle *egraph_ac_new(void);
+void egraph_ac_free(EGraphAcHandle *handle);
+int egraph_ac_register_op(
+    EGraphAcHandle *handle,
+    uint16_t op,
+    EGraphId identity_id, /* EGRAPH_INVALID_ID if none */
+    EGraphId absorber_id, /* EGRAPH_INVALID_ID if none */
+    int idempotent);
+EGraphId egraph_ac_add(
+    EGraphAcHandle *handle,
+    uint16_t op,
+    int64_t payload,
+    const EGraphId *children,
+    size_t num_children);
+EGraphId egraph_ac_add_ac(
+    EGraphAcHandle *handle,
+    uint16_t op,
+    const EGraphId *args,
+    size_t num_args);
+int egraph_ac_union(EGraphAcHandle *handle, EGraphId a, EGraphId b);
+EGraphId egraph_ac_find(const EGraphAcHandle *handle, EGraphId id);
+int egraph_ac_rebuild(EGraphAcHandle *handle);
+size_t egraph_ac_node_count(const EGraphAcHandle *handle);
+size_t egraph_ac_class_count(const EGraphAcHandle *handle);
+int egraph_ac_extract_optimal(
+    const EGraphAcHandle *handle,
+    const EGraphId *roots,
+    size_t num_roots,
+    const double *op_costs,
+    const double *fused_op_costs, /* optional (NULL = balanced binary only) */
+    uint32_t max_fused_arity,
+    size_t num_ops,
+    EGraphAcExtractResult *out_result);
+void egraph_ac_extract_result_free(EGraphAcExtractResult *result);
+
 /* Standalone S-Expression DSL Evaluator (returns 0 on success, non-zero on error) */
 int egraph_dsl_eval(
     const char *src,

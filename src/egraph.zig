@@ -4,6 +4,7 @@ const id_mod = @import("id.zig");
 const lang_mod = @import("language.zig");
 const analysis_mod = @import("analysis.zig");
 const explain_mod = @import("explain.zig");
+const proof_cert_mod = @import("proof_cert.zig");
 const hashcons_mod = @import("hashcons.zig");
 const DeltaNodeTracker = @import("semi_naive.zig").DeltaNodeTracker;
 
@@ -399,6 +400,25 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
         ) (Allocator.Error || error{ ExplanationsDisabled, NotEquivalent })!Explanation {
             const ex = self.explanations orelse return error.ExplanationsDisabled;
             return ex.explainShortest(allocator, a, b);
+        }
+
+        /// Builds a congruence-compressed DAG proof certificate (`EGPRF01`) proving
+        /// `a == b` that can be independently audited by `proof_verifier.verifyCert`.
+        pub fn buildDagProofCert(
+            self: *const Self,
+            allocator: Allocator,
+            a: Id,
+            b: Id,
+        ) proof_cert_mod.CertError!proof_cert_mod.DagProofCert {
+            const ex = self.explanations orelse return error.ExplanationsDisabled;
+            return proof_cert_mod.buildDagProofCert(
+                Language,
+                proof_cert_mod.encodeGenericLanguage(Language),
+                allocator,
+                ex,
+                a,
+                b,
+            );
         }
 
         /// Produces a compressed shortest-proof `ProofCertificate` connecting `a == b`
@@ -1664,6 +1684,38 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
             return total_merges;
         }
 
+        fn findCongruentOrigin(self: *const Self, hint: Id, canon: Id, target_canon_node: *const Language) Id {
+            const ex = self.explanations orelse return canon;
+            if (hint.index() < ex.nodes.items.len) {
+                if (self.matchesCanonNode(&ex.nodes.items[hint.index()].enode, target_canon_node)) return hint;
+            }
+            for (ex.nodes.items, 0..) |*pn, idx| {
+                const cid = Id.fromIndex(idx);
+                if (self.find(cid) != canon) continue;
+                if (self.matchesCanonNode(&pn.enode, target_canon_node)) return cid;
+            }
+            return canon;
+        }
+
+        fn matchesCanonNode(self: *const Self, raw: *const Language, target_canon: *const Language) bool {
+            if (lang_mod.opTag(Language, raw) != lang_mod.opTag(Language, target_canon)) return false;
+            const rc = raw.children();
+            const tc = target_canon.children();
+            if (rc.len != tc.len) return false;
+            for (rc, tc) |a, b| {
+                if (self.find(a) != self.find(b)) return false;
+            }
+            if (comptime !lang_mod.hasCustomDeinit(Language)) {
+                var copy = raw.*;
+                for (copy.childrenMut()) |*c| c.* = self.find(c.*);
+                return lang_mod.eqlNode(Language, copy, target_canon.*);
+            }
+            if (rc.len == 0) {
+                return lang_mod.eqlNode(Language, raw.*, target_canon.*);
+            }
+            return true;
+        }
+
         fn repair(self: *Self, eclass_id: Id) Allocator.Error!usize {
             var merges: usize = 0;
 
@@ -1716,7 +1768,9 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
                 if (gop.found_existing) {
                     const prev_pid = gop.value_ptr.*;
                     const prev_class = self.findMut(prev_pid);
-                    if (try self.unionWithJustification(p_class, prev_class, .congruence)) {
+                    const lhs_id = if (self.explanations != null) pid else p_class;
+                    const rhs_id = if (self.explanations != null) prev_pid else prev_class;
+                    if (try self.unionWithJustification(lhs_id, rhs_id, .congruence)) {
                         merges += 1;
                     }
                     p_class = self.findMut(p_class);
@@ -1732,9 +1786,12 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
                     gop.value_ptr.* = pid;
 
                     if (self.hashcons.getPtr(p_node)) |hc_val| {
-                        const hc_canon = self.findMut(hc_val.*);
+                        const hc_raw = hc_val.*;
+                        const hc_canon = self.findMut(hc_raw);
                         if (hc_canon != p_class) {
-                            if (try self.unionWithJustification(p_class, hc_canon, .congruence)) {
+                            const lhs_id = if (self.explanations != null) pid else p_class;
+                            const rhs_id = if (self.explanations != null) self.findCongruentOrigin(hc_raw, hc_canon, &p_node) else hc_canon;
+                            if (try self.unionWithJustification(lhs_id, rhs_id, .congruence)) {
                                 merges += 1;
                             }
                             p_class = self.findMut(p_class);

@@ -40,6 +40,8 @@ const treewidth_mod = @import("treewidth.zig");
 const optimal_mod = @import("optimal_extract.zig");
 const stream_mod = @import("stream_extract.zig");
 const dred_mod = @import("relational_dred.zig");
+const proof_cert_mod = @import("proof_cert.zig");
+const proof_verifier_mod = @import("proof_verifier.zig");
 
 /// Compact pure-value dynamic AST e-node compatible with `DefaultCodec` (`EGRPH01` snapshots),
 /// `FlatHashcons`, `CompiledProgram` E-Machine, and `TreeExtractor`/`DagExtractor`.
@@ -81,7 +83,7 @@ pub const DynNode = struct {
     }
 };
 
-pub const DslError = Allocator.Error || snap.SnapshotError || rel.StratificationError || extract_mod.ExtractError || extract_mod.ConstrainedExtractError || treewidth_mod.TreewidthError || stream_mod.StreamError || dred_mod.DRedError || error{
+pub const DslError = Allocator.Error || snap.SnapshotError || rel.StratificationError || extract_mod.ExtractError || extract_mod.ConstrainedExtractError || treewidth_mod.TreewidthError || stream_mod.StreamError || dred_mod.DRedError || proof_verifier_mod.VerifyError || error{
     SyntaxError,
     UnknownCommand,
     UnknownSymbol,
@@ -233,6 +235,7 @@ pub const DslTelemetry = struct {
     dred_rederived: usize = 0,
     peak_extractions: usize = 0,
     stream_extractions: usize = 0,
+    proofs_verified: usize = 0,
 };
 
 const StoredRewrite = struct {
@@ -506,6 +509,31 @@ pub const DslSession = struct {
             return;
         } else if (std.mem.eql(u8, head, "check-dred")) {
             return self.cmdCheckDred(list[1..], out_buf);
+        } else if (std.mem.eql(u8, head, "enable-explanations")) {
+            if (list.len != 1) return error.ArityMismatch;
+            try self.egraph.enableExplanations();
+            return;
+        } else if (std.mem.eql(u8, head, "explain")) {
+            if (list.len != 3 and list.len != 4) return error.ArityMismatch;
+            const emit_sexpr = if (list.len == 4) switch (list[3]) {
+                .sym => |s| std.mem.eql(u8, s, ":sexpr"),
+                else => return error.SyntaxError,
+            } else false;
+            return self.cmdExplain(list[1], list[2], emit_sexpr, out_buf);
+        } else if (std.mem.eql(u8, head, "save-proof")) {
+            if (list.len != 4) return error.ArityMismatch;
+            const path = switch (list[3]) {
+                .str => |s| s,
+                else => return error.SyntaxError,
+            };
+            return self.cmdSaveProof(list[1], list[2], path);
+        } else if (std.mem.eql(u8, head, "verify-proof")) {
+            if (list.len != 2) return error.ArityMismatch;
+            const path = switch (list[1]) {
+                .str => |s| s,
+                else => return error.SyntaxError,
+            };
+            return self.cmdVerifyProof(path, out_buf);
         } else if (std.mem.eql(u8, head, "save-snapshot")) {
             if (list.len != 2 and list.len != 3) return error.ArityMismatch;
             const path = switch (list[1]) {
@@ -1874,5 +1902,75 @@ pub const DslSession = struct {
             .egraph_v1 => try out_buf.appendSlice(self.allocator, "ok EGRPH01\n"),
             .slotted_v2 => try out_buf.appendSlice(self.allocator, "ok EGRPH02\n"),
         }
+    }
+
+    fn cmdExplain(self: *DslSession, lhs_expr: SExpr, rhs_expr: SExpr, emit_sexpr: bool, out_buf: *std.ArrayList(u8)) DslError!void {
+        if (!self.egraph.clean) _ = try self.egraph.rebuild();
+        const a = try self.evalExpr(lhs_expr);
+        const b = try self.evalExpr(rhs_expr);
+        const ex = self.egraph.explanations orelse return error.ExplanationsDisabled;
+        var cert = try proof_cert_mod.buildDagProofCert(DynNode, proof_cert_mod.encodeDynNode, self.allocator, ex, a, b);
+        defer cert.deinit(self.allocator);
+        const vr = try proof_verifier_mod.verifyCert(&cert, &.{});
+        self.telemetry.proofs_verified += 1;
+        if (emit_sexpr) {
+            var op_names: std.ArrayList([]const u8) = .empty;
+            defer op_names.deinit(self.allocator);
+            try op_names.ensureTotalCapacity(self.allocator, self.ctors.items.len);
+            for (self.ctors.items) |c| op_names.appendAssumeCapacity(c.name);
+            const sexpr = try proof_cert_mod.formatProofSExpr(self.allocator, &cert, op_names.items);
+            defer self.allocator.free(sexpr);
+            try out_buf.appendSlice(self.allocator, sexpr);
+        } else {
+            try out_buf.print(self.allocator, "ok EGPRF01 terms={d} steps={d} cong={d} rules={d} reused={d}\n", .{
+                vr.terms_checked,
+                vr.steps_checked,
+                vr.cong_steps_checked,
+                vr.rule_steps_checked,
+                cert.reused_subproofs,
+            });
+        }
+    }
+
+    fn cmdSaveProof(self: *DslSession, lhs_expr: SExpr, rhs_expr: SExpr, path: []const u8) DslError!void {
+        if (!self.egraph.clean) _ = try self.egraph.rebuild();
+        const a = try self.evalExpr(lhs_expr);
+        const b = try self.evalExpr(rhs_expr);
+        const ex = self.egraph.explanations orelse return error.ExplanationsDisabled;
+        var cert = try proof_cert_mod.buildDagProofCert(DynNode, proof_cert_mod.encodeDynNode, self.allocator, ex, a, b);
+        defer cert.deinit(self.allocator);
+        _ = try proof_verifier_mod.verifyCert(&cert, &.{});
+        const bytes = try proof_cert_mod.saveProofCert(self.allocator, &cert);
+        if (self.file_hooks) |hooks| {
+            defer self.allocator.free(bytes);
+            hooks.writeFile(hooks.ctx, path, bytes) catch return error.SnapshotIoError;
+            return;
+        }
+        errdefer self.allocator.free(bytes);
+        if (self.mem_snapshots.getPtr(path)) |existing| {
+            self.allocator.free(existing.*);
+            existing.* = bytes;
+        } else {
+            const pcopy = try self.allocator.dupe(u8, path);
+            errdefer self.allocator.free(pcopy);
+            try self.mem_snapshots.put(self.allocator, pcopy, bytes);
+        }
+    }
+
+    fn cmdVerifyProof(self: *DslSession, path: []const u8, out_buf: *std.ArrayList(u8)) DslError!void {
+        var owned_bytes: ?[]u8 = null;
+        defer if (owned_bytes) |b| self.allocator.free(b);
+        const bytes: []const u8 = if (self.file_hooks) |hooks| blk: {
+            owned_bytes = hooks.readFile(hooks.ctx, self.allocator, path) catch return error.SnapshotIoError;
+            break :blk owned_bytes.?;
+        } else self.mem_snapshots.get(path) orelse return error.SnapshotIoError;
+        const vr = try proof_verifier_mod.verifyProofBytes(self.allocator, bytes, &.{});
+        self.telemetry.proofs_verified += 1;
+        try out_buf.print(self.allocator, "ok EGPRF01 terms={d} steps={d} cong={d} rules={d}\n", .{
+            vr.terms_checked,
+            vr.steps_checked,
+            vr.cong_steps_checked,
+            vr.rule_steps_checked,
+        });
     }
 };

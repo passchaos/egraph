@@ -409,3 +409,70 @@ cc -std=c99 -O2 -Wall -Wextra -Werror -Izig-out/include bench/c99_g15.c -Lzig-ou
 "$ZIG" build bench -Doptimize=ReleaseFast
 "$ZIG" build bench-vs -Doptimize=ReleaseFast
 ```
+
+---
+
+## G17 (`v1.1.0`): Guarded AC, Zero-Trust `EGPRF01` Proofs, and NEON Multi-Query `FreeJoin`
+
+G17 bumps `egraph` to `v1.1.0` (still zero external dependencies, 100% consumer API compatible) with three major upgrades:
+1. **Live Analysis-Guarded AC Saturation + Exact `extractAcOptimal` + C99 `egraph_ac_*` ABI** (`src/ac.zig`, `include/egraph.h`, `src/c_abi.zig`):
+   - Opt-in `AcDomainData` / `AcDomainHooks` attaches live semilattice bounds (`KnownSign`, `I64Interval`, `F64FiniteRange`, `constant`, `upper_bound`) to `AcEGraph` e-classes with zero overhead when unused, tightening upward to fixpoint on `union_`/`rebuild()` and pruning unsafe rewrites before RHS instantiation (`domain_pruned_matches`).
+   - `extractAcOptimal` extracts provably minimum-cost DAGs directly over `AcEGraph`, choosing between balanced binary trees and fused `k`-ary AC kernels (exact level-by-level tree cost parity + Branch-and-Bound over shared classes), exported via C99 `egraph_ac_*` (`C99_G17_AC_OK`).
+2. **Congruence-Compressed `EGPRF01` DAG Proof Certificates + Independent Zero-Trust `ProofVerifier`** (`src/proof_cert.zig`, `src/proof_verifier.zig`, `src/egraph.zig`, `src/cli_dsl.zig`):
+   - `EGraph.repair` records exact node-level congruence origins when explanations are enabled (0 extra branches/bytes when disabled).
+   - `buildDagProofCert` expands congruence chains recursively with memoized pair caching and an O(1) direct-edge fast path, compressing `2^D`-leaf shared congruence diamonds into `D + 1` DAG steps, serializing to SHA-256-checksummed `EGPRF01` binary bytes, and rendering to Alethe/`lemma`-compatible S-expressions.
+   - Standalone **183-line** `src/proof_verifier.zig` imports zero `EGraph` or `UnionFind` code and verifies SHA-256 integrity, term/step topological acyclicity, reflexivity/symmetry/transitivity/congruence structure, and optional ground `VerifierRuleSpec` pattern soundness.
+   - Exposed in CLI `v1.1.0` via `(enable-explanations)`, `(explain e1 e2 [:sexpr])`, `(save-proof e1 e2 "path")`, and `(verify-proof "path")` with `proofs_verified` in `--format json` telemetry.
+3. **ARM64 NEON `@Vector(4, u32)` SIMD Sorted Intersections & Batch Multi-Query Compiled `FreeJoin`** (`src/free_join.zig`, `src/relational.zig`):
+   - Vectorizes sorted `u32` trie intersections with 4×4 rotated NEON block merges and monotonic NEON galloping probes (`sortedFindSimd`, `gallopFindFromSimd`, `intersectPairSimd`), integrated directly into `Database.queryFreeJoin`.
+   - `compileBatch` / `executeBatch` / `executeBatchParallel` / `runRulesBatchCompiled` deduplicate `PackedTrie` builds across all rules firing in an epoch, fuse sibling rules sharing a common leading prefix atom into one shared scan, and partition root keys deterministically across `ParallelPool` workers using compact flat `MatchHeader` + `vals` buffers.
+
+### 1. Paired Head-to-Head Proof Benchmarks vs Unmodified Rust `egg 0.11.0 --release`
+
+Three paired Linux `wait4` trials (`/tmp/egraph-g17-paired.log`) comparing Zig G17b `EGPRF01` vs unmodified Rust `egg 0.11.0` (`73975c9819efb4af2f3c6c1b44fa53f8c5742574`, `bench/egg_g17_proof.rs`):
+
+| Proof Workload (3 paired trials) | **Zig `egraph v1.1.0` `EGPRF01` (gen / save / zero-trust verify)** | Rust `egg 0.11.0` `explain_equivalence` | Speedup |
+| --- | ---: | ---: | --- |
+| **Chain-32** (`f^32(a) == f^32(b)`) | **25.06–25.40 / 4.63–4.80 / 3.05–3.17 µs** (`33` steps, `2,088 B`, `32` cong) | 735.84–739.01 µs (`explain + make_flat`) | **29.0×–29.5× gen** (**22.2×–22.5×** incl. SHA-256 + verify) |
+| **Diamond-8** (`2^8 = 256` leaves) | **4.70–4.77 / — / 0.83 µs** (`9` DAG steps, `8` reused, `720 B`) | 27.60–28.78 µs (`explain` tree only) | **5.8×–6.1× gen** |
+| **Diamond-12** (`2^12 = 4,096` leaves) | **8.30–8.47 / — / 1.07 µs** (`13` DAG steps, `12` reused, `1,012 B`) | 39.17–39.63 µs (`explain` tree only) | **4.6×–4.8× gen** |
+| **Diamond-16** (`2^16 = 65,536` leaves) | **10.29–10.55 / — / 1.45–1.48 µs** (`17` DAG steps, `16` reused, `1,304 B`) | 52.27–52.45 µs (`explain` tree only) | **5.0×–5.1× gen** |
+
+Honest note: on `Diamond-8/12/16`, Rust `egg` is timed on `explain_equivalence` (tree form) without `make_flat_explanation` (which expands exponentially on shared diamonds), while Zig produces a full SHA-256-checksummed DAG certificate verified independently from scratch by `ProofVerifier`.
+
+### 2. Paired Head-to-Head Multi-Way Join Benchmarks vs Unmodified Rust `egglog 3.0.0 --release`
+
+Three paired Linux `wait4` trials (`/tmp/egraph-g17-paired.log`) comparing Zig G17c NEON `FreeJoin` / Batch Multi-Query vs unmodified Rust `egglog 3.0.0` (`04249aea16fe81575301e8e8efa48d879d757d1d`, parse/setup excluded, `bench/egglog_g17_joins.rs`) at exact identical row counts:
+
+| Join Workload (exact identical rows) | **Zig `egraph v1.1.0` Materialized `run(1)`** | Zig Query-Only | Rust `egglog 3.0.0` `(run 1)` | Speedup (Mat / Query) |
+| --- | ---: | ---: | ---: | --- |
+| **3-Way Triangle** (`400v/4k`, `15,600` rows) | **2.617–2.685 ms** | 1.111–1.129 ms | 3.239–3.465 ms | **1.21×–1.32×** / **2.87×–3.12×** |
+| **4-Way 4-Clique** (`400v/4k`, `32,000` rows) | **6.370–6.641 ms** | 3.175–3.195 ms | 14.591–14.890 ms | **2.20×–2.34×** / **4.57×–4.69×** |
+| **5-Way Cyclic Tensor Ring** (`200d`, `17,200` rows) | **2.870–2.998 ms** | 1.048–1.072 ms | 6.602–6.634 ms | **2.20×–2.31×** / **6.16×–6.33×** |
+| **4-Rule Shared-Prefix Batch** (`87,600` rows, `fused=4, reuses=12`) | **14.745–16.192 ms (1T)** / **12.091–13.600 ms (4T)** | 4.399–4.436 (1T) / **2.138–2.246 ms (4T)** | 22.767–22.962 ms | **1.67×–1.90× (4T mat)**; **2.44×–2.56×** 4T query vs 5.47 ms seq |
+| **Child Peak RSS (`wait4`, full G17c suite)** | **20,244–21,608 KiB (19.77–21.10 MiB)** | — | 24,104 KiB (23.54 MiB) | **Lower Peak RSS than Rust `egglog`** |
+
+NEON microbenchmarks: `16k × 16k` balanced sorted intersection **`36.54–36.61 µs` vs scalar `55.97–56.56 µs` (`1.53×–1.55×`)**; `128 × 16k` skewed monotonic NEON gallop **`3.55–3.56 µs` vs scalar `26.14–27.27 µs` (`7.35×–7.67×`)**.
+
+### 3. Final G17 (`v1.1.0`) Validation & Reproducible Commands
+
+- **Debug tests:** **139/139 passed** (`28s`, MaxRSS `98 MiB`), including exhaustive `checkAllAllocationFailures` OOM over guarded AC, `extractAcOptimal`, C99 `egraph_ac_*`, `EGPRF01` proof certs + zero-trust `ProofVerifier`, batch `FreeJoin`, and CLI proof commands.
+- **ReleaseSafe tests:** **139/139 passed** (`4s`, MaxRSS `101 MiB`).
+- **ReleaseSafe build:** **8/8 steps** (`zig-out/bin/egraph` v1.1.0, `libegraph.a`, `libegraph.so`, `include/egraph.h`).
+- **Strict C99 dynamic link:** `cc -std=c99 -O2 -Wall -Wextra -Werror` passes `bench/c99_g14.c` (`C99_G14_NATIVE_OK`), `bench/c99_g15.c` (`C99_G15_PEAK_STREAM_OK`), and `bench/c99_g17.c` (`C99_G17_AC_OK`).
+- **CLI v1.1.0 checks:** `--version` (`1.1.0`), **7/7** `bench/dsl/*.eg` scripts, `--format json` positive (`proofs_verified=2`) & negative error JSON, and text negative paths pass with zero leaks/double-frees.
+
+```bash
+cd /home/passchaos/project-z/egraph
+ZIG=/nav_env/tmp/opencode/zig-aarch64-linux-0.16.0/zig
+"$ZIG" fmt --check src/ bench/ build.zig build.zig.zon
+git diff --check
+"$ZIG" build test --summary all
+"$ZIG" build test -Doptimize=ReleaseSafe --summary all
+"$ZIG" build -Doptimize=ReleaseSafe --summary all
+cc -std=c99 -O2 -Wall -Wextra -Werror -Izig-out/include bench/c99_g17.c -Lzig-out/lib -Wl,-rpath,"$PWD/zig-out/lib" -legraph -lm -o /tmp/c99_g17_ac && /tmp/c99_g17_ac
+./zig-out/bin/egraph --version
+./zig-out/bin/egraph --format json bench/dsl/g17_proof_showcase.eg
+"$ZIG" build bench -Doptimize=ReleaseFast
+"$ZIG" build bench-vs -Doptimize=ReleaseFast
+```

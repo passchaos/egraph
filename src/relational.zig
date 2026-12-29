@@ -14,6 +14,7 @@ const lang_mod = @import("language.zig");
 const ParallelPool = @import("parallel.zig").ParallelPool;
 const schedule_mod = @import("schedule.zig");
 const semi_naive = @import("semi_naive.zig");
+const fj = @import("free_join.zig");
 pub const RulesetId = schedule_mod.RulesetId;
 pub const Schedule = schedule_mod.Schedule;
 pub const AggregateOp = @import("relational_maintenance.zig").AggregateOp;
@@ -885,7 +886,7 @@ pub const Query = struct {
 
 /// Arena-allocated CSR-packed multi-level sorted trie for an atom projected onto
 /// a specific join column order. Zero per-node heap allocations!
-const PackedTrie = struct {
+pub const PackedTrie = struct {
     depth: u8,
     /// For each level `d in 0..depth`:
     /// - `keys[d]` holds distinct sorted values within each parent bucket.
@@ -898,7 +899,7 @@ const PackedTrie = struct {
 };
 
 /// Fast radix-assisted tuple sort + CSR trie builder allocated purely inside `arena`.
-fn buildPackedTrie(
+pub fn buildPackedTrie(
     arena: Allocator,
     rel: *const Relation,
     proj_cols: []const u8,
@@ -1070,23 +1071,7 @@ fn buildPackedTrie(
 
 /// Branchless / linear-hybrid sorted lookup returning index of `target` in `slice`, or `null`.
 inline fn sortedFind(slice: []const Value, target: Value) ?usize {
-    const len = slice.len;
-    if (len == 0) return null;
-    if (len <= 16) {
-        for (slice, 0..) |v, i| {
-            if (v >= target) return if (v == target) i else null;
-        }
-        return null;
-    }
-    var base: usize = 0;
-    var rem: usize = len;
-    while (rem > 1) {
-        const half = rem >> 1;
-        const mid = base + half;
-        if (slice[mid] <= target) base = mid;
-        rem -= half;
-    }
-    return if (slice[base] == target) base else null;
+    return fj.sortedFindSimd(slice, target);
 }
 
 /// Declarative rule action executed for each tuple matched by a relational rule.
@@ -1716,32 +1701,25 @@ pub const Database = struct {
 
                     if (k0.len == 0 or k1.len == 0) return;
 
-                    // Merge join if sizes are within 4x; otherwise smallest-driver binary probe!
-                    if (k0.len * 4 >= k1.len and k1.len * 4 >= k0.len) {
-                        var idx0: usize = 0;
-                        var idx1: usize = 0;
-                        while (idx0 < k0.len and idx1 < k1.len) {
-                            const v0 = k0[idx0];
-                            const v1 = k1[idx1];
-                            if (v0 == v1) {
-                                ex.bindings[v] = v0;
-                                if (ex.checkFiltersAndProbes(depth)) {
-                                    ex.cursors[a0] = @intCast(lo0 + idx0);
-                                    ex.cursors[a1] = @intCast(lo1 + idx1);
-                                    try ex.run(depth + 1);
-                                }
-                                idx0 += 1;
-                                idx1 += 1;
-                            } else if (v0 < v1) {
-                                idx0 += 1;
-                            } else {
-                                idx1 += 1;
+                    // ARM64 NEON @Vector(4, u32) SIMD 4x4 block merge / galloping intersection!
+                    var hits: [128]fj.PairMatch = undefined;
+                    var p0_pos: usize = 0;
+                    var p1_pos: usize = 0;
+                    while (true) {
+                        const n_hits = fj.intersectPairSimd(k0, k1, &hits, &p0_pos, &p1_pos);
+                        if (n_hits == 0) break;
+                        for (hits[0..n_hits]) |hm| {
+                            ex.bindings[v] = hm.val;
+                            if (ex.checkFiltersAndProbes(depth)) {
+                                ex.cursors[a0] = @intCast(lo0 + hm.idx0);
+                                ex.cursors[a1] = @intCast(lo1 + hm.idx1);
+                                try ex.run(depth + 1);
                             }
                         }
-                        ex.cursors[a0] = pb0;
-                        ex.cursors[a1] = pb1;
-                        return;
                     }
+                    ex.cursors[a0] = pb0;
+                    ex.cursors[a1] = pb1;
+                    return;
                 }
 
                 // General WCOJ k-way intersection: pick atom with SMALLEST active key bucket!
@@ -1768,33 +1746,50 @@ pub const Database = struct {
                     }
                 }
 
-                const drv_ai = part[driver_idx];
-                const drv_plan = &ex.plans[drv_ai];
-                const drv_lv = drv_plan.depth_to_level[depth];
-                const drv_lo = lo_arr[driver_idx];
-                const drv_keys = drv_plan.trie.keys[drv_lv][drv_lo..hi_arr[driver_idx]];
-
-                for (drv_keys, drv_lo..) |k, drv_child| {
-                    var matched_all = true;
-                    ex.cursors[drv_ai] = @intCast(drv_child);
-
-                    for (part, 0..) |ai, idx| {
-                        if (idx == driver_idx) continue;
-                        const plan = &ex.plans[ai];
-                        const lv = plan.depth_to_level[depth];
-                        const slice = plan.trie.keys[lv][lo_arr[idx]..hi_arr[idx]];
-                        if (sortedFind(slice, k)) |pos| {
-                            ex.cursors[ai] = @intCast(lo_arr[idx] + pos);
-                        } else {
-                            matched_all = false;
-                            break;
-                        }
+                // Find second-smallest bucket for SIMD 2-way seed intersection, then gallop-probe remaining atoms!
+                var second_idx: usize = if (driver_idx == 0) 1 else 0;
+                var second_len: u32 = std.math.maxInt(u32);
+                for (0..part.len) |idx| {
+                    if (idx == driver_idx) continue;
+                    const sp = hi_arr[idx] - lo_arr[idx];
+                    if (sp < second_len) {
+                        second_len = sp;
+                        second_idx = idx;
                     }
+                }
+                const a0 = part[driver_idx];
+                const a1 = part[second_idx];
+                const k0 = ex.plans[a0].trie.keys[ex.plans[a0].depth_to_level[depth]][lo_arr[driver_idx]..hi_arr[driver_idx]];
+                const k1 = ex.plans[a1].trie.keys[ex.plans[a1].depth_to_level[depth]][lo_arr[second_idx]..hi_arr[second_idx]];
 
-                    if (matched_all) {
-                        ex.bindings[v] = k;
-                        if (ex.checkFiltersAndProbes(depth)) {
-                            try ex.run(depth + 1);
+                var hits: [128]fj.PairMatch = undefined;
+                var pos0: usize = 0;
+                var pos1: usize = 0;
+                var probe_pos: [max_arity]usize = .{0} ** max_arity;
+                while (true) {
+                    const n_hits = fj.intersectPairSimd(k0, k1, &hits, &pos0, &pos1);
+                    if (n_hits == 0) break;
+                    for (hits[0..n_hits]) |hm| {
+                        var matched_all = true;
+                        ex.cursors[a0] = @intCast(lo_arr[driver_idx] + hm.idx0);
+                        ex.cursors[a1] = @intCast(lo_arr[second_idx] + hm.idx1);
+                        for (part, 0..) |ai, idx| {
+                            if (idx == driver_idx or idx == second_idx) continue;
+                            const plan = &ex.plans[ai];
+                            const lv = plan.depth_to_level[depth];
+                            const slice = plan.trie.keys[lv][lo_arr[idx]..hi_arr[idx]];
+                            if (fj.gallopFindFromSimd(slice, hm.val, &probe_pos[idx])) |pos| {
+                                ex.cursors[ai] = @intCast(lo_arr[idx] + pos);
+                            } else {
+                                matched_all = false;
+                                break;
+                            }
+                        }
+                        if (matched_all) {
+                            ex.bindings[v] = hm.val;
+                            if (ex.checkFiltersAndProbes(depth)) {
+                                try ex.run(depth + 1);
+                            }
                         }
                     }
                 }
