@@ -43,6 +43,9 @@ const hw_sched = @import("extract_schedule.zig");
 const dred_mod = @import("relational_dred.zig");
 const proof_cert_mod = @import("proof_cert.zig");
 const proof_verifier_mod = @import("proof_verifier.zig");
+const branch_cut_mod = @import("extract_branch_cut.zig");
+const adaptive_mod = @import("adaptive_runner.zig");
+const ro_mod = @import("readonly_view.zig");
 
 /// Compact pure-value dynamic AST e-node compatible with `DefaultCodec` (`EGRPH01` snapshots),
 /// `FlatHashcons`, `CompiledProgram` E-Machine, and `TreeExtractor`/`DagExtractor`.
@@ -84,7 +87,7 @@ pub const DynNode = struct {
     }
 };
 
-pub const DslError = Allocator.Error || snap.SnapshotError || rel.StratificationError || extract_mod.ExtractError || extract_mod.ConstrainedExtractError || treewidth_mod.TreewidthError || stream_mod.StreamError || dred_mod.DRedError || proof_verifier_mod.VerifyError || error{
+pub const DslError = Allocator.Error || snap.SnapshotError || rel.StratificationError || extract_mod.ExtractError || extract_mod.ConstrainedExtractError || treewidth_mod.TreewidthError || stream_mod.StreamError || dred_mod.DRedError || proof_verifier_mod.VerifyError || branch_cut_mod.BranchCutError || error{
     SyntaxError,
     UnknownCommand,
     UnknownSymbol,
@@ -494,6 +497,23 @@ pub const DslSession = struct {
             return self.cmdExtract(list[1], out_buf);
         } else if (std.mem.eql(u8, head, "extract-treewidth")) {
             return self.cmdExtractTreewidth(list[1..], out_buf);
+        } else if (std.mem.eql(u8, head, "extract-ilp")) {
+            return self.cmdExtractIlp(list[1..], out_buf);
+        } else if (std.mem.eql(u8, head, "run-adaptive")) {
+            if (list.len != 2) return error.ArityMismatch;
+            const n = switch (list[1]) {
+                .int => |v| v,
+                else => return error.SyntaxError,
+            };
+            if (n < 0) return error.SyntaxError;
+            return self.cmdRunAdaptive(@intCast(n), out_buf);
+        } else if (std.mem.eql(u8, head, "ro-inspect")) {
+            if (list.len != 2) return error.ArityMismatch;
+            const path = switch (list[1]) {
+                .str => |s| s,
+                else => return error.SyntaxError,
+            };
+            return self.cmdRoInspect(path, out_buf);
         } else if (std.mem.eql(u8, head, "extract-budget") or std.mem.eql(u8, head, "extract-multi-budget")) {
             return self.cmdExtractBudget(list[1..], out_buf);
         } else if (std.mem.eql(u8, head, "peak-extract")) {
@@ -1394,7 +1414,63 @@ pub const DslSession = struct {
         }
     };
 
-    fn cmdExtractTreewidth(self: *DslSession, args: []const SExpr, out_buf: *std.ArrayList(u8)) DslError!void {
+    noinline fn cmdRunAdaptive(self: *DslSession, iters: usize, out_buf: *std.ArrayList(u8)) DslError!void {
+        if (self.rewrites.items.len > 0) {
+            const rw_slice = try self.allocator.alloc(Rewrite(DynNode, NoAnalysis), self.rewrites.items.len);
+            defer self.allocator.free(rw_slice);
+            for (self.rewrites.items, 0..) |*sr, i| {
+                rw_slice[i] = Rewrite(DynNode, NoAnalysis).init(sr.name, sr.lhs.asPattern(), sr.rhs.asPattern());
+            }
+            var ar = adaptive_mod.AdaptiveRunner(DynNode, NoAnalysis).init(self.allocator, .{
+                .iter_limit = iters,
+                .node_limit = 500_000,
+            });
+            defer ar.deinit();
+            const rep = try ar.run(&self.egraph, rw_slice);
+            try out_buf.print(self.allocator, "ok adaptive iters={d} nodes={d} classes={d} simd_skips={d}\n", .{
+                rep.iterations, rep.final_nodes, rep.final_classes, rep.simd_absent_skips + rep.simd_delta_skips,
+            });
+        }
+    }
+
+    noinline fn cmdExtractIlp(self: *DslSession, args: []const SExpr, out_buf: *std.ArrayList(u8)) DslError!void {
+        if (args.len != 1) return error.ArityMismatch;
+        const roots = try self.evalRoots(args[0]);
+        defer self.allocator.free(roots);
+        if (!self.egraph.clean) _ = try self.egraph.rebuild();
+        const cf = DslCostFn{ .ctors = self.ctors.items };
+        var res = try branch_cut_mod.extractBranchCutOptimal(
+            DynNode,
+            NoAnalysis,
+            DslCostFn,
+            self.allocator,
+            &self.egraph,
+            &cf,
+            roots,
+            .{},
+        );
+        defer res.deinit(self.allocator);
+        try out_buf.print(self.allocator, "ilp cost={d:.3} exact={s} bb={d} cuts={d} nodes={d}\n", .{
+            res.cost,
+            if (res.is_exact) "true" else "false",
+            res.bb_nodes_explored,
+            res.cycle_cuts_added + res.gomory_cuts_added,
+            res.dag.nodes.items.len,
+        });
+    }
+
+    noinline fn cmdRoInspect(self: *DslSession, path: []const u8, out_buf: *std.ArrayList(u8)) DslError!void {
+        var owned: ?[]u8 = null;
+        defer if (owned) |b| self.allocator.free(b);
+        const bytes = try self.readSnapBytes(path, &owned);
+        var view = try ro_mod.ReadOnlyView.openWithAllocator(self.allocator, bytes, .{ .verify_sha256 = true });
+        defer view.deinit();
+        try out_buf.print(self.allocator, "ok ro tables={d} rows={d} nodes={d} classes={d}\n", .{
+            view.tableCount(), view.totalRows(), view.nodeCount(), view.classCount(),
+        });
+    }
+
+    noinline fn cmdExtractTreewidth(self: *DslSession, args: []const SExpr, out_buf: *std.ArrayList(u8)) DslError!void {
         if (args.len < 1 or args.len > 2) return error.ArityMismatch;
         const roots = try self.evalRoots(args[0]);
         defer self.allocator.free(roots);
@@ -1478,7 +1554,7 @@ pub const DslSession = struct {
         }
     }
 
-    fn cmdExtractBudget(self: *DslSession, args: []const SExpr, out_buf: *std.ArrayList(u8)) DslError!void {
+    noinline fn cmdExtractBudget(self: *DslSession, args: []const SExpr, out_buf: *std.ArrayList(u8)) DslError!void {
         if (args.len < 2 or args.len > 3) return error.ArityMismatch;
         const roots = try self.evalRoots(args[0]);
         defer self.allocator.free(roots);
@@ -1569,7 +1645,7 @@ pub const DslSession = struct {
         }
     };
 
-    fn cmdPeakExtract(self: *DslSession, args: []const SExpr, out_buf: *std.ArrayList(u8)) DslError!void {
+    noinline fn cmdPeakExtract(self: *DslSession, args: []const SExpr, out_buf: *std.ArrayList(u8)) DslError!void {
         // `(peak-extract expr budget_bytes [:no-alias])`
         if (args.len < 2 or args.len > 3) return error.ArityMismatch;
         const roots = try self.evalRoots(args[0]);
@@ -1691,7 +1767,7 @@ pub const DslSession = struct {
         }
     };
 
-    fn cmdHwScheduleExtract(self: *DslSession, args: []const SExpr, out_buf: *std.ArrayList(u8)) DslError!void {
+    noinline fn cmdHwScheduleExtract(self: *DslSession, args: []const SExpr, out_buf: *std.ArrayList(u8)) DslError!void {
         // `(hw-schedule-extract expr mem_budget reg_budget num_streams)`
         if (args.len != 4) return error.ArityMismatch;
         const roots = try self.evalRoots(args[0]);
@@ -1790,7 +1866,7 @@ pub const DslSession = struct {
         try out_buf.print(self.allocator, "ok sync-db-to-egraph imported={d}\n", .{imported});
     }
 
-    fn cmdStreamExtract(self: *DslSession, args: []const SExpr, out_buf: *std.ArrayList(u8)) DslError!void {
+    noinline fn cmdStreamExtract(self: *DslSession, args: []const SExpr, out_buf: *std.ArrayList(u8)) DslError!void {
         // `(stream-extract expr budget_bytes num_streams [:no-alias])`
         if (args.len < 3 or args.len > 4) return error.ArityMismatch;
         const roots = try self.evalRoots(args[0]);

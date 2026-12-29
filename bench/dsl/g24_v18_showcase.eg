@@ -1,0 +1,21 @@
+; G24 (v1.8.0) CLI Showcase: Adaptive Bandit Saturation + Exact ILP Branch-and-Cut + Zero-Copy ReadOnlyView
+(datatype Expr (Num i64) (Add Expr Expr) (Mul Expr Expr) (DeadA Expr) (DeadB Expr))
+(rewrite (DeadA ?x) ?x)
+(rewrite (DeadB ?x) ?x)
+(rewrite (Add ?x (Num 0)) ?x)
+(rewrite (Mul ?x (Num 1)) ?x)
+(rewrite (Mul ?x (Num 0)) (Num 0))
+
+(let e (Add (Mul (Add (Num 42) (Num 0)) (Num 1)) (Mul (Num 7) (Num 0))))
+(run-adaptive 6)
+(check (= e (Num 42)))
+(extract-ilp e)
+
+(save-snapshot "/tmp/egraph_g24_cli_ro.eg")
+(ro-inspect "/tmp/egraph_g24_cli_ro.eg")
+
+(relation cost (i64 i64))
+(cost 1 10)
+(cost 2 20)
+(save-db "/tmp/egraph_g24_cli_ro.egdb")
+(ro-inspect "/tmp/egraph_g24_cli_ro.egdb")

@@ -31,6 +31,8 @@ const rel_ext_mod = @import("relational_extract.zig");
 const pareto_mod = @import("extract_pareto.zig");
 const hw_sched_mod = @import("extract_schedule.zig");
 const incr_mod = @import("extract_incremental.zig");
+const branch_cut_mod = @import("extract_branch_cut.zig");
+const ro_mod = @import("readonly_view.zig");
 const free_join_mod = @import("free_join.zig");
 const optimal_mod = @import("optimal_extract.zig");
 const stream_mod = @import("stream_extract.zig");
@@ -3035,5 +3037,189 @@ pub export fn egraph_incr_update_op_costs(
     if (out_total_cost) |tc| tc.* = st.total_cost;
     if (out_dirty_segments) |ds| ds.* = st.dirty_segments;
     if (out_clean_segments_reused) |cs| cs.* = st.clean_segments_reused;
+    return EGRAPH_OK;
+}
+
+// ============================================================================
+// G24 (`v1.8.0`): Zero-Copy Read-Only View (`egraph_ro_*`) & Global ILP Branch-and-Cut
+// ============================================================================
+
+pub const EGraphRoView = struct {
+    allocator: Allocator,
+    view: ro_mod.ReadOnlyView,
+};
+
+pub export fn egraph_ro_open(
+    bytes: ?[*]const u8,
+    len: usize,
+    verify_sha256: c_int,
+    out_view: ?*?*EGraphRoView,
+) callconv(.c) c_int {
+    const ptr = bytes orelse return EGRAPH_ERR_INVALID_ARGS;
+    const out = out_view orelse return EGRAPH_ERR_INVALID_ARGS;
+    out.* = null;
+    if (len == 0) return EGRAPH_ERR_INVALID_SNAPSHOT;
+
+    const alloc = defaultAllocator();
+    var view = ro_mod.ReadOnlyView.openWithAllocator(alloc, ptr[0..len], .{
+        .verify_sha256 = verify_sha256 != 0,
+    }) catch |err| return switch (err) {
+        error.OutOfMemory => EGRAPH_ERR_OUT_OF_MEMORY,
+        else => EGRAPH_ERR_INVALID_SNAPSHOT,
+    };
+    const box = alloc.create(EGraphRoView) catch {
+        view.deinit();
+        return EGRAPH_ERR_OUT_OF_MEMORY;
+    };
+    box.* = .{ .allocator = alloc, .view = view };
+    out.* = box;
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_ro_node_count(view: ?*const EGraphRoView) callconv(.c) u32 {
+    const v = view orelse return 0;
+    return v.view.nodeCount();
+}
+
+pub export fn egraph_ro_class_count(view: ?*const EGraphRoView) callconv(.c) u32 {
+    const v = view orelse return 0;
+    return v.view.classCount();
+}
+
+pub export fn egraph_ro_table_count(view: ?*const EGraphRoView) callconv(.c) usize {
+    const v = view orelse return 0;
+    return v.view.tableCount();
+}
+
+pub export fn egraph_ro_total_rows(view: ?*const EGraphRoView) callconv(.c) u32 {
+    const v = view orelse return 0;
+    return v.view.totalRows();
+}
+
+pub export fn egraph_ro_lookup_class(
+    view: ?*const EGraphRoView,
+    id: u32,
+    out_canonical_class: ?*u32,
+) callconv(.c) c_int {
+    const v = view orelse return EGRAPH_ERR_INVALID_ARGS;
+    const out = out_canonical_class orelse return EGRAPH_ERR_INVALID_ARGS;
+    const cid = v.view.lookupClass(id) orelse return EGRAPH_ERR_INVALID_ARGS;
+    out.* = cid;
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_ro_lookup_node(
+    view: ?*const EGraphRoView,
+    id: u32,
+    out_node: ?*EGraphNode,
+) callconv(.c) c_int {
+    const v = view orelse return EGRAPH_ERR_INVALID_ARGS;
+    const out = out_node orelse return EGRAPH_ERR_INVALID_ARGS;
+    const dn = v.view.lookupDynNode(id) orelse return EGRAPH_ERR_INVALID_ARGS;
+    var ch: [4]u32 = .{ EGRAPH_INVALID_ID, EGRAPH_INVALID_ID, EGRAPH_INVALID_ID, EGRAPH_INVALID_ID };
+    for (0..dn.arity) |i| ch[i] = @intFromEnum(dn.children_buf[i]);
+    out.* = .{
+        .op = dn.op,
+        .arity = dn.arity,
+        ._pad = 0,
+        .payload = dn.payload,
+        .children = ch,
+    };
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_ro_find_table(
+    view: ?*const EGraphRoView,
+    name: ?[*:0]const u8,
+    out_table_idx: ?*usize,
+    out_live_rows: ?*u32,
+) callconv(.c) c_int {
+    const v = view orelse return EGRAPH_ERR_INVALID_ARGS;
+    const cname = name orelse return EGRAPH_ERR_INVALID_ARGS;
+    const found = v.view.findTable(std.mem.span(cname)) orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (out_table_idx) |o| o.* = found.index;
+    if (out_live_rows) |r| r.* = found.view.live_rows;
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_ro_read_cell(
+    view: ?*const EGraphRoView,
+    table_idx: usize,
+    col: usize,
+    row: u32,
+    out_val: ?*u32,
+) callconv(.c) c_int {
+    const v = view orelse return EGRAPH_ERR_INVALID_ARGS;
+    const out = out_val orelse return EGRAPH_ERR_INVALID_ARGS;
+    const tv = v.view.table(table_idx) orelse return EGRAPH_ERR_INVALID_ARGS;
+    const val = tv.getCell(col, row) orelse return EGRAPH_ERR_INVALID_ARGS;
+    out.* = val;
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_ro_close(view: ?*EGraphRoView) callconv(.c) void {
+    const v = view orelse return;
+    const alloc = v.allocator;
+    v.view.deinit();
+    alloc.destroy(v);
+}
+
+pub const EGraphBranchCutReport = extern struct {
+    cost: f64 = 0.0,
+    lp_root_bound: f64 = 0.0,
+    num_nodes: usize = 0,
+    bb_nodes_explored: usize = 0,
+    cycle_cuts_added: usize = 0,
+    gomory_cuts_added: usize = 0,
+    is_exact: c_int = 0,
+};
+
+pub export fn egraph_extract_branch_cut(
+    handle: ?*const EGraphHandle,
+    roots: ?[*]const u32,
+    num_roots: usize,
+    op_costs: ?[*]const f64,
+    num_ops: usize,
+    max_bb_nodes: usize,
+    out_report: ?*EGraphBranchCutReport,
+) callconv(.c) c_int {
+    const h = handle orelse return EGRAPH_ERR_INVALID_ARGS;
+    const rep = out_report orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (num_roots == 0 or roots == null or (num_ops > 0 and op_costs == null)) return EGRAPH_ERR_INVALID_ARGS;
+
+    const alloc = defaultAllocator();
+    const id_roots = alloc.alloc(Id, num_roots) catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    defer alloc.free(id_roots);
+    for (roots.?[0..num_roots], 0..) |r, i| {
+        if (r >= h.egraph.slab_len) return EGRAPH_ERR_INVALID_ARGS;
+        id_roots[i] = @enumFromInt(r);
+    }
+
+    const cf = TableCost{ .costs = if (num_ops > 0) op_costs.?[0..num_ops] else &.{} };
+    var res = branch_cut_mod.extractBranchCutOptimal(
+        DynNode,
+        NoAnalysis,
+        TableCost,
+        alloc,
+        &h.egraph,
+        &cf,
+        id_roots,
+        .{ .max_bb_nodes = if (max_bb_nodes > 0) max_bb_nodes else 50_000 },
+    ) catch |err| return switch (err) {
+        error.OutOfMemory => EGRAPH_ERR_OUT_OF_MEMORY,
+        error.EmptyRoots, error.UnreachableRoot, error.InvalidCost => EGRAPH_ERR_INVALID_ARGS,
+        error.CyclicOrUnsatisfiable => EGRAPH_ERR_INTERNAL,
+    };
+    defer res.deinit(alloc);
+
+    rep.* = .{
+        .cost = res.cost,
+        .lp_root_bound = res.lp_root_bound,
+        .num_nodes = res.dag.nodes.items.len,
+        .bb_nodes_explored = res.bb_nodes_explored,
+        .cycle_cuts_added = res.cycle_cuts_added,
+        .gomory_cuts_added = res.gomory_cuts_added,
+        .is_exact = if (res.is_exact) 1 else 0,
+    };
     return EGRAPH_OK;
 }

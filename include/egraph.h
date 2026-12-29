@@ -744,6 +744,64 @@ int egraph_incr_update_op_costs(
     size_t *out_dirty_segments,
     size_t *out_clean_segments_reused);
 
+/* G24: Zero-Copy Read-Only EGRPH01/03 Query Index & Exact Global ILP Branch-and-Cut Extractor */
+typedef struct EGraphRoView EGraphRoView;
+
+int egraph_ro_open(
+    const uint8_t *bytes,
+    size_t len,
+    int verify_sha256,
+    EGraphRoView **out_view);
+
+uint32_t egraph_ro_node_count(const EGraphRoView *view);
+uint32_t egraph_ro_class_count(const EGraphRoView *view);
+size_t egraph_ro_table_count(const EGraphRoView *view);
+uint32_t egraph_ro_total_rows(const EGraphRoView *view);
+
+int egraph_ro_lookup_class(
+    const EGraphRoView *view,
+    uint32_t id,
+    uint32_t *out_canonical_class);
+
+int egraph_ro_lookup_node(
+    const EGraphRoView *view,
+    uint32_t id,
+    EGraphNode *out_node);
+
+int egraph_ro_find_table(
+    const EGraphRoView *view,
+    const char *name,
+    size_t *out_table_idx,
+    uint32_t *out_live_rows);
+
+int egraph_ro_read_cell(
+    const EGraphRoView *view,
+    size_t table_idx,
+    size_t col,
+    uint32_t row,
+    uint32_t *out_val);
+
+void egraph_ro_close(EGraphRoView *view);
+
+typedef struct {
+    double cost;
+    double lp_root_bound;
+    size_t num_nodes;
+    size_t bb_nodes_explored;
+    size_t cycle_cuts_added;
+    size_t gomory_cuts_added;
+    int is_exact;
+} EGraphBranchCutReport;
+
+int egraph_extract_branch_cut(
+    const EGraphHandle *handle,
+    const EGraphId *roots,
+    size_t num_roots,
+    const double *op_costs,
+    size_t num_ops,
+    size_t max_bb_nodes,
+    EGraphBranchCutReport *out_report);
+
 /* Standalone S-Expression DSL Evaluator (returns 0 on success, non-zero on error) */
 int egraph_dsl_eval(
     const char *src,

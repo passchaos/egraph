@@ -785,3 +785,53 @@ git diff --check
 "$ZIG" build bench -Doptimize=ReleaseFast
 "$ZIG" build bench-vs -Doptimize=ReleaseFast
 ```
+
+---
+
+## G24 (`v1.8.0`): Global ILP Branch-and-Cut Extractor, NEON Bandit `AdaptiveRunner`, and Zero-Copy `ReadOnlyView`
+
+G24 bumps `egraph` to `v1.8.0` (zero external dependencies, 100% consumer API compatible, `src/proof_verifier.zig` untouched at **248 lines < 250**) with three scaling & optimality pillars:
+
+1. **Exact Global ILP / Branch-and-Cut Cycle-Free DAG Extractor (`src/extract_branch_cut.zig`):**
+   - Zero-dependency pure-Zig **Dual Simplex LP relaxation** (with sparse non-zero-column pivot elimination) + **Gomory Mixed-Integer (GMI) cuts** + **fractional & integer cycle-elimination (subtour) cuts** + **SOS-1 class-activity branching** (`BranchCutDagExtractor`, `extractBranchCutOptimal`).
+   - Targets high-treewidth dense-sharing compiler graphs (2D meshes, multi-head cross-attention, 4-way skip connections + cyclic rings) where treewidth explodes; verified bit-exact against an independent exhaustive brute-force enumerator oracle + exhaustive OOM testing. Exposed via C99 `egraph_extract_branch_cut` and CLI `(extract-ilp ...)`.
+2. **Vectorized NEON `OpSig128` Bitset-Filtered Bandit `AdaptiveRunner` (`src/adaptive_runner.zig`):**
+   - Encodes present e-graph & delta op-tags in a 16-byte ARM64 NEON `@Vector(16, u8)` bitset (`OpSig128`) for `O(1)` absent-op and unchanged-delta rule skipping, paired with UCB-style `(merges / search_us)` online bandit ordering, uncapped shrinking-rule execution + shrinking-before-expanding flush, multi-hop semi-naive dirty-class narrowing, and pre-apply explosion backoff.
+   - Note on fairness: classic `BackoffScheduler` with default `initial_match_limit = 1000` starves shrinking rules (`add-0-r`, `mul-1-r`) on 1,024-expression IRs (leaving `cost = 15` unsimplified), while uncapped round-robin (`.simple`) explodes to `119,134` nodes / `49.30 MiB` RSS. `AdaptiveRunner` reaches exact simplified `cost = 3` while beating unmodified Rust `egg 0.11.0` on wall time, node count, AND Peak RSS.
+3. **Zero-Copy `O(1)` Slice-Backed / `mmap`-Ready `ReadOnlyView` over `EGRPH01`/`EGRPH03`/`EGRPH04` (`src/readonly_view.zig`):**
+   - Validates headers (and optional SHA-256) and indexes `EGRPH01` e-graphs, `EGRPH03` unified/database snapshots (inline up to 16 tables with zero heap allocations; `openWithAllocator` fallback for `> 16` tables), and `EGRPH04` delta overlays (`ReadOnlyDeltaOverlay`) directly over immutable byte slices.
+   - Exposed via C99 `egraph_ro_open` / `egraph_ro_node_count` / `egraph_ro_class_count` / `egraph_ro_table_count` / `egraph_ro_total_rows` / `egraph_ro_lookup_class` / `egraph_ro_table_cell` / `egraph_ro_close` and CLI `(ro-inspect "path")`.
+
+### 1. Paired Head-to-Head Results (3 Linux `wait4` Trials)
+
+Comparing standalone ReleaseFast Zig G24 (`bench/g24.zig` modes `g24a`, `g24b_ad`, `g24b_rr`, `g24c`) against unmodified Rust `egg 0.11.0` (`73975c98`, `--release`) via [`bench/egg_egglog_g24_ilp_adaptive.rs`](bench/egg_egglog_g24_ilp_adaptive.rs):
+
+| Workload (3 paired `wait4` trials) | **Zig `egraph v1.8.0` ReleaseFast** | Unmodified Rust `egg 0.11.0` / Baseline | Speedup & Exactness |
+| --- | ---: | ---: | --- |
+| **G24a. `BranchCutDagExtractor` Dense `4×4` (`16` cls, `4`R + cycle)** | **1.569–1.597 ms** (`cost=58.0`, `bb=41`, `cyc=1`, `gmi=4`, `exact=true`) | `OptimalDagExtractor` BnB: **1.909–1.928 ms** (`cost=58.0`) | **`1.2×` faster**, bit-exact |
+| **G24a. `BranchCutDagExtractor` Dense `6×4` (`24` cls, `4`R + cycle)** | **14.372–14.462 ms** (`cost=70.0`, `bb=147`, `cyc=1`, `gmi=4`, `exact=true`, RSS **`7.23–7.25 MiB`**) | `OptimalDagExtractor` BnB: **88.399–88.771 ms** (`cost=70.0`) | **`6.1×–6.2×` faster**, proven exact |
+| **G24b. `AdaptiveRunner` 100-Rule Pass (`1,024` exprs, `120k` cap)** | **16.440–19.402 ms** (`13,414` nodes, `cost=3`, `779` NEON skips, `4` backoffs, RSS **`7.68 MiB`**) | Rust `egg 0.11.0`: **37.771–39.955 ms** (`21,807` nodes, `cost=3`, RSS `10.17–10.18 MiB`); Zig round-robin `.simple`: **292.69–300.64 ms** (`119,134` nodes, `cost=3`, RSS `49.30 MiB`) | **`2.06×–2.43×` faster & `24.5%` less RSS vs `egg` · `15.4×–18.1×` faster & `84.4%` less RSS vs RR** |
+| **G24c. `ReadOnlyView` `EGRPH03` 100,419-row DB (0-alloc open + 1k q)** | **0.855–0.862 µs** open + **0.64–0.65 µs** 1k queries (`0` heap allocs) | Full heap `loadDatabaseSnapshot`: **2,420.1–2,717.7 µs** | **`2,829×–3,153×` faster** |
+| **G24c. `ReadOnlyView` `EGRPH01` 10,000-node E-Graph (open + 1k q)** | **2.45–2.49 µs** (`0` heap bytes, `lookupClass` + `lookupDynNode`) | Zero-copy slice/`mmap`-ready query index | `O(1)` direct buffer queries |
+
+### 2. Final G24 (`v1.8.0`) Validation & Reproducible Commands
+
+- **Debug & ReleaseSafe full suite:** **188/188 passed** (Debug `31s` / `126M` MaxRSS, ReleaseSafe `5s` run / `113M` MaxRSS, 0 leaks), including brute-force enumerator oracle parity and exhaustive `checkAllAllocationFailures` OOM across `BranchCutDagExtractor`, `AdaptiveRunner`, and `ReadOnlyView` (`> 16` tables `openWithAllocator`).
+- **Standalone `ProofVerifier` size:** **248 lines** (`< 250` lines, completely untouched from G23).
+- **ReleaseSafe build:** **8/8 steps** (`zig-out/bin/egraph` v1.8.0, `libegraph.a`, `libegraph.so`, `include/egraph.h`).
+- **Strict C99 dynamic link:** `cc -std=c99 -O2 -Wall -Wextra -Werror` passes all **10/10** suites: `bench/c99_g14.c` through `bench/c99_g24.c` (`C99_G24_RO_VIEW_BRANCH_CUT_OK cost=11.5 cuts=1 ro_rows=200 cell=1042`).
+- **CLI v1.8.0 checks:** `--version` (`1.8.0`), **14/14** `bench/dsl/*.eg` scripts (incl. `g24_v18_showcase.eg`), `--format json` positive (`status: "ok"`, `version: "1.8.0"`, `checks_passed: 1`) & negative error JSON (`SnapshotIoError`, exit `1`).
+
+```bash
+cd /home/passchaos/project-z/egraph
+ZIG=/nav_env/tmp/opencode/zig-aarch64-linux-0.16.0/zig
+wc -l src/proof_verifier.zig
+"$ZIG" fmt --check src/ bench/ build.zig build.zig.zon
+/nav_env/.cargo/bin/rustfmt --check bench/*.rs
+git diff --check
+"$ZIG" build test --summary all
+"$ZIG" build test -Doptimize=ReleaseSafe --summary all
+"$ZIG" build -Doptimize=ReleaseSafe --summary all
+"$ZIG" build bench -Doptimize=ReleaseFast
+"$ZIG" build bench-vs -Doptimize=ReleaseFast
+```
