@@ -364,7 +364,8 @@ pub const Maintenance = struct {
         self.aggregate_targets.deinit(self.allocator);
         self.changes.deinit(self.allocator);
     }
-    fn check(self: *const Maintenance) MaintenanceError!void {
+    /// Validates a maintenance-owned database (also used by support-counted DRed).
+    pub fn check(self: *const Maintenance) MaintenanceError!void {
         if (self.db.tables.items.len != self.base.items.len or self.db.uf.displaced.items.len != self.uf_displaced) return error.ExternalMutation;
         if (!self.force_rebuild) {
             for (self.db.tables.items, self.versions.items) |table, version| {
@@ -427,7 +428,8 @@ pub const Maintenance = struct {
         self.destructive = true;
         return true;
     }
-    fn resetTables(self: *Maintenance, reset: []const bool, stats: *MaintenanceStats) MaintenanceError!void {
+    /// Atomic reference reset shared by the opt-in DRed initializer/OOM retry.
+    pub fn resetTables(self: *Maintenance, reset: []const bool, stats: *MaintenanceStats) MaintenanceError!void {
         const Staged = struct { id: usize, table: rel.Relation };
         var staged: std.ArrayList(Staged) = .empty;
         var committed = false;

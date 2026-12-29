@@ -2223,6 +2223,12 @@ pub const Database = struct {
         return Maintenance.init(self, rules, aggregates, config);
     }
 
+    /// Opt-in per-tuple support-counted Delete-and-Rederive. The relation-level
+    /// reference API above is retained with no provenance allocation overhead.
+    pub fn beginDRedMaintenance(self: *Database, rules: []const RelationalRule, config: @import("relational_dred.zig").DRedConfig) @import("relational_dred.zig").DRedError!@import("relational_dred.zig").DRedMaintenance {
+        return @import("relational_dred.zig").DRedMaintenance.init(self, rules, config);
+    }
+
     pub fn runStratifiedAggregated(self: *Database, rules: []const RelationalRule, aggregates: []const AggregateSpec, max_iters: usize) MaintenanceError!MaintenanceStats {
         var maintenance = try self.beginMaintenance(rules, aggregates, .{});
         defer maintenance.deinit();

@@ -13,7 +13,7 @@ fn elapsed(start: Io.Timestamp, end: Io.Timestamp) u64 {
 fn average(ns: u64, runs: usize, divisor: f64) f64 {
     return @as(f64, @floatFromInt(ns)) / @as(f64, @floatFromInt(runs)) / divisor;
 }
-const PeakCost = struct {
+pub const PeakCost = struct {
     pub const Cost = f64;
     pub fn nodeCost(_: *const @This(), node: *const eg.dsl.DynNode) f64 {
         return switch (node.op) {
@@ -43,7 +43,7 @@ const PeakCost = struct {
         };
     }
 };
-fn compilerNode(op: u16, payload: i64, children: []const Id) eg.dsl.DynNode {
+pub fn compilerNode(op: u16, payload: i64, children: []const Id) eg.dsl.DynNode {
     var node = eg.dsl.DynNode{ .op = op, .payload = payload, .arity = @intCast(children.len) };
     for (children, 0..) |child, i| node.children_buf[i] = child;
     return node;

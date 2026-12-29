@@ -11,8 +11,14 @@ pub const explain = @import("explain.zig");
 pub const machine = @import("machine.zig");
 pub const pattern = @import("pattern.zig");
 pub const runner = @import("runner.zig");
+pub const guided = @import("guided.zig");
+pub const DomainCostModel = guided.DomainCostModel;
 pub const extract = @import("extract.zig");
 pub const relational = @import("relational.zig");
+pub const relational_dred = @import("relational_dred.zig");
+pub const DRedMaintenance = relational_dred.DRedMaintenance;
+pub const DRedConfig = relational_dred.DRedConfig;
+pub const DRedStats = relational_dred.DRedStats;
 pub const parallel = @import("parallel.zig");
 pub const serialize = @import("serialize.zig");
 pub const schedule = @import("schedule.zig");
@@ -20,9 +26,17 @@ pub const semi_naive = @import("semi_naive.zig");
 pub const colored = @import("colored.zig");
 pub const snapshot = @import("snapshot.zig");
 pub const slotted = @import("slotted.zig");
+pub const slotted_relational = @import("slotted_relational.zig");
+pub const SlottedRelationalView = slotted_relational.SlottedRelationalView;
 pub const dsl = @import("cli_dsl.zig");
 pub const treewidth = @import("treewidth.zig");
 pub const optimal_extract = @import("optimal_extract.zig");
+pub const stream_extract = @import("stream_extract.zig");
+pub const StreamConfig = stream_extract.StreamConfig;
+pub const StreamParetoPoint = stream_extract.StreamParetoPoint;
+pub const ConcurrentPeakMemoryDagExtractor = stream_extract.ConcurrentPeakMemoryDagExtractor;
+pub const extractConcurrentPeakMemoryOptimal = stream_extract.extractConcurrentPeakMemoryOptimal;
+pub const verifyStreamSchedule = stream_extract.verifyStreamSchedule;
 pub const c_abi = @import("c_abi.zig");
 
 pub const Justification = explain.Justification;
@@ -109,6 +123,7 @@ pub const PeakExtractError = optimal_extract.PeakExtractError;
 pub const PeakMemoryDagExtractor = optimal_extract.PeakMemoryDagExtractor;
 pub const extractPeakMemoryOptimal = optimal_extract.extractPeakMemoryOptimal;
 pub const verifyPeakSchedule = optimal_extract.verifyPeakSchedule;
+pub const verifyPeakScheduleWithAliases = optimal_extract.verifyPeakScheduleWithAliases;
 
 pub const DeltaNodeTracker = semi_naive.DeltaNodeTracker;
 pub const DeltaPartition = semi_naive.DeltaPartition;
@@ -141,7 +156,13 @@ pub const SlottedRewrite = slotted.SlottedRewrite;
 pub const SlottedRunnerConfig = slotted.SlottedRunnerConfig;
 pub const SlottedRunReport = slotted.SlottedRunReport;
 pub const SlottedRunner = slotted.SlottedRunner;
+pub const SlottedDeltaPlan = slotted.SlottedDeltaPlan;
+pub const SlottedDeltaTracker = slotted.SlottedDeltaTracker;
 
 test {
     _ = @import("tests.zig");
+    _ = @import("tests_g15.zig");
+    _ = @import("tests_dred.zig");
+    _ = @import("tests_slotted_delta.zig");
+    _ = @import("tests_stream.zig");
 }

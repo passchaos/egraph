@@ -6,6 +6,7 @@ const pattern_mod = @import("pattern.zig");
 const machine_mod = @import("machine.zig");
 const parallel_mod = @import("parallel.zig");
 const schedule_mod = @import("schedule.zig");
+const guided_mod = @import("guided.zig");
 
 const Id = id_mod.Id;
 const ParallelPool = parallel_mod.ParallelPool;
@@ -1509,6 +1510,8 @@ pub const GuidedRunReport = struct {
     peak_nodes: usize = 0,
     final_nodes: usize = 0,
     final_classes: usize = 0,
+    /// Live-analysis/domain policy rejections before RHS instantiation.
+    domain_pruned_matches: usize = 0,
 };
 
 /// Deterministic **Cost-Guided / Beam-Pruned Equality Saturation Runner**:
@@ -1540,8 +1543,8 @@ pub fn GuidedRunner(
             return .{ .config = config, .cost_fn = cost_fn };
         }
 
-        inline fn nodeCostF64(self: *const Self, node: *const Language) f64 {
-            const raw = self.cost_fn.nodeCost(node);
+        inline fn nodeCostF64(self: *const Self, egraph: *const EG, class_id: Id, node: *const Language) f64 {
+            const raw = guided_mod.analyzedCostForClass(CostFn, self.cost_fn, egraph, class_id, node);
             return switch (@typeInfo(@TypeOf(raw))) {
                 .int => @floatFromInt(raw),
                 .float => @floatCast(raw),
@@ -1579,7 +1582,7 @@ pub fn GuidedRunner(
                 in_queue.items[slot] = false;
                 var best = costs.items[slot];
                 for (class_values[slot].nodes.items) |*node| {
-                    var total = self.nodeCostF64(node);
+                    var total = self.nodeCostF64(egraph, egraph.classIds()[slot], node);
                     if (!std.math.isFinite(total) or total < 0.0) continue;
                     for (node.children()) |ch| {
                         const cs = egraph.classSlot(ch) orelse {
@@ -1750,7 +1753,7 @@ pub fn GuidedRunner(
                         var best_node: ?*const Language = null;
                         var best_cost = std.math.inf(f64);
                         for (egraph.classValues()[slot].nodes.items) |*node| {
-                            var nc = self.nodeCostF64(node);
+                            var nc = self.nodeCostF64(egraph, egraph.classIds()[slot], node);
                             if (!std.math.isFinite(nc) or nc < 0.0) continue;
                             for (node.children()) |child| {
                                 const cs = egraph.classSlot(child) orelse {
@@ -1849,6 +1852,11 @@ pub fn GuidedRunner(
                             hit_node_limit = true;
                             break;
                         }
+                        if (!guided_mod.permitsRewrite(CostFn, self.cost_fn, egraph, r_idx, &matches.items[sm.match_idx])) {
+                            report.domain_pruned_matches += 1;
+                            report.search_limited = true;
+                            continue;
+                        }
                         report.total_matches += 1;
                         const before_apply = egraph.memo_version;
                         if (try rule.applyMatch(egraph, &matches.items[sm.match_idx])) {
@@ -1875,7 +1883,7 @@ pub fn GuidedRunner(
                         node_ranks.clearRetainingCapacity();
                         try node_ranks.ensureTotalCapacity(allocator, cls.nodes.items.len);
                         for (cls.nodes.items, 0..) |*node, ni| {
-                            var nc = self.nodeCostF64(node);
+                            var nc = self.nodeCostF64(egraph, egraph.classIds()[slot], node);
                             var ok = std.math.isFinite(nc);
                             if (ok) {
                                 for (node.children()) |ch| {

@@ -2881,5 +2881,6 @@ pub fn main(init: std.process.Init) !void {
     }
 
     try @import("g14.zig").run(gpa, io, out);
+    try @import("g15.zig").run(gpa, io, out);
     try out.flush();
 }

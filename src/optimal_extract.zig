@@ -23,6 +23,9 @@ pub const PeakMemoryConfig = struct {
     /// General dependency-changing choice branches; 0 is unlimited.
     max_choice_branches: usize = 100_000,
     max_vertices: usize = 4096,
+    /// Honor optional CF.aliasInput(node) hints; only equal-sized, last-use,
+    /// non-root inputs may be overwritten. Existing cost functions are unchanged.
+    allow_in_place: bool = true,
 };
 pub const PeakExtractError = extract.ExtractError || error{
     InfeasibleBudget,
@@ -35,7 +38,7 @@ pub const PeakExtractError = extract.ExtractError || error{
 };
 const invalid = std.math.maxInt(u32);
 
-fn toBytes(raw: anytype) PeakExtractError!u64 {
+pub fn toBytes(raw: anytype) PeakExtractError!u64 {
     return switch (@typeInfo(@TypeOf(raw))) {
         .int, .comptime_int => std.math.cast(u64, raw) orelse return error.InvalidMemoryModel,
         .float, .comptime_float => blk: {
@@ -69,7 +72,20 @@ inline fn setBit(words: []u64, u: usize) void {
     words[u >> 6] |= @as(u64, 1) << @as(u6, @intCast(u & 63));
 }
 
-/// Independently checks a complete schedule and computes its actual live peak.
+/// Optional destructive input reuse. A hint does not permit overwriting a root,
+/// an input with another unfinished consumer, or a differently sized buffer.
+pub fn inPlaceInput(comptime CF: type, cf: *const CF, node: anytype) PeakExtractError!?u32 {
+    if (!@hasDecl(CF, "aliasInput")) return null;
+    const raw = cf.aliasInput(node) orelse return null;
+    const index = std.math.cast(u32, raw) orelse return error.InvalidMemoryModel;
+    if (index >= node.children().len) return error.InvalidMemoryModel;
+    return index;
+}
+pub fn requiresInPlace(comptime CF: type, cf: *const CF, node: anytype) bool {
+    return if (@hasDecl(CF, "requiresAlias")) cf.requiresAlias(node) else false;
+}
+
+/// Independently checks a complete schedule, inferring safe optional aliases.
 /// CF.outputBytes is required; CF.scratchBytes is optional (default zero).
 pub fn verifyPeakSchedule(
     comptime Language: type,
@@ -79,8 +95,22 @@ pub fn verifyPeakSchedule(
     dag: *const lang.DagExpr(Language),
     schedule: []const Id,
 ) PeakExtractError!u64 {
+    return verifyPeakScheduleWithAliases(Language, CF, allocator, cf, dag, schedule, null);
+}
+
+/// An explicit alias list is indexed by DAG node ID (null means out-of-place).
+/// Omitting the list infers safe hints. Required aliases must be valid in either case.
+pub fn verifyPeakScheduleWithAliases(
+    comptime Language: type,
+    comptime CF: type,
+    allocator: Allocator,
+    cf: *const CF,
+    dag: *const lang.DagExpr(Language),
+    schedule: []const Id,
+    aliases: ?[]const ?u32,
+) PeakExtractError!u64 {
     const n = dag.nodes.items.len;
-    if (schedule.len != n) return error.InvalidSchedule;
+    if (schedule.len != n or (aliases != null and aliases.?.len != n)) return error.InvalidSchedule;
     const done = try allocator.alloc(bool, n);
     defer allocator.free(done);
     const live = try allocator.alloc(bool, n);
@@ -117,7 +147,16 @@ pub fn verifyPeakSchedule(
         for (children) |ch| {
             if (!done[ch.index()] or !live[ch.index()]) return error.InvalidSchedule;
         }
-        const transient = live_bytes + bytes[u] + try scratchBytes(CF, cf, node);
+        const hint = try inPlaceInput(CF, cf, node);
+        var reused = false;
+        if (if (aliases) |list| list[u] else hint) |arg| {
+            if (arg >= children.len or hint == null or hint.? != arg) return error.InvalidSchedule;
+            const input = children[arg].index();
+            const safe = !roots[input] and uses[input] == 1 and bytes[input] == bytes[u];
+            if (safe) reused = true else if (aliases != null) return error.InvalidSchedule;
+        }
+        if (requiresInPlace(CF, cf, node) and !reused) return error.InvalidSchedule;
+        const transient = live_bytes + (if (reused) @as(u64, 0) else bytes[u]) + try scratchBytes(CF, cf, node);
         peak = @max(peak, transient);
         if (peak > std.math.maxInt(u64)) return error.InvalidMemoryModel;
         done[u] = true;
@@ -147,6 +186,8 @@ pub fn PeakMemoryDagExtractor(comptime Language: type, comptime Analysis: type, 
         pub const Result = struct {
             dag: lang.DagExpr(Language),
             schedule: []Id,
+            /// Input argument reused by each emitted DAG node, or null.
+            alias_inputs: []?u32,
             cost: f64,
             peak_bytes: u64,
             treewidth: usize,
@@ -157,12 +198,13 @@ pub fn PeakMemoryDagExtractor(comptime Language: type, comptime Analysis: type, 
             pub fn deinit(self: *Result, allocator: Allocator) void {
                 self.dag.deinit(allocator);
                 allocator.free(self.schedule);
+                allocator.free(self.alias_inputs);
                 self.* = undefined;
             }
         };
-        const Cand = struct { u: u32, node_idx: u32, cost: f64, output: u64, scratch: u64, children: []const u32 };
+        const Cand = struct { u: u32, node_idx: u32, cost: f64, output: u64, scratch: u64, children: []const u32, alias: ?u32 = null, alias_arg: ?u32 = null, requires_alias: bool = false };
         const Class = struct { slot: usize, start: u32, len: u32 };
-        const Step = struct { u: u32, cand: u32 };
+        const Step = struct { u: u32, cand: u32, aliased: bool = false };
         const Trace = struct { prev: u32, step: Step };
         const State = struct { key: []const u64, cost: f64, peak: u64, trace: u32 };
         const KeyContext = struct {
@@ -324,7 +366,26 @@ pub fn PeakMemoryDagExtractor(comptime Language: type, comptime Analysis: type, 
                             }
                             if (!ready) continue;
                             for (em.options(u, chosen), 0..) |cand, ci| {
-                                const transient = live_bytes + cand.output + cand.scratch;
+                                var aliased = false;
+                                if (em.owner.config.allow_in_place) {
+                                    if (cand.alias) |input| {
+                                        var last_use = !em.is_root[input];
+                                        for (parents[input].items) |p| {
+                                            if (p != u and !hasBit(state.key, p)) last_use = false;
+                                        }
+                                        var input_bytes: u64 = 0;
+                                        var resident = words;
+                                        while (resident < state.key.len) : (resident += 2) {
+                                            if (state.key[resident] == input) {
+                                                input_bytes = state.key[resident + 1];
+                                                break;
+                                            }
+                                        }
+                                        aliased = last_use and input_bytes == cand.output;
+                                    }
+                                }
+                                if (cand.requires_alias and !aliased) continue;
+                                const transient = live_bytes + (if (aliased) @as(u64, 0) else cand.output) + cand.scratch;
                                 if (transient > em.owner.config.memory_budget) continue;
                                 const next_cost = state.cost + cand.cost;
                                 if (!std.math.isFinite(next_cost)) return error.InvalidCost;
@@ -361,7 +422,7 @@ pub fn PeakMemoryDagExtractor(comptime Language: type, comptime Analysis: type, 
                                     const value = states.items[old];
                                     if (next_cost > value.cost or (next_cost == value.cost and next_peak >= value.peak)) continue;
                                     const tidx: u32 = @intCast(traces.items.len);
-                                    try traces.append(a, .{ .prev = state.trace, .step = .{ .u = u, .cand = cidx } });
+                                    try traces.append(a, .{ .prev = state.trace, .step = .{ .u = u, .cand = cidx, .aliased = aliased } });
                                     states.items[old].cost = next_cost;
                                     states.items[old].peak = next_peak;
                                     states.items[old].trace = tidx;
@@ -373,7 +434,7 @@ pub fn PeakMemoryDagExtractor(comptime Language: type, comptime Analysis: type, 
                                     const key = try a.dupe(u64, tmp[0..len]);
                                     const new_id: u32 = @intCast(states.items.len);
                                     const tidx: u32 = @intCast(traces.items.len);
-                                    try traces.append(a, .{ .prev = state.trace, .step = .{ .u = u, .cand = cidx } });
+                                    try traces.append(a, .{ .prev = state.trace, .step = .{ .u = u, .cand = cidx, .aliased = aliased } });
                                     try states.append(a, .{ .key = key, .cost = next_cost, .peak = next_peak, .trace = tidx });
                                     try index.put(a, key, new_id);
                                     try buckets[count + 1].append(a, new_id);
@@ -503,7 +564,11 @@ pub fn PeakMemoryDagExtractor(comptime Language: type, comptime Analysis: type, 
                     const out = try outputBytes(CF, self.cost_fn, node);
                     const scratch = try scratchBytes(CF, self.cost_fn, node);
                     if (classes[u].len > 0 and !std.mem.eql(u32, cands.items[classes[u].start].children, children.items)) same_dependencies = false;
-                    try cands.append(a, .{ .u = @intCast(u), .node_idx = @intCast(ni), .cost = cost, .output = out, .scratch = scratch, .children = children.items });
+                    const alias_arg = try inPlaceInput(CF, self.cost_fn, node);
+                    const required_alias = requiresInPlace(CF, self.cost_fn, node);
+                    if (required_alias and alias_arg == null) return error.InvalidMemoryModel;
+                    const alias = if (alias_arg) |arg| slot_to_local[self.egraph.classSlot(node.children()[arg]).?] else null;
+                    try cands.append(a, .{ .u = @intCast(u), .node_idx = @intCast(ni), .cost = cost, .output = out, .scratch = scratch, .children = children.items, .alias = alias, .alias_arg = alias_arg, .requires_alias = required_alias });
                     classes[u].len += 1;
                     for (children.items, 0..) |ch, ci| {
                         try edges.append(a, .{ @intCast(u), ch });
@@ -558,9 +623,12 @@ pub fn PeakMemoryDagExtractor(comptime Language: type, comptime Analysis: type, 
             const schedule = try self.allocator.alloc(Id, dag.nodes.items.len);
             errdefer self.allocator.free(schedule);
             for (schedule, 0..) |*s, i| s.* = Id.fromIndex(i);
-            const verified = try verifyPeakSchedule(Language, CF, self.allocator, self.cost_fn, &dag, schedule);
+            const aliases = try self.allocator.alloc(?u32, dag.nodes.items.len);
+            errdefer self.allocator.free(aliases);
+            for (engine.best_steps, 0..) |step, i| aliases[i] = if (step.aliased) cands.items[step.cand].alias_arg else null;
+            const verified = try verifyPeakScheduleWithAliases(Language, CF, self.allocator, self.cost_fn, &dag, schedule, aliases);
             if (verified != engine.best_peak or verified > self.config.memory_budget) return error.InvalidMemoryModel;
-            return .{ .dag = dag, .schedule = schedule, .cost = engine.best_cost, .peak_bytes = verified, .treewidth = ordering.treewidth, .search_states = engine.states, .choice_branches = engine.branches, .max_live_frontier = engine.frontier, .is_exact = !engine.limited };
+            return .{ .dag = dag, .schedule = schedule, .alias_inputs = aliases, .cost = engine.best_cost, .peak_bytes = verified, .treewidth = ordering.treewidth, .search_states = engine.states, .choice_branches = engine.branches, .max_live_frontier = engine.frontier, .is_exact = !engine.limited };
         }
     };
 }

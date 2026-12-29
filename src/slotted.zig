@@ -470,7 +470,32 @@ pub const SlottedEGraph = struct {
     /// Live-node count, maintained at mutation commits and snapshot restore.
     /// Node-limit checks in saturation must not scan every class for every match.
     total_nodes: usize = 0,
+    total_classes: usize = 0,
+    total_symmetry_elements: usize = 0,
     rebuild_classes_touched: usize = 0,
+    /// Bounded mutation/repair event log for persistent semi-naive match trackers.
+    /// Entries are canonicalized when consumed; lagging trackers safely fall back.
+    change_events: std.ArrayList(Id) = .empty,
+    change_start: u64 = 0,
+    change_overflow: bool = false,
+
+    fn reserveChange(self: *SlottedEGraph) Allocator.Error!void {
+        try self.change_events.ensureUnusedCapacity(self.allocator, 1);
+    }
+    fn noteChanged(self: *SlottedEGraph, id: Id) void {
+        const limit = @max(@as(usize, 1024), self.classes.items.len *| 4);
+        if (self.change_events.items.len >= limit) {
+            const drop = self.change_events.items.len / 2;
+            std.mem.copyForwards(Id, self.change_events.items, self.change_events.items[drop..]);
+            self.change_events.shrinkRetainingCapacity(self.change_events.items.len - drop);
+            self.change_start +|= @intCast(drop);
+        }
+        if (self.change_start == std.math.maxInt(u64) or self.change_events.items.len >= std.math.maxInt(u64) - self.change_start) self.change_overflow = true;
+        self.change_events.appendAssumeCapacity(id);
+    }
+    pub fn canonicalClassId(self: *const SlottedEGraph, id: Id) Id {
+        return if (id.index() < self.uf.items.len) self.findRootId(id) else Id.invalid;
+    }
 
     pub fn init(allocator: Allocator) SlottedEGraph {
         return .{ .allocator = allocator };
@@ -486,8 +511,14 @@ pub const SlottedEGraph = struct {
         self.hashcons.clearRetainingCapacity();
 
         var total: usize = 0;
+        self.total_classes = 0;
+        self.total_symmetry_elements = 0;
         for (self.classes.items) |c| {
-            if (c.alive) total += c.nodes.items.len;
+            if (c.alive) {
+                total += c.nodes.items.len;
+                self.total_classes += 1;
+                self.total_symmetry_elements += c.group.elements.items.len;
+            }
         }
         self.total_nodes = total;
         if (total > 0) {
@@ -513,6 +544,9 @@ pub const SlottedEGraph = struct {
         }
         self.dirty_worklist.clearRetainingCapacity();
         self.dirty_mark.clearRetainingCapacity();
+        self.change_start +|= @as(u64, @intCast(self.change_events.items.len)) +| 1;
+        self.change_events.clearRetainingCapacity();
+        if (self.change_start == std.math.maxInt(u64)) self.change_overflow = true;
     }
 
     fn markDirty(self: *SlottedEGraph, cid: Id) Allocator.Error!void {
@@ -560,9 +594,12 @@ pub const SlottedEGraph = struct {
         if (!try group.addGenerator(self.allocator, perm)) return false;
         try self.markDirty(cid);
         for (cls.parents.items) |pid| try self.markDirty(self.findRootId(pid));
+        try self.reserveChange();
+        self.total_symmetry_elements = self.total_symmetry_elements - cls.group.elements.items.len + group.elements.items.len;
         cls.group.deinit(self.allocator);
         cls.group = group;
         group = .{};
+        self.noteChanged(cid);
         self.dirty = true;
         return true;
     }
@@ -604,6 +641,7 @@ pub const SlottedEGraph = struct {
 
         self.dirty_worklist.deinit(self.allocator);
         self.dirty_mark.deinit(self.allocator);
+        self.change_events.deinit(self.allocator);
     }
 
     fn reserveSlot(self: *SlottedEGraph, slot: Slot) void {
@@ -620,11 +658,11 @@ pub const SlottedEGraph = struct {
     }
 
     pub fn liveClassCount(self: *const SlottedEGraph) usize {
-        var n: usize = 0;
-        for (self.classes.items) |c| {
-            if (c.alive) n += 1;
-        }
-        return n;
+        return self.total_classes;
+    }
+
+    pub fn symmetryElementCount(self: *const SlottedEGraph) usize {
+        return self.total_symmetry_elements;
     }
 
     pub fn nodeCount(self: *const SlottedEGraph) usize {
@@ -837,6 +875,7 @@ pub const SlottedEGraph = struct {
         }
         try self.uf.ensureUnusedCapacity(self.allocator, 1);
         try self.classes.ensureUnusedCapacity(self.allocator, 1);
+        try self.reserveChange();
         try self.hashcons.put(self.allocator, shape_for_hc, new_id);
         shape_for_hc = .{ .op = 0 };
 
@@ -844,6 +883,9 @@ pub const SlottedEGraph = struct {
         self.uf.appendAssumeCapacity(.{ .parent = new_id });
         self.classes.appendAssumeCapacity(cls);
         self.total_nodes += 1;
+        self.total_classes += 1;
+        self.total_symmetry_elements += cls.group.elements.items.len;
+        self.noteChanged(new_id);
         cls = .{ .id = new_id, .alive = false };
         for (self.classes.items[new_id.index()].nodes.items[0].children) |ch| {
             const parent_list = &self.classes.items[self.findRootId(ch.id).index()].parents;
@@ -964,6 +1006,7 @@ pub const SlottedEGraph = struct {
         try self.markDirty(keep.id);
         for (keep_cls.parents.items) |pid| try self.markDirty(self.findRootId(pid));
         for (drop_cls.parents.items) |pid| try self.markDirty(self.findRootId(pid));
+        try self.change_events.ensureUnusedCapacity(self.allocator, 2);
 
         // Infallible commit. Evicting these keys now would make later matches in
         // the same batch recreate equivalent nodes in a different slot frame,
@@ -990,7 +1033,10 @@ pub const SlottedEGraph = struct {
         }
         keep_cls.nodes.appendSliceAssumeCapacity(migrated.items);
         migrated.clearRetainingCapacity();
+        self.total_classes -= 1;
+        self.total_symmetry_elements -= drop_cls.group.elements.items.len;
         if (merged_group) |group| {
+            self.total_symmetry_elements = self.total_symmetry_elements - keep_cls.group.elements.items.len + group.elements.items.len;
             keep_cls.group.deinit(self.allocator);
             keep_cls.group = group;
             merged_group = null;
@@ -999,6 +1045,8 @@ pub const SlottedEGraph = struct {
         self.uf.items[drop.id.index()] = .{ .parent = keep.id, .perm = keep_to_drop };
         keep_to_drop = .empty;
         drop_cls.deinit(self.allocator);
+        self.noteChanged(keep.id);
+        self.noteChanged(drop.id);
         self.dirty = true;
         return true;
     }
@@ -1087,6 +1135,7 @@ pub const SlottedEGraph = struct {
                 const cls = &self.classes.items[cid.index()];
                 if (!cls.alive) continue;
                 self.rebuild_classes_touched += 1;
+                try self.reserveChange();
 
                 var new_nodes: std.ArrayList(CanonNode) = .empty;
                 errdefer {
@@ -1155,11 +1204,14 @@ pub const SlottedEGraph = struct {
                 }
 
                 if (new_nodes.items.len != cls.nodes.items.len) class_changed = true;
+                // Symmetry discovery can consume the earlier reserved event slot.
+                try self.reserveChange();
                 self.total_nodes = self.total_nodes - cls.nodes.items.len + new_nodes.items.len;
                 for (cls.nodes.items) |*n| n.deinit(self.allocator);
                 cls.nodes.deinit(self.allocator);
                 cls.nodes = new_nodes;
                 new_nodes = .empty;
+                self.noteChanged(cid);
                 // A changed canonical child shape/slot map can affect grandparents even
                 // when this class did not itself merge. Propagate through the parent cone.
                 if (class_changed) {
@@ -1664,11 +1716,86 @@ pub const SlottedRewrite = struct {
     };
 };
 
+/// Borrowed, deterministic changed-class plan. An uninitialized/lagging tracker
+/// requests a full search; otherwise only changed classes and their parent cone.
+pub const SlottedDeltaPlan = struct {
+    classes: []const Id = &.{},
+    full_scan: bool = false,
+    events_read: usize = 0,
+};
+pub const SlottedDeltaTracker = struct {
+    allocator: Allocator,
+    cursor: u64 = 0,
+    initialized: bool = false,
+    graph: ?*const SlottedEGraph = null,
+    marks: std.ArrayList(u32) = .empty,
+    generation: u32 = 0,
+    classes: std.ArrayList(Id) = .empty,
+    pub fn init(allocator: Allocator) SlottedDeltaTracker {
+        return .{ .allocator = allocator };
+    }
+    pub fn deinit(self: *SlottedDeltaTracker) void {
+        self.marks.deinit(self.allocator);
+        self.classes.deinit(self.allocator);
+    }
+    pub fn reset(self: *SlottedDeltaTracker) void {
+        self.initialized = false;
+        self.graph = null;
+    }
+    fn include(self: *SlottedDeltaTracker, sg: *const SlottedEGraph, raw: Id) Allocator.Error!void {
+        if (raw.index() >= sg.uf.items.len) return;
+        const id = sg.findRootId(raw);
+        if (!sg.classes.items[id.index()].alive or self.marks.items[id.index()] == self.generation) return;
+        try self.classes.append(self.allocator, id);
+        self.marks.items[id.index()] = self.generation;
+    }
+    pub fn sync(self: *SlottedDeltaTracker, sg: *const SlottedEGraph) Allocator.Error!SlottedDeltaPlan {
+        const end = sg.change_start +| @as(u64, @intCast(sg.change_events.items.len));
+        self.classes.clearRetainingCapacity();
+        if (!self.initialized or self.graph != sg or self.cursor < sg.change_start or self.cursor > end or sg.change_overflow) {
+            self.initialized = true;
+            self.graph = sg;
+            self.cursor = end;
+            return .{ .full_scan = true };
+        }
+        const offset: usize = @intCast(self.cursor - sg.change_start);
+        const events = sg.change_events.items[offset..];
+        if (events.len == 0) return .{};
+        const old = self.marks.items.len;
+        if (old < sg.classes.items.len) {
+            try self.marks.resize(self.allocator, sg.classes.items.len);
+            @memset(self.marks.items[old..], 0);
+        }
+        if (self.generation == std.math.maxInt(u32)) {
+            @memset(self.marks.items, 0);
+            self.generation = 0;
+        }
+        self.generation += 1;
+        for (events) |id| try self.include(sg, id);
+        var index: usize = 0;
+        // Matchers can inspect nested class nodes without changing an outer node's
+        // canonical shape. Include the whole upward semantic cone, not just repair.
+        while (index < self.classes.items.len) : (index += 1) {
+            const id = self.classes.items[index];
+            for (sg.classes.items[id.index()].parents.items) |parent| try self.include(sg, parent);
+        }
+        std.mem.sort(Id, self.classes.items, {}, struct {
+            fn less(_: void, a: Id, b: Id) bool {
+                return a.index() < b.index();
+            }
+        }.less);
+        self.cursor = end;
+        return .{ .classes = self.classes.items, .events_read = events.len };
+    }
+};
+
 pub const SlottedRunnerConfig = struct {
     iter_limit: usize = 30,
     node_limit: usize = 50_000,
     /// Number of worker threads for read-only parallel match search (`1` = serial, `0` = auto).
     num_threads: usize = 1,
+    /// Search only changed alpha-equivalent classes and their upward cone.
+    semi_naive: bool = true,
 };
 
 pub const SlottedRunReport = struct {
@@ -1678,6 +1805,8 @@ pub const SlottedRunReport = struct {
     live_classes: usize = 0,
     total_nodes: usize = 0,
     saturated: bool = false,
+    searched_classes: usize = 0,
+    delta_events: usize = 0,
 };
 
 const SlottedMatch = struct {
@@ -1718,6 +1847,21 @@ pub const SlottedRunner = struct {
         rules: []const SlottedRewrite,
         external_pool: ?*ParallelPool,
     ) Allocator.Error!SlottedRunReport {
+        var tracker = SlottedDeltaTracker.init(sg.allocator);
+        defer tracker.deinit();
+        return self.runIncrementalWithPool(sg, rules, external_pool, &tracker);
+    }
+
+    /// Reuses a caller-owned semi-naive cursor across saturation calls. Any error
+    /// resets it so a retry cannot silently skip unapplied matches.
+    pub fn runIncrementalWithPool(
+        self: SlottedRunner,
+        sg: *SlottedEGraph,
+        rules: []const SlottedRewrite,
+        external_pool: ?*ParallelPool,
+        tracker: *SlottedDeltaTracker,
+    ) Allocator.Error!SlottedRunReport {
+        errdefer tracker.reset();
         const allocator = sg.allocator;
         _ = try sg.rebuild();
 
@@ -1746,7 +1890,11 @@ pub const SlottedRunner = struct {
         while (iter < self.config.iter_limit) : (iter += 1) {
             if (sg.nodeCount() >= self.config.node_limit) break;
 
-            const n_classes = sg.classes.items.len;
+            const plan = if (self.config.semi_naive) try tracker.sync(sg) else SlottedDeltaPlan{ .full_scan = true };
+            const selected: ?[]const Id = if (plan.full_scan) null else plan.classes;
+            const n_classes = if (selected) |ids| ids.len else sg.classes.items.len;
+            report.searched_classes += n_classes;
+            report.delta_events += plan.events_read;
             for (shard_lists) |*sl| sl.clearRetainingCapacity();
             @memset(shard_errs, null);
 
@@ -1760,6 +1908,7 @@ pub const SlottedRunner = struct {
                     allocator: Allocator,
                     sg: *const SlottedEGraph,
                     rules: []const SlottedRewrite,
+                    selected: ?[]const Id,
                     n_classes: usize,
                     chunk: usize,
                     shard_lists: []std.ArrayList(SlottedMatch),
@@ -1776,6 +1925,7 @@ pub const SlottedRunner = struct {
                             ctx.rules,
                             start,
                             end,
+                            ctx.selected,
                             &ctx.shard_lists[shard_idx],
                         ) catch |e| {
                             ctx.shard_errs[shard_idx] = e;
@@ -1786,6 +1936,7 @@ pub const SlottedRunner = struct {
                     .allocator = allocator,
                     .sg = sg,
                     .rules = rules,
+                    .selected = selected,
                     .n_classes = n_classes,
                     .chunk = chunk,
                     .shard_lists = shard_lists,
@@ -1796,7 +1947,7 @@ pub const SlottedRunner = struct {
                     if (opt_e) |e| return e;
                 }
             } else {
-                try searchClassRange(allocator, sg, rules, 0, n_classes, &shard_lists[0]);
+                try searchClassRange(allocator, sg, rules, 0, n_classes, selected, &shard_lists[0]);
             }
 
             // Phase 2: Deterministic canonical apply across shards in ascending class order!
@@ -1804,7 +1955,7 @@ pub const SlottedRunner = struct {
             var iter_merges: usize = 0;
             const classes_before = sg.liveClassCount();
             const nodes_before = sg.nodeCount();
-            const sym_before = sg.stats().total_symmetry_elements;
+            const sym_before = sg.symmetryElementCount();
 
             for (shard_lists) |*sl| {
                 for (sl.items) |m| {
@@ -1823,7 +1974,7 @@ pub const SlottedRunner = struct {
 
             const classes_after = sg.liveClassCount();
             const nodes_after = sg.nodeCount();
-            const sym_after = sg.stats().total_symmetry_elements;
+            const sym_after = sg.symmetryElementCount();
             if (iter_merges == 0 and classes_after == classes_before and nodes_after == nodes_before and sym_after == sym_before) {
                 report.saturated = true;
                 break;
@@ -1841,9 +1992,11 @@ pub const SlottedRunner = struct {
         rules: []const SlottedRewrite,
         start_c: usize,
         end_c: usize,
+        selected: ?[]const Id,
         out: *std.ArrayList(SlottedMatch),
     ) Allocator.Error!void {
-        for (start_c..end_c) |cid_idx| {
+        for (start_c..end_c) |position| {
+            const cid_idx = if (selected) |ids| ids[position].index() else position;
             const cls = &sg.classes.items[cid_idx];
             if (!cls.alive) continue;
             const cid = Id.fromIndex(cid_idx);

@@ -267,3 +267,79 @@ for repetition in range(3):
 ```
 
 Retained artifacts: `/tmp/egraph-g14-final-{debug,safe,build-safe,bench,bench-vs}.log`, `/tmp/egraph-g14-{paired,closure-paired}.log`, and `/tmp/egraph-g14-swap-regression/{old-clique,guard-only-rollback}.log`. No Git commit/push or sibling-repository edits were performed.
+
+---
+
+## G15: Per-Tuple DRed, In-Place and Concurrent Stream Scheduling, and Guided/Slotted Integration
+
+G15 adds opt-in per-tuple Delete-and-Rederive (`src/relational_dred.zig`), destructive in-place buffer aliasing (`src/optimal_extract.zig`), exact `k`-stream concurrent peak-memory scheduling (`src/stream_extract.zig`), live-analysis guided plugins (`src/guided.zig`), persistent slotted delta cursors (`src/slotted.zig`), composable slotted-to-relational projection (`src/slotted_relational.zig`), and C99 peak-memory/stream ABI (`egraph_extract_peak_memory` in `src/c_abi.zig` / `include/egraph.h`). Zero external dependencies are used; all existing G1–G14 APIs and consumer signatures remain compatible.
+
+### 1. Per-Tuple Support-Counted DRed and Honest Rust `egglog 3.0.0` Comparison
+
+`Database.beginDRedMaintenance(rules, config)` tracks ground tuples, indexed derivations, support counts, incoming/outgoing positive dependencies, and negative blocker watchers across stratified Datalog rules and functional `min`/`max` tables. Recursive cyclic supports are fully overdeleted before grounded alternatives are locally rederived; subsumed `min`/`max` candidates retain their proofs so retracting a winner promotes the next exact candidate without resetting tables. Depth/provenance limits (`max_tuples`, `max_derivations`, `max_events`) never claim saturation when exceeded.
+
+The scale fixture consists of `18` components (`10,098` facts) and `179` components (`100,419` facts) of 32-deep transitive chains, each with a local shortcut edge `29 -> 31`. Retracting `30 -> 31` in 2 components overdeletes `126` tuples, locally rederives `120` via the shortcut, checks `612` derivations, and removes the exact `4` ungrounded paths (`9,500` and `94,508` active paths remaining; `0` table resets, identical table `layout_version`, verified cell-by-cell against exact analytical truth and fresh oracles).
+
+Three paired back-to-back trials (`/tmp/egraph-g15-paired-dred.log`, Linux `wait4` per-child RSS) comparing `bench/g15.zig --dred-only` against isolated Rust `egglog 3.0.0 --release` (`bench/egglog_g15.rs --both`, unmodified checkout `04249aea16fe81575301e8e8efa48d879d757d1d`, `rustc 1.99.0`):
+
+| Scale / exact post-retraction paths | Zig G15 `DRed` (exact) | Zig G14 reset (exact) | Zig fresh `runRules` (exact) | Rust `egglog 3.0.0` exact fresh (parse/init excluded) | Rust `delete+run` (NON-equivalent) |
+| --- | ---: | ---: | ---: | ---: | --- |
+| **10,098 facts** (`9,500` paths) | **109.7–171.1 µs** | 1.104–1.167 ms (**6.8×–10.1×**) | 1.140–1.162 ms | **8.347–8.412 ms** (**48.8×–76.1×**) | 0.051–0.053 ms (**9,504 stale paths** — excluded) |
+| **100,419 facts** (`94,508` paths) | **211.9–217.1 µs** (full suite: 211.6–235.6 µs) | 13.668–13.779 ms (**63.0×–65.0×**) | 14.533–14.618 ms (**67.2×–69.0×**) | **77.043–77.588 ms** (**357×–366×**) | 0.055–0.056 ms (**94,512 stale paths** — excluded) |
+
+**Honest Memory & Initialization Tradeoff:** Retaining the full provenance index for `100,419` facts inside the 3-way Zig `--dred-only` harness brings child Peak RSS to **`145,332–145,336 KiB`** (~141.9 MiB) and 3-run total harness wall time to `991.8–1017.0 ms` (including DRed initial provenance construction + G14 + fresh), compared to **`20,348 KiB`** and `370.2–372.6 ms` for Rust `egglog`'s stateless fresh recomputation. `DRedMaintenance` is deliberately opt-in: use it when amortizing many partial retractions/updates over a persistent graph, and keep G14's low-RSS `Database.beginMaintenance` (~10.6 MiB on G14's closure process) or stateless `runRules` for one-shot or memory-constrained runs.
+
+### 2. In-Place Buffer Aliasing & Exact `k`-Stream Concurrent Peak-Memory Scheduling
+
+- **In-Place Aliasing (`src/optimal_extract.zig`):** Optional `CF.aliasInput(node)` and `CF.requiresAlias(node)` permit overwriting a dead, equal-sized, non-root last-use input buffer. `verifyPeakScheduleWithAliases` independently rejects live-consumer, retained-root, or mismatched-size aliases.
+- **Exact `k`-Stream Scheduling (`src/stream_extract.zig`):** `extractConcurrentPeakMemoryOptimal` solves joint kernel selection and non-preemptive `1..8`-stream event-frontier scheduling under a hard live-buffer budget, returning a verified `(makespan, peak_bytes, cost)` Pareto frontier. Deliberate idling is explicitly searched (tested against an exhaustive small-DAG oracle where non-delay scheduling is suboptimal). Every reported Pareto point is independently audited by `verifyStreamSchedule`. Note that schedule times are compiler solve times over abstract latency units, not GPU kernel timings.
+
+Measured ReleaseFast (`bench-vs` + standalone `--peak-only`):
+
+| Fixture (227 KiB hard ceiling, except 6-stage 256 KiB) | Solve time | Verified makespan / peak | Exact / notes |
+| --- | ---: | --- | --- |
+| **64L Fork/Join (1 stream, 1 CPU)** | **5.255–5.351 ms** | `1984` / `224 KiB` | `exact=true, states=893` |
+| **64L Fork/Join (2 streams, 1 CPU, in-place)** | **4.232–4.328 ms** | `1344` / `192 KiB` | `exact=true, states=577` (**1.48× lower makespan**) |
+| **64L Fork/Join (2 streams, no in-place)** | **4.077–4.229 ms** | `1536` / `224 KiB` | `exact=true`; in-place saves `192` cycles (`12.5%`) |
+| **128L Fork/Join (1 stream, 1 CPU)** | **19.394–19.950 ms** | `3968` / `224 KiB` | `exact=true, states=1789` |
+| **128L Fork/Join (2 streams, 1 CPU, in-place)** | **15.746–16.221 ms** | `2688` / `192 KiB` | `exact=true, states=1153` (**1.48× lower makespan**) |
+| **128L Fork/Join (2 streams, no in-place)** | **15.229–15.586 ms** | `3072` / `224 KiB` | `exact=true`; in-place saves `384` cycles (`12.5%`) |
+| **Multi-Topology 6-Stage (64 DAGs, 1T / 4T / 8T CPU)** | **0.291–0.294 / 0.160–0.161 / 0.125–0.135 ms** | `156` / `<=256 KiB` | **`1.81×–1.84×` @ 4T, `2.19×–2.32×` @ 8T**, bit-exact `states=442` |
+
+**Honest Parallel-Scaling Note:** On `same_deps == true` linear chains (64L/128L Fork/Join), splitting early kernel choices across `ParallelPool` workers duplicates downstream Pareto exploration across workers without cross-worker dominance sharing (4T: `4.54–5.74 ms` / `16.17–18.98 ms`; 8T: `4.96–8.58 ms` / `16.85–27.22 ms`), so single-threaded frontier DP is faster there. On `same_deps == false` graphs with multiple structural fusion topologies (64 DAGs), workers evaluate independent topologies with zero redundant work and achieve **`2.19×–2.32×`** deterministic scaling at 8T.
+
+### 3. Live-Analysis Guidance, Persistent Slotted Delta, Relational Bridge & C99 ABI
+
+- **Persistent Slotted `DeltaPlan` (`src/slotted.zig`):** `SlottedDeltaTracker` + `SlottedRunner.runIncrementalWithPool` match only newly added/merged slotted classes across batches over 10,000 unrelated terms in **`6.6–9.2 µs` vs `137.4–163.0 µs`** full scan (**`14.9×–24.6×`**), searching `32` classes across 10 batches with exact node/class parity.
+- **Live-Analysis Guided Domain Pruning (`src/guided.zig`):** `DomainCostModel` prunes `448` infeasible matches across 256 shape-bounded terms *before* RHS instantiation (**`326.9 µs` vs `368.0 µs`**, `544` vs `768` nodes).
+- **Composable `SlottedRelationalView` (`src/slotted_relational.zig`):** Owner-local incremental projection into `Database` / `DRedMaintenance`, independently retiring merged slotted owners and verified under exhaustive OOM.
+- **C99 Peak-Memory / Stream ABI (`egraph_extract_peak_memory`):** Strict live `cc -std=c99 -O2 -Wall -Wextra -Werror` linking against `libegraph.so` prints **`C99_G15_PEAK_STREAM_OK`** (alongside `C99_G14_NATIVE_OK`), verifying 1-stream in-place, 2-stream concurrent, `EGRAPH_ERR_INFEASIBLE_BUDGET`, `EGRAPH_ERR_SEARCH_LIMIT`, and `EGRAPH_ERR_INVALID_ARGS`, plus exhaustive OOM in `src/tests_g15.zig`.
+
+### 4. Final G15 Validation & Reproducible Commands
+
+- **Debug test suite:** **121/121** passed (30s, MaxRSS 130 MiB; compile 38s, MaxRSS 2 GiB), including exhaustive `checkAllAllocationFailures` OOM over every G15 module.
+- **ReleaseSafe test suite:** **121/121** passed (6s, MaxRSS 336 MiB; compile 5m, MaxRSS 5 GiB).
+- **ReleaseSafe build:** 8/8 steps (`zig-out/bin/egraph`, `libegraph.a`, `libegraph.so`, `include/egraph.h`).
+- **Strict C99 dynamic link:** `bench/c99_g14.c` -> `C99_G14_NATIVE_OK`; `bench/c99_g15.c` -> `C99_G15_PEAK_STREAM_OK`.
+- **CLI checks:** 5/5 `bench/dsl/*.eg` scripts pass; missing load/save `SnapshotIoError` and `UnknownCommand` exit 1 with zero allocator diagnostics.
+- **Zero core regressions:** `bench` M1 `90.9 ns/node`, `bench-vs` M1 `92.4–94.2 ns/node`, W1 `0.940–0.955 ms`, G10a 128-Einsum `6.761–6.937 ms` (1792 nodes, 896 classes), G13a Guided `0.034 ms` (32 vs 202 nodes, cost 3), G14a 64L @ 227 KiB `0.913–0.950 ms`.
+
+```bash
+cd /home/passchaos/project-z/egraph
+ZIG=/nav_env/tmp/opencode/zig-aarch64-linux-0.16.0/zig
+"$ZIG" fmt --check src/ bench/ build.zig build.zig.zon
+git diff --check
+"$ZIG" build test --summary all
+"$ZIG" build test -Doptimize=ReleaseSafe --summary all
+"$ZIG" build -Doptimize=ReleaseSafe --summary all
+cc -std=c99 -O2 -Wall -Wextra -Werror -Izig-out/include bench/c99_g14.c -Lzig-out/lib -Wl,-rpath,"$PWD/zig-out/lib" -legraph -o /tmp/c99_g14_smoke && /tmp/c99_g14_smoke
+cc -std=c99 -O2 -Wall -Wextra -Werror -Izig-out/include bench/c99_g15.c -Lzig-out/lib -Wl,-rpath,"$PWD/zig-out/lib" -legraph -o /tmp/c99_g15_smoke && /tmp/c99_g15_smoke
+"$ZIG" build bench -Doptimize=ReleaseFast
+"$ZIG" build bench-vs -Doptimize=ReleaseFast
+# Paired G15 DRed vs Rust egglog 3.0.0 (--release, unmodified ~/Work/egglog):
+"$ZIG" build-exe -O ReleaseFast --dep egraph -Mroot=bench/g15.zig -Megraph=src/root.zig -femit-bin=/tmp/egraph-g15-ba4c
+/tmp/egraph-g15-ba4c --dred-only
+cp bench/egglog_g15.rs /tmp/egraph-g14-rust-ba4c/src/main.rs
+CARGO_HOME=/nav_env/.cargo /nav_env/.cargo/bin/cargo build --release --offline --manifest-path /tmp/egraph-g14-rust-ba4c/Cargo.toml
+/tmp/egraph-g14-rust-ba4c/target/release/egraph-g14-egglog-bench --both
+```

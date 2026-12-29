@@ -23,6 +23,9 @@ const pattern_mod = @import("pattern.zig");
 const runner_mod = @import("runner.zig");
 const schedule_mod = @import("schedule.zig");
 const slotted_mod = @import("slotted.zig");
+const optimal_mod = @import("optimal_extract.zig");
+const stream_mod = @import("stream_extract.zig");
+const parallel_mod = @import("parallel.zig");
 
 pub const EGRAPH_INVALID_ID: u32 = std.math.maxInt(u32);
 pub const EGRAPH_OK: c_int = 0;
@@ -32,6 +35,7 @@ pub const EGRAPH_ERR_INFEASIBLE_BUDGET: c_int = -3;
 pub const EGRAPH_ERR_TREEWIDTH_EXCEEDED: c_int = -4;
 pub const EGRAPH_ERR_INVALID_SNAPSHOT: c_int = -5;
 pub const EGRAPH_ERR_OUT_OF_MEMORY: c_int = -6;
+pub const EGRAPH_ERR_SEARCH_LIMIT: c_int = -7;
 
 pub const EGraphNode = extern struct {
     op: u16,
@@ -925,4 +929,279 @@ pub export fn egraph_slotted_load_snapshot(bytes: ?[*]const u8, len: usize, out_
     out.* = null;
     out.* = loadSlottedWithAllocator(defaultAllocator(), input[0..len]) catch |err| return if (err == error.OutOfMemory) EGRAPH_ERR_OUT_OF_MEMORY else EGRAPH_ERR_INVALID_SNAPSHOT;
     return EGRAPH_OK;
+}
+
+pub const EGraphPeakMemoryConfig = extern struct {
+    memory_budget: u64 = std.math.maxInt(u64),
+    num_streams: usize = 1,
+    max_vertices: usize = 4096,
+    max_states: usize = 200_000,
+    max_choice_branches: usize = 100_000,
+    allow_in_place: c_int = 1,
+    num_threads: usize = 1,
+};
+
+pub const EGraphPeakMemoryResult = extern struct {
+    nodes: ?[*]EGraphNode = null,
+    num_nodes: usize = 0,
+    roots: ?[*]u32 = null,
+    num_roots: usize = 0,
+    schedule: ?[*]u32 = null,
+    starts: ?[*]f64 = null,
+    finishes: ?[*]f64 = null,
+    streams: ?[*]u8 = null,
+    alias_inputs: ?[*]i32 = null,
+    total_cost: f64 = 0.0,
+    makespan: f64 = 0.0,
+    peak_bytes: u64 = 0,
+    treewidth: usize = 0,
+    search_states: usize = 0,
+    is_exact: c_int = 0,
+};
+
+const PeakTableCost = struct {
+    pub const Cost = f64;
+    costs: []const f64,
+    outputs: []const u64,
+    scratches: []const u64,
+    aliases: []const i32,
+    pub fn nodeCost(self: *const @This(), node: *const DynNode) f64 {
+        const idx: usize = node.op;
+        return if (idx < self.costs.len) self.costs[idx] else 1.0;
+    }
+    pub fn outputBytes(self: *const @This(), node: *const DynNode) u64 {
+        const idx: usize = node.op;
+        return if (idx < self.outputs.len) self.outputs[idx] else 0;
+    }
+    pub fn scratchBytes(self: *const @This(), node: *const DynNode) u64 {
+        const idx: usize = node.op;
+        return if (idx < self.scratches.len) self.scratches[idx] else 0;
+    }
+    pub fn aliasInput(self: *const @This(), node: *const DynNode) ?u32 {
+        const idx: usize = node.op;
+        if (idx >= self.aliases.len) return null;
+        const raw = self.aliases[idx];
+        return if (raw >= 0) @intCast(raw) else null;
+    }
+};
+
+pub fn freePeakMemoryResultWithAllocator(allocator: Allocator, result: *EGraphPeakMemoryResult) void {
+    if (result.nodes) |p| if (result.num_nodes > 0) allocator.free(p[0..result.num_nodes]);
+    if (result.roots) |p| if (result.num_roots > 0) allocator.free(p[0..result.num_roots]);
+    if (result.schedule) |p| if (result.num_nodes > 0) allocator.free(p[0..result.num_nodes]);
+    if (result.starts) |p| if (result.num_nodes > 0) allocator.free(p[0..result.num_nodes]);
+    if (result.finishes) |p| if (result.num_nodes > 0) allocator.free(p[0..result.num_nodes]);
+    if (result.streams) |p| if (result.num_nodes > 0) allocator.free(p[0..result.num_nodes]);
+    if (result.alias_inputs) |p| if (result.num_nodes > 0) allocator.free(p[0..result.num_nodes]);
+    result.* = .{};
+}
+
+pub fn extractPeakMemoryWithAllocator(
+    allocator: Allocator,
+    h: *const EGraphHandle,
+    roots: []const u32,
+    op_costs: []const f64,
+    op_output_bytes: []const u64,
+    op_scratch_bytes: []const u64,
+    op_alias_inputs: []const i32,
+    config: EGraphPeakMemoryConfig,
+) !EGraphPeakMemoryResult {
+    if (roots.len == 0 or config.num_streams == 0 or config.num_streams > 8 or config.max_vertices == 0) return error.InvalidArgs;
+    for (op_costs) |c| if (!std.math.isFinite(c) or c < 0.0) return error.InvalidArgs;
+    for (op_alias_inputs) |a| if (a < -1 or a > 3) return error.InvalidArgs;
+    for (roots) |r| if (r >= h.egraph.slab_len) return error.InvalidArgs;
+
+    const id_roots = try allocator.alloc(Id, roots.len);
+    defer allocator.free(id_roots);
+    for (roots, 0..) |r, i| id_roots[i] = @enumFromInt(r);
+
+    const cf = PeakTableCost{
+        .costs = op_costs,
+        .outputs = op_output_bytes,
+        .scratches = op_scratch_bytes,
+        .aliases = op_alias_inputs,
+    };
+
+    if (config.num_streams == 1) {
+        var res = try optimal_mod.extractPeakMemoryOptimal(
+            DynNode,
+            NoAnalysis,
+            PeakTableCost,
+            allocator,
+            &h.egraph,
+            &cf,
+            id_roots,
+            .{
+                .memory_budget = config.memory_budget,
+                .max_vertices = config.max_vertices,
+                .max_states = config.max_states,
+                .max_choice_branches = config.max_choice_branches,
+                .allow_in_place = config.allow_in_place != 0,
+            },
+        );
+        defer res.deinit(allocator);
+
+        const n = res.dag.nodes.items.len;
+        const packed_dag = try packDagNodesAndRoots(allocator, &res.dag);
+        errdefer {
+            if (packed_dag.nodes) |p| if (packed_dag.num_nodes > 0) allocator.free(p[0..packed_dag.num_nodes]);
+            if (packed_dag.roots) |p| if (packed_dag.num_roots > 0) allocator.free(p[0..packed_dag.num_roots]);
+        }
+        const schedule = try allocator.alloc(u32, n);
+        errdefer allocator.free(schedule);
+        const starts = try allocator.alloc(f64, n);
+        errdefer allocator.free(starts);
+        const finishes = try allocator.alloc(f64, n);
+        errdefer allocator.free(finishes);
+        const streams = try allocator.alloc(u8, n);
+        errdefer allocator.free(streams);
+        const alias_inputs = try allocator.alloc(i32, n);
+        errdefer allocator.free(alias_inputs);
+
+        var t: f64 = 0.0;
+        for (res.schedule, 0..) |nid, step| {
+            const idx = nid.index();
+            schedule[step] = @intFromEnum(nid);
+            const dur = cf.nodeCost(&res.dag.nodes.items[idx]);
+            starts[idx] = t;
+            t += dur;
+            finishes[idx] = t;
+            streams[idx] = 0;
+        }
+        for (res.alias_inputs, 0..) |opt, i| alias_inputs[i] = if (opt) |v| @intCast(v) else -1;
+
+        return .{
+            .nodes = packed_dag.nodes,
+            .num_nodes = packed_dag.num_nodes,
+            .roots = packed_dag.roots,
+            .num_roots = packed_dag.num_roots,
+            .schedule = if (n > 0) schedule.ptr else null,
+            .starts = if (n > 0) starts.ptr else null,
+            .finishes = if (n > 0) finishes.ptr else null,
+            .streams = if (n > 0) streams.ptr else null,
+            .alias_inputs = if (n > 0) alias_inputs.ptr else null,
+            .total_cost = res.cost,
+            .makespan = t,
+            .peak_bytes = res.peak_bytes,
+            .treewidth = res.treewidth,
+            .search_states = res.search_states,
+            .is_exact = if (res.is_exact) 1 else 0,
+        };
+    }
+
+    var pool_opt: ?*parallel_mod.ParallelPool = null;
+    if (config.num_threads > 1) {
+        pool_opt = try parallel_mod.ParallelPool.init(allocator, config.num_threads);
+    }
+    defer if (pool_opt) |p| p.deinit();
+
+    var res = try stream_mod.extractConcurrentPeakMemoryOptimal(
+        DynNode,
+        NoAnalysis,
+        PeakTableCost,
+        allocator,
+        &h.egraph,
+        &cf,
+        id_roots,
+        .{
+            .memory_budget = config.memory_budget,
+            .num_streams = config.num_streams,
+            .max_vertices = config.max_vertices,
+            .max_states = config.max_states,
+            .max_choice_branches = config.max_choice_branches,
+            .allow_in_place = config.allow_in_place != 0,
+            .pool = pool_opt,
+        },
+    );
+    defer res.deinit(allocator);
+
+    const n = res.dag.nodes.items.len;
+    const packed_dag = try packDagNodesAndRoots(allocator, &res.dag);
+    errdefer {
+        if (packed_dag.nodes) |p| if (packed_dag.num_nodes > 0) allocator.free(p[0..packed_dag.num_nodes]);
+        if (packed_dag.roots) |p| if (packed_dag.num_roots > 0) allocator.free(p[0..packed_dag.num_roots]);
+    }
+    const schedule = try allocator.alloc(u32, n);
+    errdefer allocator.free(schedule);
+    const starts = try allocator.alloc(f64, n);
+    errdefer allocator.free(starts);
+    const finishes = try allocator.alloc(f64, n);
+    errdefer allocator.free(finishes);
+    const streams = try allocator.alloc(u8, n);
+    errdefer allocator.free(streams);
+    const alias_inputs = try allocator.alloc(i32, n);
+    errdefer allocator.free(alias_inputs);
+
+    for (res.schedule, 0..) |nid, i| schedule[i] = @intFromEnum(nid);
+    @memcpy(starts, res.starts);
+    @memcpy(finishes, res.finishes);
+    @memcpy(streams, res.streams);
+    for (res.alias_inputs, 0..) |opt, i| alias_inputs[i] = if (opt) |v| @intCast(v) else -1;
+
+    return .{
+        .nodes = packed_dag.nodes,
+        .num_nodes = packed_dag.num_nodes,
+        .roots = packed_dag.roots,
+        .num_roots = packed_dag.num_roots,
+        .schedule = if (n > 0) schedule.ptr else null,
+        .starts = if (n > 0) starts.ptr else null,
+        .finishes = if (n > 0) finishes.ptr else null,
+        .streams = if (n > 0) streams.ptr else null,
+        .alias_inputs = if (n > 0) alias_inputs.ptr else null,
+        .total_cost = res.cost,
+        .makespan = res.makespan,
+        .peak_bytes = res.peak_bytes,
+        .treewidth = res.treewidth,
+        .search_states = res.search_states,
+        .is_exact = if (res.is_exact) 1 else 0,
+    };
+}
+
+pub export fn egraph_peak_memory_config_default(out: ?*EGraphPeakMemoryConfig) callconv(.c) void {
+    if (out) |p| p.* = .{};
+}
+
+pub export fn egraph_extract_peak_memory(
+    handle: ?*const EGraphHandle,
+    roots: ?[*]const u32,
+    num_roots: usize,
+    op_costs: ?[*]const f64,
+    op_output_bytes: ?[*]const u64,
+    op_scratch_bytes: ?[*]const u64,
+    op_alias_inputs: ?[*]const i32,
+    num_ops: usize,
+    config: ?*const EGraphPeakMemoryConfig,
+    out_result: ?*EGraphPeakMemoryResult,
+) callconv(.c) c_int {
+    const h = handle orelse return EGRAPH_ERR_INVALID_ARGS;
+    const out = out_result orelse return EGRAPH_ERR_INVALID_ARGS;
+    out.* = .{};
+    if (num_roots == 0 or roots == null) return EGRAPH_ERR_INVALID_ARGS;
+    if (num_ops != 0 and (op_costs == null or op_output_bytes == null)) return EGRAPH_ERR_INVALID_ARGS;
+    const costs: []const f64 = if (op_costs) |p| p[0..num_ops] else &.{};
+    const outputs: []const u64 = if (op_output_bytes) |p| p[0..num_ops] else &.{};
+    const scratches: []const u64 = if (op_scratch_bytes) |p| p[0..num_ops] else &.{};
+    const aliases: []const i32 = if (op_alias_inputs) |p| p[0..num_ops] else &.{};
+    out.* = extractPeakMemoryWithAllocator(
+        defaultAllocator(),
+        h,
+        roots.?[0..num_roots],
+        costs,
+        outputs,
+        scratches,
+        aliases,
+        if (config) |p| p.* else .{},
+    ) catch |err| return switch (err) {
+        error.InvalidArgs, error.InvalidStreams, error.InvalidCost, error.InvalidMemoryModel, error.InvalidGraph => EGRAPH_ERR_INVALID_ARGS,
+        error.InfeasibleBudget => EGRAPH_ERR_INFEASIBLE_BUDGET,
+        error.SearchLimitExceeded => EGRAPH_ERR_SEARCH_LIMIT,
+        error.OutOfMemory => EGRAPH_ERR_OUT_OF_MEMORY,
+        else => EGRAPH_ERR_INTERNAL,
+    };
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_peak_memory_result_free(result: ?*EGraphPeakMemoryResult) callconv(.c) void {
+    const r = result orelse return;
+    freePeakMemoryResultWithAllocator(defaultAllocator(), r);
 }

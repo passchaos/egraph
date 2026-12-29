@@ -28,6 +28,7 @@ typedef uint32_t EGraphId;
 #define EGRAPH_ERR_TREEWIDTH_EXCEEDED (-4)
 #define EGRAPH_ERR_INVALID_SNAPSHOT (-5)
 #define EGRAPH_ERR_OUT_OF_MEMORY (-6)
+#define EGRAPH_ERR_SEARCH_LIMIT (-7)
 
 typedef struct EGraphNode {
     uint16_t op;
@@ -222,6 +223,53 @@ int egraph_extract_treewidth(
     uint8_t max_treewidth,
     EGraphTreewidthResult *out_result);
 void egraph_treewidth_result_free(EGraphTreewidthResult *result);
+
+/* G15 Peak-Live-Memory + In-Place Aliasing + Multi-Stream Concurrent Extraction.
+ * op_alias_inputs is optional (NULL = no in-place aliasing); when non-NULL,
+ * each entry is -1 (out-of-place) or 0..3 (destructively overwritten child index).
+ * EGRAPH_ERR_SEARCH_LIMIT indicates a state/branch cap hit without a witness and
+ * never implies budget infeasibility. */
+typedef struct EGraphPeakMemoryConfig {
+    uint64_t memory_budget;
+    size_t num_streams;         /* 1..8 (default 1) */
+    size_t max_vertices;
+    size_t max_states;          /* 0 = unlimited */
+    size_t max_choice_branches; /* 0 = unlimited */
+    int allow_in_place;         /* 0 or 1 (default 1) */
+    size_t num_threads;         /* 0/1 = single-threaded; >1 = ParallelPool workers */
+} EGraphPeakMemoryConfig;
+
+typedef struct EGraphPeakMemoryResult {
+    EGraphNode *nodes;
+    size_t num_nodes;
+    EGraphId *roots;
+    size_t num_roots;
+    EGraphId *schedule;    /* length num_nodes, topological DAG node IDs */
+    double *starts;        /* length num_nodes, start timestamp per DAG node */
+    double *finishes;      /* length num_nodes, finish timestamp per DAG node */
+    uint8_t *streams;      /* length num_nodes, assigned stream 0..(num_streams-1) */
+    int32_t *alias_inputs; /* length num_nodes, -1 or aliased child index 0..3 */
+    double total_cost;
+    double makespan;
+    uint64_t peak_bytes;
+    size_t treewidth;
+    size_t search_states;
+    int is_exact;
+} EGraphPeakMemoryResult;
+
+void egraph_peak_memory_config_default(EGraphPeakMemoryConfig *out_config);
+int egraph_extract_peak_memory(
+    const EGraphHandle *handle,
+    const EGraphId *roots,
+    size_t num_roots,
+    const double *op_costs,
+    const uint64_t *op_output_bytes,
+    const uint64_t *op_scratch_bytes, /* optional (NULL = 0 scratch) */
+    const int32_t *op_alias_inputs,   /* optional (NULL = no aliasing; -1 or 0..3) */
+    size_t num_ops,
+    const EGraphPeakMemoryConfig *config,
+    EGraphPeakMemoryResult *out_result);
+void egraph_peak_memory_result_free(EGraphPeakMemoryResult *result);
 
 /* Deterministic SHA-256 `EGRPH01`/`EGRPH02` Binary Snapshot Persistence & Verification */
 int egraph_save_snapshot(
