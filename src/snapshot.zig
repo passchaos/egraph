@@ -33,8 +33,11 @@ pub const slotted_magic_bytes: [8]u8 = "EGRPH02\x00".*;
 pub const slotted_format_version: u32 = 2;
 pub const unified_magic_bytes: [8]u8 = "EGRPH03\x00".*;
 pub const unified_format_version: u32 = 3;
+pub const delta_magic_bytes: [8]u8 = "EGRPH04\x00".*;
+pub const delta_format_version: u32 = 4;
 pub const flag_unified_has_db: u32 = 1 << 0;
 pub const flag_unified_has_egraph: u32 = 1 << 1;
+pub const flag_delta_omit_subsumed: u32 = 1 << 0;
 pub const header_size: usize = 32;
 pub const checksum_size: usize = Sha256.digest_length;
 
@@ -56,6 +59,8 @@ pub const SnapshotError = Allocator.Error || error{
     CorruptPayload,
     /// Table uses a non-serializable `.custom` function pointer merge policy.
     UnsupportedCustomMerge,
+    /// `EGRPH04` delta snapshot `base_sha256` does not match the target base `EGRPH03` snapshot.
+    BaseChecksumMismatch,
 };
 
 pub const UnifiedSnapshotHeader = struct {
@@ -501,10 +506,22 @@ pub const SlottedSnapshotHeader = struct {
     sha256: [checksum_size]u8,
 };
 
+pub const DeltaSnapshotHeader = struct {
+    version: u32,
+    flags: u32,
+    num_base_tables: u32,
+    num_new_tables: u32,
+    delta_rows_added: u32,
+    delta_mutations: u32,
+    base_sha256: [checksum_size]u8,
+    sha256: [checksum_size]u8,
+};
+
 pub const AnySnapshotHeader = union(enum) {
     egraph_v1: SnapshotHeader,
     slotted_v2: SlottedSnapshotHeader,
     unified_v3: UnifiedSnapshotHeader,
+    delta_v4: DeltaSnapshotHeader,
 };
 
 /// Zero-copy verification of an `EGRPH02` Slotted E-Graph snapshot header and
@@ -552,6 +569,9 @@ pub fn verifyAnySnapshot(bytes: []const u8) SnapshotError!AnySnapshotHeader {
     }
     if (std.mem.eql(u8, bytes[0..8], &unified_magic_bytes)) {
         return .{ .unified_v3 = try verifyDatabaseSnapshot(bytes) };
+    }
+    if (std.mem.eql(u8, bytes[0..8], &delta_magic_bytes)) {
+        return .{ .delta_v4 = try verifyDatabaseDeltaSnapshot(bytes) };
     }
     return error.InvalidMagic;
 }
@@ -1242,4 +1262,469 @@ pub fn loadUnifiedSnapshot(
     var eg = try loadSnapshotWithAnalysisAndCodec(Language, Analysis, DefaultCodec(Language), allocator, analysis_state, eg_slice);
     errdefer eg.deinit();
     return .{ .egraph = eg, .db = db };
+}
+
+// ============================================================================
+// G23 (`v1.7.0`): Subsumption-Aware Compact Persistent `EGRPH04` Delta-Snapshots
+// ============================================================================
+
+/// Options controlling `EGRPH04` binary delta-snapshot emission.
+pub const DeltaSnapshotOptions = struct {
+    /// When true, newly appended rows that are already marked subsumed are omitted
+    /// from the delta patch — shrinking build-cache patches on saturated compiler tables!
+    omit_subsumed_rows: bool = false,
+};
+
+/// Result telemetry returned by `applyDatabaseDeltaSnapshot`.
+pub const DeltaApplyStats = struct {
+    rows_added: usize = 0,
+    rows_deleted: usize = 0,
+    rows_subsumed: usize = 0,
+    val_updates: usize = 0,
+    uf_merges_applied: usize = 0,
+    new_tables_added: usize = 0,
+    subsumed_omitted_in_patch: bool = false,
+};
+
+/// Lightweight baseline metadata captured from an `EGRPH03` snapshot + live `Database`
+/// so subsequent mutations can be emitted as compact O(delta) `EGRPH04` binary patches
+/// chained via SHA-256 (`base_sha256` + trailing `delta_sha256`).
+pub const DeltaBaseMarker = struct {
+    pub const TableBase = struct {
+        num_rows: u32,
+        arity: u8,
+        n_keys: u8,
+        /// Snapshot of base alive/subsumed bitwords & non-key value columns for detecting
+        /// exact deletions, subsumptions, and semilattice `:merge` updates on pre-base rows!
+        alive_bits: []u64 = &.{},
+        subsumed_bits: []u64 = &.{},
+        val_cols: [rel_mod.max_arity][]u32 = [_][]u32{&.{}} ** rel_mod.max_arity,
+
+        fn deinit(self: *TableBase, allocator: Allocator) void {
+            if (self.alive_bits.len > 0) allocator.free(self.alive_bits);
+            if (self.subsumed_bits.len > 0) allocator.free(self.subsumed_bits);
+            for (self.val_cols) |vc| if (vc.len > 0) allocator.free(vc);
+        }
+    };
+
+    base_sha256: [checksum_size]u8,
+    base_uf_len: u32,
+    base_uf_displaced_len: u32,
+    tables: []TableBase = &.{},
+
+    pub fn deinit(self: *DeltaBaseMarker, allocator: Allocator) void {
+        for (self.tables) |*t| t.deinit(allocator);
+        if (self.tables.len > 0) allocator.free(self.tables);
+        self.* = undefined;
+    }
+};
+
+/// Captures a `DeltaBaseMarker` tied cryptographically to `base_egrph03_bytes` (verifying
+/// its `EGRPH03` SHA-256 digest!) and the matching baseline state of `db`.
+pub fn captureDeltaBase(
+    allocator: Allocator,
+    db: *const rel_mod.Database,
+    base_egrph03_bytes: []const u8,
+) SnapshotError!DeltaBaseMarker {
+    const hdr = try verifyDatabaseSnapshot(base_egrph03_bytes);
+    if (hdr.num_tables != db.tables.items.len or hdr.uf_len != db.uf.parents.items.len) {
+        return error.BaseChecksumMismatch;
+    }
+    const n = db.tables.items.len;
+    const tbuf: []DeltaBaseMarker.TableBase = if (n > 0) try allocator.alloc(DeltaBaseMarker.TableBase, n) else &.{};
+    var built: usize = 0;
+    errdefer {
+        for (tbuf[0..built]) |*t| t.deinit(allocator);
+        if (n > 0) allocator.free(tbuf);
+    }
+
+    for (db.tables.items, 0..) |*tbl, ti| {
+        const aw = (tbl.num_rows + 63) >> 6;
+        var tb = DeltaBaseMarker.TableBase{
+            .num_rows = tbl.num_rows,
+            .arity = tbl.spec.arity,
+            .n_keys = tbl.spec.n_keys,
+        };
+        errdefer tb.deinit(allocator);
+        if (aw > 0) tb.alive_bits = try allocator.dupe(u64, tbl.alive_bits.items[0..aw]);
+        const sw: usize = if (tbl.subsumed_rows > 0) @min(tbl.subsumed_bits.items.len, aw) else 0;
+        if (sw > 0) tb.subsumed_bits = try allocator.dupe(u64, tbl.subsumed_bits.items[0..sw]);
+        var col: usize = tbl.spec.n_keys;
+        while (col < tbl.spec.arity) : (col += 1) {
+            if (tbl.num_rows > 0) tb.val_cols[col] = try allocator.dupe(u32, tbl.cols[col].items[0..tbl.num_rows]);
+        }
+        tbuf[ti] = tb;
+        built += 1;
+    }
+
+    return .{
+        .base_sha256 = hdr.sha256,
+        .base_uf_len = @intCast(db.uf.parents.items.len),
+        .base_uf_displaced_len = @intCast(db.uf.displaced.items.len),
+        .tables = tbuf,
+    };
+}
+
+/// Zero-copy verification of an `EGRPH04` delta-snapshot header and trailing SHA-256 checksum.
+pub fn verifyDatabaseDeltaSnapshot(bytes: []const u8) SnapshotError!DeltaSnapshotHeader {
+    const delta_hdr_size: usize = header_size + checksum_size; // 32-byte header + 32-byte base_sha256
+    if (bytes.len < delta_hdr_size + checksum_size) return error.TruncatedSnapshot;
+    if (!std.mem.eql(u8, bytes[0..8], &delta_magic_bytes)) return error.InvalidMagic;
+
+    const payload_end = bytes.len - checksum_size;
+    var computed: [checksum_size]u8 = undefined;
+    Sha256.hash(bytes[0..payload_end], &computed, .{});
+    const stored = bytes[payload_end..bytes.len][0..checksum_size];
+    if (!std.crypto.timing_safe.eql([checksum_size]u8, computed, stored.*)) {
+        return error.ChecksumMismatch;
+    }
+
+    var r = ByteReader{ .data = bytes[8..delta_hdr_size] };
+    const version = try r.readInt(u32);
+    if (version != delta_format_version) return error.UnsupportedVersion;
+    const flags = try r.readInt(u32);
+    const num_base_tables = try r.readInt(u32);
+    const num_new_tables = try r.readInt(u32);
+    const delta_rows_added = try r.readInt(u32);
+    const delta_mutations = try r.readInt(u32);
+    const base_sha_slice = try r.readBytes(checksum_size);
+    var base_sha: [checksum_size]u8 = undefined;
+    @memcpy(&base_sha, base_sha_slice);
+
+    return .{
+        .version = version,
+        .flags = flags,
+        .num_base_tables = num_base_tables,
+        .num_new_tables = num_new_tables,
+        .delta_rows_added = delta_rows_added,
+        .delta_mutations = delta_mutations,
+        .base_sha256 = base_sha,
+        .sha256 = computed,
+    };
+}
+
+inline fn bitSet(words: []const u64, idx: u32) bool {
+    const w = idx >> 6;
+    if (w >= words.len) return false;
+    return (words[w] & (@as(u64, 1) << @as(u6, @intCast(idx & 63)))) != 0;
+}
+
+/// Emits a compact, SHA-256-chained `EGRPH04` binary delta-snapshot capturing ONLY
+/// mutations in `db` since `base` (new UF merges, new tables, newly appended live rows
+/// with optional subsumption omission, deleted/subsumed pre-base rows, and semilattice
+/// value updates on pre-base rows).
+pub fn saveDatabaseDeltaSnapshot(
+    allocator: Allocator,
+    db: *const rel_mod.Database,
+    base: *const DeltaBaseMarker,
+    opts: DeltaSnapshotOptions,
+) SnapshotError![]u8 {
+    if (db.tables.items.len < base.tables.len or db.uf.parents.items.len < base.base_uf_len or db.uf.displaced.items.len < base.base_uf_displaced_len) {
+        return error.CorruptPayload;
+    }
+
+    // Collect compact per-table delta payloads into temporary lists before streaming header + SHA-256.
+    const TableDelta = struct {
+        added_rows: std.ArrayList(u32) = .empty, // flat row-major tuples (arity * count)
+        added_subsumed: std.ArrayList(u8) = .empty, // 0 or 1 per added row
+        deleted_ids: std.ArrayList(u32) = .empty,
+        subsumed_ids: std.ArrayList(u32) = .empty,
+        val_updates: std.ArrayList(u32) = .empty, // triples: (row_id, col_idx, new_val)
+
+        fn deinit(self: *@This(), a: Allocator) void {
+            self.added_rows.deinit(a);
+            self.added_subsumed.deinit(a);
+            self.deleted_ids.deinit(a);
+            self.subsumed_ids.deinit(a);
+            self.val_updates.deinit(a);
+        }
+    };
+
+    const nb = base.tables.len;
+    const tdeltas: []TableDelta = if (nb > 0) try allocator.alloc(TableDelta, nb) else &.{};
+    for (tdeltas) |*td| td.* = .{};
+    defer {
+        for (tdeltas) |*td| td.deinit(allocator);
+        if (nb > 0) allocator.free(tdeltas);
+    }
+
+    var total_added: u32 = 0;
+    var total_muts: u32 = 0;
+
+    for (0..nb) |ti| {
+        const tbl = &db.tables.items[ti];
+        const tb = &base.tables[ti];
+        if (tbl.num_rows < tb.num_rows or tbl.spec.arity != tb.arity or tbl.spec.n_keys != tb.n_keys) {
+            return error.CorruptPayload;
+        }
+        const td = &tdeltas[ti];
+
+        // 1. Pre-base row mutations (deletes, subsumptions, semilattice value updates).
+        var ri: u32 = 0;
+        while (ri < tb.num_rows) : (ri += 1) {
+            const was_alive = bitSet(tb.alive_bits, ri);
+            const is_alive = tbl.isAlive(ri);
+            if (was_alive and !is_alive) {
+                try td.deleted_ids.append(allocator, ri);
+                total_muts +|= 1;
+                continue;
+            }
+            if (is_alive) {
+                const was_sub = bitSet(tb.subsumed_bits, ri);
+                const is_sub = tbl.isSubsumed(ri);
+                if (!was_sub and is_sub) {
+                    try td.subsumed_ids.append(allocator, ri);
+                    total_muts +|= 1;
+                }
+                var col: usize = tb.n_keys;
+                while (col < tb.arity) : (col += 1) {
+                    const new_v = tbl.cols[col].items[ri];
+                    if (new_v != tb.val_cols[col][ri]) {
+                        try td.val_updates.append(allocator, ri);
+                        try td.val_updates.append(allocator, @intCast(col));
+                        try td.val_updates.append(allocator, new_v);
+                        total_muts +|= 1;
+                    }
+                }
+            }
+        }
+
+        // 2. Newly appended rows beyond `tb.num_rows` (omitting dead rows & optionally subsumed rows!).
+        ri = tb.num_rows;
+        while (ri < tbl.num_rows) : (ri += 1) {
+            if (!tbl.isAlive(ri)) continue;
+            const is_sub = tbl.isSubsumed(ri);
+            if (opts.omit_subsumed_rows and is_sub) continue;
+            for (0..tbl.spec.arity) |c| {
+                try td.added_rows.append(allocator, tbl.cols[c].items[ri]);
+            }
+            try td.added_subsumed.append(allocator, if (is_sub) 1 else 0);
+            total_added +|= 1;
+        }
+    }
+
+    // Count new tables & check merge policy serializability.
+    const num_new_tables: u32 = @intCast(db.tables.items.len - nb);
+    for (db.tables.items[nb..]) |*nt| {
+        _ = try encodeMergePolicy(nt.spec.merge);
+        total_added +|= nt.live_rows;
+    }
+
+    const new_uf_merges: u32 = @intCast(db.uf.displaced.items.len - base.base_uf_displaced_len);
+    total_muts +|= new_uf_merges;
+
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    var hs = StreamingHashSink(ArrayListSink){ .sink = .{ .allocator = allocator, .buf = &buf } };
+
+    const flags: u32 = if (opts.omit_subsumed_rows) flag_delta_omit_subsumed else 0;
+    try hs.writeBytes(&delta_magic_bytes);
+    try hs.writeInt(u32, delta_format_version);
+    try hs.writeInt(u32, flags);
+    try hs.writeInt(u32, @intCast(nb));
+    try hs.writeInt(u32, num_new_tables);
+    try hs.writeInt(u32, total_added);
+    try hs.writeInt(u32, total_muts);
+    try hs.writeBytes(&base.base_sha256);
+
+    // Payload Section A: UF growth (`new_uf_len`, new `displaced` -> `(child, new_parent)` pairs!).
+    try hs.writeInt(u64, db.epoch);
+    try hs.writeInt(u32, @intCast(db.uf.parents.items.len));
+    try hs.writeInt(u32, new_uf_merges);
+    for (db.uf.displaced.items[base.base_uf_displaced_len..]) |child| {
+        try hs.writeInt(u32, child);
+        try hs.writeInt(u32, db.uf.find(child));
+    }
+
+    // Payload Section B: Per-base-table compact deltas.
+    for (0..nb) |ti| {
+        const td = &tdeltas[ti];
+        try hs.writeInt(u32, @intCast(td.added_subsumed.items.len));
+        try hs.writeSliceU32(td.added_rows.items);
+        if (td.added_subsumed.items.len > 0) try hs.writeBytes(td.added_subsumed.items);
+
+        try hs.writeInt(u32, @intCast(td.deleted_ids.items.len));
+        try hs.writeSliceU32(td.deleted_ids.items);
+
+        try hs.writeInt(u32, @intCast(td.subsumed_ids.items.len));
+        try hs.writeSliceU32(td.subsumed_ids.items);
+
+        try hs.writeInt(u32, @intCast(td.val_updates.items.len / 3));
+        try hs.writeSliceU32(td.val_updates.items);
+    }
+
+    // Payload Section C: Any newly created tables beyond `nb`.
+    for (db.tables.items[nb..]) |*nt| {
+        const mp = try encodeMergePolicy(nt.spec.merge);
+        try hs.writeInt(u32, @intCast(nt.spec.name.len));
+        try hs.writeBytes(nt.spec.name);
+        try hs.writeInt(u8, nt.spec.arity);
+        try hs.writeInt(u8, nt.spec.n_keys);
+        try hs.writeInt(u16, nt.spec.eq_sort_mask);
+        try hs.writeInt(u8, mp);
+        var live_kept: u32 = 0;
+        var ri: u32 = 0;
+        while (ri < nt.num_rows) : (ri += 1) {
+            if (!nt.isAlive(ri)) continue;
+            if (opts.omit_subsumed_rows and nt.isSubsumed(ri)) continue;
+            live_kept += 1;
+        }
+        try hs.writeInt(u32, live_kept);
+        ri = 0;
+        while (ri < nt.num_rows) : (ri += 1) {
+            if (!nt.isAlive(ri)) continue;
+            const sub = nt.isSubsumed(ri);
+            if (opts.omit_subsumed_rows and sub) continue;
+            for (0..nt.spec.arity) |c| try hs.writeInt(u32, nt.cols[c].items[ri]);
+            try hs.writeInt(u8, if (sub) 1 else 0);
+        }
+    }
+
+    try hs.finishChecksum();
+    return buf.toOwnedSlice(allocator);
+}
+
+/// Verifies `delta_bytes` (SHA-256 + `base_sha256` chain match against `base_egrph03_bytes`)
+/// and applies the `EGRPH04` delta patch in-place onto `db` in O(delta) time!
+pub fn applyDatabaseDeltaSnapshot(
+    allocator: Allocator,
+    db: *rel_mod.Database,
+    base_egrph03_bytes: []const u8,
+    delta_bytes: []const u8,
+) SnapshotError!DeltaApplyStats {
+    const base_hdr = try verifyDatabaseSnapshot(base_egrph03_bytes);
+    const dhdr = try verifyDatabaseDeltaSnapshot(delta_bytes);
+    if (!std.crypto.timing_safe.eql([checksum_size]u8, base_hdr.sha256, dhdr.base_sha256)) {
+        return error.BaseChecksumMismatch;
+    }
+    if (db.tables.items.len != dhdr.num_base_tables) return error.BaseChecksumMismatch;
+
+    const delta_hdr_size: usize = header_size + checksum_size;
+    const payload_end = delta_bytes.len - checksum_size;
+    var r = ByteReader{ .data = delta_bytes[delta_hdr_size..payload_end] };
+
+    var stats = DeltaApplyStats{
+        .subsumed_omitted_in_patch = (dhdr.flags & flag_delta_omit_subsumed) != 0,
+    };
+
+    // Section A: UF growth & merges
+    const target_epoch = try r.readInt(u64);
+    const target_uf_len = try r.readInt(u32);
+    const n_merges = try r.readInt(u32);
+    if (target_uf_len < db.uf.parents.items.len) return error.CorruptPayload;
+    while (db.uf.parents.items.len < target_uf_len) {
+        _ = try db.makeId();
+    }
+    for (0..n_merges) |_| {
+        const ch = try r.readInt(u32);
+        const pa = try r.readInt(u32);
+        if (ch >= target_uf_len or pa >= target_uf_len) return error.CorruptPayload;
+        if (try db.union_(ch, pa)) stats.uf_merges_applied += 1;
+    }
+
+    // Section B: Per-base-table deltas
+    var row_buf: [rel_mod.max_arity]rel_mod.Value = undefined;
+    for (0..dhdr.num_base_tables) |ti| {
+        const tid = rel_mod.TableId.fromIndex(ti);
+        const arity = db.getTable(tid).spec.arity;
+
+        const n_added = try r.readInt(u32);
+        if (@as(usize, n_added) * (@as(usize, arity) * 4 + 1) > r.remaining()) return error.TruncatedSnapshot;
+        const added_vals: []u32 = if (n_added > 0) try allocator.alloc(u32, @as(usize, n_added) * arity) else &.{};
+        defer if (n_added > 0) allocator.free(added_vals);
+        if (n_added > 0) try readSliceU32Bulk(&r, added_vals);
+        const added_subs = if (n_added > 0) try r.readBytes(n_added) else &[_]u8{};
+
+        const n_del = try r.readInt(u32);
+        if (@as(usize, n_del) > r.remaining() / 4) return error.TruncatedSnapshot;
+        for (0..n_del) |_| {
+            const rid = try r.readInt(u32);
+            if (rid >= db.getTable(tid).num_rows) return error.CorruptPayload;
+            if (db.deleteRow(tid, rid)) stats.rows_deleted += 1;
+        }
+
+        const n_sub = try r.readInt(u32);
+        if (@as(usize, n_sub) > r.remaining() / 4) return error.TruncatedSnapshot;
+        for (0..n_sub) |_| {
+            const rid = try r.readInt(u32);
+            if (rid >= db.getTable(tid).num_rows) return error.CorruptPayload;
+            if (try db.subsumeRow(tid, rid)) stats.rows_subsumed += 1;
+        }
+
+        const n_vu = try r.readInt(u32);
+        if (@as(usize, n_vu) > r.remaining() / 12) return error.TruncatedSnapshot;
+        for (0..n_vu) |_| {
+            const rid = try r.readInt(u32);
+            const col = try r.readInt(u32);
+            const val = try r.readInt(u32);
+            const tbl = &db.tables.items[ti];
+            if (rid >= tbl.num_rows or col < tbl.spec.n_keys or col >= tbl.spec.arity) return error.CorruptPayload;
+            tbl.cols[col].items[rid] = val;
+            tbl.version +|= 1;
+            stats.val_updates += 1;
+        }
+
+        for (0..n_added) |ai| {
+            const base_off = ai * arity;
+            @memcpy(row_buf[0..arity], added_vals[base_off .. base_off + arity]);
+            _ = try db.insert(tid, row_buf[0..arity]);
+            if (added_subs[ai] != 0) {
+                const n_keys = db.getTable(tid).spec.n_keys;
+                _ = try db.subsumeKey(tid, row_buf[0..n_keys]);
+            }
+            stats.rows_added += 1;
+        }
+    }
+
+    // Section C: Newly added tables
+    for (0..dhdr.num_new_tables) |_| {
+        const name_len = try r.readInt(u32);
+        const name_src = try r.readBytes(name_len);
+        const arity = try r.readInt(u8);
+        const n_keys = try r.readInt(u8);
+        const eq_mask = try r.readInt(u16);
+        const mp = try decodeMergePolicy(try r.readInt(u8));
+        if (arity == 0 or arity > rel_mod.max_arity or n_keys > arity) return error.CorruptPayload;
+
+        const owned_name = try db.allocator.dupe(u8, name_src);
+        errdefer db.allocator.free(owned_name);
+        try db.owned_table_names.append(db.allocator, owned_name);
+        const tid = try db.addTable(.{
+            .name = owned_name,
+            .arity = arity,
+            .n_keys = n_keys,
+            .eq_sort_mask = eq_mask,
+            .merge = mp,
+        });
+        stats.new_tables_added += 1;
+
+        const n_rows = try r.readInt(u32);
+        for (0..n_rows) |_| {
+            for (0..arity) |c| row_buf[c] = try r.readInt(u32);
+            const is_sub = try r.readInt(u8);
+            _ = try db.insert(tid, row_buf[0..arity]);
+            if (is_sub != 0) _ = try db.subsumeKey(tid, row_buf[0..n_keys]);
+            stats.rows_added += 1;
+        }
+    }
+
+    if (r.remaining() != 0) return error.CorruptPayload;
+    _ = try db.rebuild();
+    if (target_epoch > db.epoch) {
+        while (db.epoch < target_epoch) try db.advanceEpoch();
+    }
+    return stats;
+}
+
+/// Convenience 1-liner: verifies and loads `base_egrph03_bytes`, verifies the SHA-256
+/// chain of `delta_bytes`, and applies the `EGRPH04` delta patch cleanly!
+pub fn loadDatabaseWithDelta(
+    allocator: Allocator,
+    base_egrph03_bytes: []const u8,
+    delta_bytes: []const u8,
+) SnapshotError!rel_mod.Database {
+    var db = try loadDatabaseSnapshot(allocator, base_egrph03_bytes);
+    errdefer db.deinit();
+    _ = try applyDatabaseDeltaSnapshot(allocator, &db, base_egrph03_bytes, delta_bytes);
+    return db;
 }

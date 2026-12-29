@@ -30,6 +30,7 @@ const rel_mod = @import("relational.zig");
 const rel_ext_mod = @import("relational_extract.zig");
 const pareto_mod = @import("extract_pareto.zig");
 const hw_sched_mod = @import("extract_schedule.zig");
+const incr_mod = @import("extract_incremental.zig");
 const free_join_mod = @import("free_join.zig");
 const optimal_mod = @import("optimal_extract.zig");
 const stream_mod = @import("stream_extract.zig");
@@ -2868,5 +2869,171 @@ pub export fn egraph_hybrid_sync_from_db(
         _ = eg_h.egraph.rebuild() catch return EGRAPH_ERR_OUT_OF_MEMORY;
     }
     if (out_unions_imported) |o| o.* = imported;
+    return EGRAPH_OK;
+}
+
+// ============================================================================
+// G23 (`v1.7.0`): Guard-Certified Proofs, `EGRPH04` Delta-Snapshots & Incremental Cache
+// ============================================================================
+
+pub export fn egraph_verify_guard_proof_cert(
+    bytes: ?[*]const u8,
+    len: usize,
+    out_steps_checked: ?*usize,
+    out_guard_steps_checked: ?*usize,
+) callconv(.c) c_int {
+    if (bytes == null or len == 0) return EGRAPH_ERR_INVALID_ARGS;
+    const alloc = defaultAllocator();
+    const rep = proof_verifier_mod.verifyProofBytes(alloc, bytes.?[0..len], &.{}) catch |err| return switch (err) {
+        error.OutOfMemory => EGRAPH_ERR_OUT_OF_MEMORY,
+        else => EGRAPH_ERR_INVALID_ARGS,
+    };
+    if (out_steps_checked) |s| s.* = rep.steps_checked;
+    if (out_guard_steps_checked) |g| g.* = rep.guard_steps_checked;
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_rel_save_delta_snapshot(
+    db: ?*const EGraphRelDb,
+    base_egrph03_bytes: ?[*]const u8,
+    base_len: usize,
+    omit_subsumed_rows: c_int,
+    out_delta_bytes: ?*?[*]u8,
+    out_delta_len: ?*usize,
+) callconv(.c) c_int {
+    const h = db orelse return EGRAPH_ERR_INVALID_ARGS;
+    const base_ptr = base_egrph03_bytes orelse return EGRAPH_ERR_INVALID_ARGS;
+    const out_b = out_delta_bytes orelse return EGRAPH_ERR_INVALID_ARGS;
+    const out_l = out_delta_len orelse return EGRAPH_ERR_INVALID_ARGS;
+    out_b.* = null;
+    out_l.* = 0;
+
+    const alloc = defaultAllocator();
+    const base_slice = base_ptr[0..base_len];
+    var base_db = snap.loadDatabaseSnapshot(alloc, base_slice) catch |err| return switch (err) {
+        error.OutOfMemory => EGRAPH_ERR_OUT_OF_MEMORY,
+        else => EGRAPH_ERR_INVALID_ARGS,
+    };
+    defer base_db.deinit();
+
+    var marker = snap.captureDeltaBase(alloc, &base_db, base_slice) catch |err| return switch (err) {
+        error.OutOfMemory => EGRAPH_ERR_OUT_OF_MEMORY,
+        else => EGRAPH_ERR_INVALID_ARGS,
+    };
+    defer marker.deinit(alloc);
+
+    const patch = snap.saveDatabaseDeltaSnapshot(alloc, &h.db, &marker, .{
+        .omit_subsumed_rows = omit_subsumed_rows != 0,
+    }) catch |err| return switch (err) {
+        error.OutOfMemory => EGRAPH_ERR_OUT_OF_MEMORY,
+        else => EGRAPH_ERR_INVALID_ARGS,
+    };
+    out_b.* = patch.ptr;
+    out_l.* = patch.len;
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_rel_apply_delta_snapshot(
+    db: ?*EGraphRelDb,
+    base_egrph03_bytes: ?[*]const u8,
+    base_len: usize,
+    delta_bytes: ?[*]const u8,
+    delta_len: usize,
+    out_rows_added: ?*usize,
+    out_mutations_applied: ?*usize,
+) callconv(.c) c_int {
+    const h = db orelse return EGRAPH_ERR_INVALID_ARGS;
+    const base_ptr = base_egrph03_bytes orelse return EGRAPH_ERR_INVALID_ARGS;
+    const delta_ptr = delta_bytes orelse return EGRAPH_ERR_INVALID_ARGS;
+
+    const st = snap.applyDatabaseDeltaSnapshot(
+        h.allocator,
+        &h.db,
+        base_ptr[0..base_len],
+        delta_ptr[0..delta_len],
+    ) catch |err| return switch (err) {
+        error.OutOfMemory => EGRAPH_ERR_OUT_OF_MEMORY,
+        else => EGRAPH_ERR_INVALID_ARGS,
+    };
+    if (out_rows_added) |a| a.* = st.rows_added;
+    if (out_mutations_applied) |m| m.* = st.rows_deleted + st.rows_subsumed + st.val_updates + st.uf_merges_applied;
+    return EGRAPH_OK;
+}
+
+pub const EGraphIncrCache = struct {
+    allocator: Allocator,
+    extractor: incr_mod.IncrementalDagExtractor(DynNode, NoAnalysis, TableCost),
+};
+
+pub export fn egraph_incr_create(
+    handle: ?*const EGraphHandle,
+    roots: ?[*]const u32,
+    num_roots: usize,
+    op_costs: ?[*]const f64,
+    num_ops: usize,
+    out_total_cost: ?*f64,
+    out_num_segments: ?*usize,
+) callconv(.c) ?*EGraphIncrCache {
+    const h = handle orelse return null;
+    if (num_roots == 0 or roots == null or (num_ops > 0 and op_costs == null)) return null;
+    const alloc = defaultAllocator();
+    const id_roots = alloc.alloc(Id, num_roots) catch return null;
+    defer alloc.free(id_roots);
+    for (roots.?[0..num_roots], 0..) |r, i| {
+        if (r >= h.egraph.slab_len) return null;
+        id_roots[i] = @enumFromInt(r);
+    }
+
+    const cache = alloc.create(EGraphIncrCache) catch return null;
+    cache.* = .{
+        .allocator = alloc,
+        .extractor = incr_mod.IncrementalDagExtractor(DynNode, NoAnalysis, TableCost).init(alloc),
+    };
+    const cf = TableCost{ .costs = if (num_ops > 0) op_costs.?[0..num_ops] else &.{} };
+    const st = cache.extractor.build(&h.egraph, &cf, id_roots) catch {
+        cache.extractor.deinit();
+        alloc.destroy(cache);
+        return null;
+    };
+    if (out_total_cost) |c| c.* = st.total_cost;
+    if (out_num_segments) |s| s.* = st.total_segments;
+    return cache;
+}
+
+pub export fn egraph_incr_destroy(cache: ?*EGraphIncrCache) callconv(.c) void {
+    const c = cache orelse return;
+    const alloc = c.allocator;
+    c.extractor.deinit();
+    alloc.destroy(c);
+}
+
+pub export fn egraph_incr_update_op_costs(
+    cache: ?*EGraphIncrCache,
+    handle: ?*const EGraphHandle,
+    op_costs: ?[*]const f64,
+    num_ops: usize,
+    dirty_ops: ?[*]const u32,
+    num_dirty_ops: usize,
+    out_total_cost: ?*f64,
+    out_dirty_segments: ?*usize,
+    out_clean_segments_reused: ?*usize,
+) callconv(.c) c_int {
+    const c = cache orelse return EGRAPH_ERR_INVALID_ARGS;
+    const h = handle orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (num_ops > 0 and op_costs == null) return EGRAPH_ERR_INVALID_ARGS;
+    if (num_dirty_ops > 0 and dirty_ops == null) return EGRAPH_ERR_INVALID_ARGS;
+
+    const cf = TableCost{ .costs = if (num_ops > 0) op_costs.?[0..num_ops] else &.{} };
+    const st = c.extractor.updateOpCosts(
+        &h.egraph,
+        &cf,
+        if (num_dirty_ops > 0) dirty_ops.?[0..num_dirty_ops] else &.{},
+    ) catch |err| return switch (err) {
+        error.OutOfMemory => EGRAPH_ERR_OUT_OF_MEMORY,
+        else => EGRAPH_ERR_INTERNAL,
+    };
+    if (out_total_cost) |tc| tc.* = st.total_cost;
+    if (out_dirty_segments) |ds| ds.* = st.dirty_segments;
+    if (out_clean_segments_reused) |cs| cs.* = st.clean_segments_reused;
     return EGRAPH_OK;
 }

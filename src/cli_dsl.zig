@@ -594,6 +594,28 @@ pub const DslSession = struct {
                 else => return error.SyntaxError,
             };
             return self.cmdLoadDbSnapshot(path);
+        } else if (std.mem.eql(u8, head, "save-db-delta")) {
+            if (list.len != 3) return error.ArityMismatch;
+            const base_path = switch (list[1]) {
+                .str => |s| s,
+                else => return error.SyntaxError,
+            };
+            const delta_path = switch (list[2]) {
+                .str => |s| s,
+                else => return error.SyntaxError,
+            };
+            return self.cmdSaveDbDelta(base_path, delta_path, out_buf);
+        } else if (std.mem.eql(u8, head, "apply-db-delta")) {
+            if (list.len != 3) return error.ArityMismatch;
+            const base_path = switch (list[1]) {
+                .str => |s| s,
+                else => return error.SyntaxError,
+            };
+            const delta_path = switch (list[2]) {
+                .str => |s| s,
+                else => return error.SyntaxError,
+            };
+            return self.cmdApplyDbDelta(base_path, delta_path, out_buf);
         } else if (std.mem.eql(u8, head, "checkpoint")) {
             if (list.len != 1) return error.ArityMismatch;
             const eg_tok = try self.egraph.checkpoint();
@@ -2105,6 +2127,7 @@ pub const DslSession = struct {
                 if (force_slotted) return error.InvalidMagic;
                 try self.installLoadedDb(bytes);
             },
+            .delta_v4 => return error.InvalidMagic,
             .egraph_v1 => {
                 if (force_slotted) return error.InvalidMagic;
                 var loaded = try snap.loadSnapshot(DynNode, NoAnalysis, self.allocator, bytes);
@@ -2190,7 +2213,63 @@ pub const DslSession = struct {
             .egraph_v1 => try out_buf.appendSlice(self.allocator, "ok EGRPH01\n"),
             .slotted_v2 => try out_buf.appendSlice(self.allocator, "ok EGRPH02\n"),
             .unified_v3 => try out_buf.appendSlice(self.allocator, "ok EGRPH03\n"),
+            .delta_v4 => try out_buf.appendSlice(self.allocator, "ok EGRPH04\n"),
         }
+    }
+
+    fn readSnapBytes(self: *DslSession, path: []const u8, owned_out: *?[]u8) DslError![]const u8 {
+        if (self.file_hooks) |hooks| {
+            const b = hooks.readFile(hooks.ctx, self.allocator, path) catch return error.SnapshotIoError;
+            owned_out.* = b;
+            return b;
+        }
+        return self.mem_snapshots.get(path) orelse return error.SnapshotIoError;
+    }
+
+    fn writeSnapBytes(self: *DslSession, path: []const u8, bytes: []u8) DslError!void {
+        if (self.file_hooks) |hooks| {
+            defer self.allocator.free(bytes);
+            hooks.writeFile(hooks.ctx, path, bytes) catch return error.SnapshotIoError;
+            return;
+        }
+        errdefer self.allocator.free(bytes);
+        if (self.mem_snapshots.getPtr(path)) |existing| {
+            self.allocator.free(existing.*);
+            existing.* = bytes;
+        } else {
+            const pcopy = try self.allocator.dupe(u8, path);
+            errdefer self.allocator.free(pcopy);
+            try self.mem_snapshots.put(self.allocator, pcopy, bytes);
+        }
+    }
+
+    fn cmdSaveDbDelta(self: *DslSession, base_path: []const u8, delta_path: []const u8, out_buf: *std.ArrayList(u8)) DslError!void {
+        _ = try self.db.rebuild();
+        var owned_base: ?[]u8 = null;
+        defer if (owned_base) |b| self.allocator.free(b);
+        const base_bytes = try self.readSnapBytes(base_path, &owned_base);
+        var base_db = try snap.loadDatabaseSnapshot(self.allocator, base_bytes);
+        defer base_db.deinit();
+        var marker = try snap.captureDeltaBase(self.allocator, &base_db, base_bytes);
+        defer marker.deinit(self.allocator);
+        const patch = try snap.saveDatabaseDeltaSnapshot(self.allocator, &self.db, &marker, .{ .omit_subsumed_rows = true });
+        const patch_len = patch.len;
+        try self.writeSnapBytes(delta_path, patch);
+        try out_buf.print(self.allocator, "ok EGRPH04 bytes={d}\n", .{patch_len});
+    }
+
+    fn cmdApplyDbDelta(self: *DslSession, base_path: []const u8, delta_path: []const u8, out_buf: *std.ArrayList(u8)) DslError!void {
+        var owned_base: ?[]u8 = null;
+        defer if (owned_base) |b| self.allocator.free(b);
+        const base_bytes = try self.readSnapBytes(base_path, &owned_base);
+        var owned_delta: ?[]u8 = null;
+        defer if (owned_delta) |b| self.allocator.free(b);
+        const delta_bytes = try self.readSnapBytes(delta_path, &owned_delta);
+        try self.installLoadedDb(base_bytes);
+        const st = try snap.applyDatabaseDeltaSnapshot(self.allocator, &self.db, base_bytes, delta_bytes);
+        try out_buf.print(self.allocator, "ok apply-delta added={d} deleted={d} subsumed={d} updates={d}\n", .{
+            st.rows_added, st.rows_deleted, st.rows_subsumed, st.val_updates,
+        });
     }
 
     fn cmdExplain(self: *DslSession, lhs_expr: SExpr, rhs_expr: SExpr, emit_sexpr: bool, out_buf: *std.ArrayList(u8)) DslError!void {

@@ -732,3 +732,56 @@ git diff --check
 "$ZIG" build bench -Doptimize=ReleaseFast
 "$ZIG" build bench-vs -Doptimize=ReleaseFast
 ```
+
+---
+
+## G23 (`v1.7.0`): Guarded SMT Rewrites, Incremental Cost-Delta Re-Extraction, and `EGRPH04` Delta-Snapshots
+
+G23 bumps `egraph` to `v1.7.0` (zero external dependencies, 100% consumer API compatible, `src/proof_verifier.zig` at **248 lines < 250**) with three next-wave compiler-optimizer & verification capabilities:
+
+1. **Conditional / SMT-Guarded Rewrites & Proof-Carrying `GuardOracle` (`src/guarded_rewrite.zig`, `src/proof_verifier.zig`):**
+   - Zero-dependency `GuardOracle` callback interface (plus built-in `intervalGuardOracle` for `IntervalAnalysis` non-zero, positive, finite-float, and align-16 preconditions) with monotone positive hash-memoization and analysis-aware negative (counterexample) caching that invalidates automatically when class merges tighten `Analysis.Data`.
+   - Every fired guarded rewrite hashes `(guard_id, rule_name, canonical_bound_ids, witness_bytes)` with SHA-256 into `"<rule>@guard:<16-hex>"` embedded in `EGPRF02` proof certificates, audited independently by the **248-line (`< 250`) zero-trust `src/proof_verifier.zig`** (rejecting malformed digests with `error.InvalidGuardDigest` while still checking `VerifierRuleSpec` against the stripped base rule name). Exposed in C99 as `egraph_verify_guard_proof_cert`.
+2. **Incremental Cost-Delta Re-Extraction & Hot-Spot Partial DAG Re-Scheduling (`src/extract_incremental.zig`):**
+   - `IncrementalDagExtractor` decomposes reachable E-Graphs along exact 1-vertex mandatory articulation cuts into additive independent segments indexed by `opTag` and `Id`, re-solving ONLY touched segments on single-layer/op profiling updates with **100% bit-exact cost parity** vs full `treewidth.extractOptimalAuto`. Exposed in C99 via `egraph_incr_create` / `egraph_incr_update_op_costs` / `egraph_incr_destroy`.
+   - `IncrementalHwScheduleCache` caches exact dual-stream + register-pressure schedules (`extract_schedule.zig`) and applies O(N) critical-path hot-spot patching verified by `verifyHardwareSchedule` (with automatic full exact fallback whenever global overlap slack changes).
+3. **Subsumption-Aware Compact Persistent `EGRPH04` Delta-Snapshots & Multi-Threaded Hybrid Saturation (`src/snapshot.zig`, `src/hybrid.zig`):**
+   - Emits compact SHA-256-chained `EGRPH04` binary delta patches relative to an `EGRPH03` base snapshot (`captureDeltaBase`, `saveDatabaseDeltaSnapshot`, `verifyDatabaseDeltaSnapshot`, `applyDatabaseDeltaSnapshot`, `loadDatabaseWithDelta`), capturing new rows (with optional subsumed-row omission), deletions, subsumptions, semilattice updates, UF merges, and new tables while rejecting any 1-bit tamper (`ChecksumMismatch`) or wrong base (`BaseChecksumMismatch`). Exposed in CLI `(save-db-delta ...)` / `(apply-db-delta ...)` and C99 `egraph_rel_save_delta_snapshot` / `egraph_rel_apply_delta_snapshot`.
+   - `HybridEngine.runHybridSaturationParallel` executes deterministic parallel saturation & `rebuildWithPool` across `ParallelPool` (`1T == 4T == 8T`).
+
+### 1. Paired Head-to-Head Results (3 Linux `wait4` Trials)
+
+Comparing standalone ReleaseFast Zig G23 (`bench/g23.zig`) against unmodified Rust `egg 0.11.0` (`73975c98`, `--release`) and Rust `egglog 3.0.0` (`04249aea`, `--release`) via [`bench/egg_egglog_g23_guard_incr.rs`](bench/egg_egglog_g23_guard_incr.rs):
+
+| Workload (3 paired trials) | **Zig `egraph v1.7.0` ReleaseFast** | Unmodified Rust `egg` / `egglog` / Full Baseline | Speedup & Exactness |
+| --- | ---: | ---: | --- |
+| **G23a. Guarded Sat (128 exprs, 194 unique + 258 pos / 66 neg hits)** | **219.4–223.7 µs** (incl. SHA-256 witnesses) | Rust `egg 0.11.0`: **287.2–292.5 µs** (no witnesses) | **`1.30×–1.31×` faster** |
+| **G23a. Certified `EGPRF02` Proof Gen + Zero-Trust Verify (`gsteps=1`)** | **2.5–2.6 µs** gen + **1.5–1.6 µs** verify (`224 B`) | Rust `egg 0.11.0` `explain_equivalence`: **171.3–177.8 µs** | **`68×` faster gen · `43×` gen+verify** |
+| **G23b. `IncrementalDagExtractor` `64L` ML Diamond (1-layer Δ)** | **0.97–1.25 µs** (`dirty=1/65`, `parity=true`) | Full `extractOptimalAuto`: **250.8–253.7 µs** | **`202×–257×` faster**, bit-exact |
+| **G23b. `IncrementalDagExtractor` `128L` ML Diamond (1-layer Δ)** | **1.72–2.09 µs** (`dirty=1/129`, `parity=true`) | Full `extractOptimalAuto`: **510.7–520.9 µs** | **`250×–297×` faster**, bit-exact |
+| **G23b. `IncrementalDagExtractor` `256L` ML Diamond (1-layer Δ)** | **2.13–3.60 µs** (`dirty=1/257`, `parity=true`) | Full `extractOptimalAuto`: **1,087.3–1,153.2 µs** | **`321×–511×` faster**, bit-exact |
+| **G23b. `IncrementalHwScheduleCache` `64L / 128L` (2-stream 0-spill)** | **50.2–61.2 / 189.5–189.8 µs** (`fast=8/8`, `parity=true`) | Full `extractHardwareScheduleOptimal`: **265.9–300.4 / 712.3–770.2 µs** | **`4.0×–6.0×` faster**, verified |
+| **G23c. `EGRPH04` Delta (100,419-row DB + 100 muts, `754 B` patch)** | **0.241–0.274 ms** save · **0.525–0.572 ms** apply (RSS **`15.51 MiB`**) | Full `EGRPH03` (`797.0 KiB`): **2.457–2.912 ms**; Rust `egglog` remat: **832.0–843.8 ms** (RSS `169.68 MiB`) | **`1,082×` smaller · `1,466×–1,592×` faster vs `egglog` · `10.9×` less RSS** |
+| **G23c. `HybridEngine.runHybridSaturationParallel` (32-Rule Batch)** | **1.557–1.673 (1T) / 1.597–1.702 (4T) / 1.610–1.717 ms (8T)** | `rows=768`, `det=true` (`1T == 4T == 8T`) | Deterministic multi-core hybrid loop |
+
+### 2. Final G23 (`v1.7.0`) Validation & Reproducible Commands
+
+- **Debug & ReleaseSafe full suite:** **182/182 passed** (Debug `31s`, ReleaseSafe `4s` / `85M` MaxRSS, 0 leaks), including exhaustive `checkAllAllocationFailures` OOM across `GuardedRunner`, `IncrementalDagExtractor`, and `EGRPH04` delta-snapshots.
+- **Standalone `ProofVerifier` size:** **248 lines** (`< 250` lines, zero `EGraph`/`AcEGraph`/`SlottedEGraph`/`Database`/`HybridEngine`/`UnionFind` imports, auditing `@guard:<16-hex>` digests + algebraic `VerifierRuleSpec`).
+- **ReleaseSafe build:** **8/8 steps** (`zig-out/bin/egraph` v1.7.0, `libegraph.a`, `libegraph.so`, `include/egraph.h`).
+- **Strict C99 dynamic link:** `cc -std=c99 -O2 -Wall -Wextra -Werror` passes all **9/9** suites: `bench/c99_g14.c` through `bench/c99_g23.c` (`C99_G23_GUARD_INCR_DELTA_OK`).
+- **CLI v1.7.0 checks:** `--version` (`1.7.0`), **13/13** `bench/dsl/*.eg` scripts (incl. `g23_v17_showcase.eg`), `--format json` positive (`checks_passed: 3`, `ok EGRPH04`) & negative error JSON (`SnapshotIoError`, exit `1`).
+
+```bash
+cd /home/passchaos/project-z/egraph
+ZIG=/nav_env/tmp/opencode/zig-aarch64-linux-0.16.0/zig
+wc -l src/proof_verifier.zig
+"$ZIG" fmt --check src/ bench/ build.zig build.zig.zon
+rustfmt --check bench/*.rs
+git diff --check
+"$ZIG" build test --summary all
+"$ZIG" build test -Doptimize=ReleaseSafe --summary all
+"$ZIG" build -Doptimize=ReleaseSafe --summary all
+"$ZIG" build bench -Doptimize=ReleaseFast
+"$ZIG" build bench-vs -Doptimize=ReleaseFast
+```

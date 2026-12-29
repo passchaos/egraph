@@ -696,6 +696,54 @@ int egraph_hybrid_sync_from_db(
     uint32_t equiv_table_id, /* 2-col table of (class_a, class_b) pairs to merge into EGraph */
     size_t *out_unions_imported);
 
+/* G23: Guard-Certified EGPRF02 Verification, EGRPH04 Delta-Snapshots, & Incremental Re-Extraction */
+int egraph_verify_guard_proof_cert(
+    const uint8_t *bytes,
+    size_t len,
+    size_t *out_steps_checked,
+    size_t *out_guard_steps_checked);
+
+int egraph_rel_save_delta_snapshot(
+    const EGraphRelDb *db,
+    const uint8_t *base_egrph03_bytes,
+    size_t base_len,
+    int omit_subsumed_rows,
+    uint8_t **out_delta_bytes,
+    size_t *out_delta_len);
+
+int egraph_rel_apply_delta_snapshot(
+    EGraphRelDb *db,
+    const uint8_t *base_egrph03_bytes,
+    size_t base_len,
+    const uint8_t *delta_bytes,
+    size_t delta_len,
+    size_t *out_rows_added,
+    size_t *out_mutations_applied);
+
+typedef struct EGraphIncrCache EGraphIncrCache;
+
+EGraphIncrCache *egraph_incr_create(
+    const EGraphHandle *handle,
+    const EGraphId *roots,
+    size_t num_roots,
+    const double *op_costs,
+    size_t num_ops,
+    double *out_total_cost,
+    size_t *out_num_segments);
+
+void egraph_incr_destroy(EGraphIncrCache *cache);
+
+int egraph_incr_update_op_costs(
+    EGraphIncrCache *cache,
+    const EGraphHandle *handle,
+    const double *op_costs,
+    size_t num_ops,
+    const uint32_t *dirty_ops,
+    size_t num_dirty_ops,
+    double *out_total_cost,
+    size_t *out_dirty_segments,
+    size_t *out_clean_segments_reused);
+
 /* Standalone S-Expression DSL Evaluator (returns 0 on success, non-zero on error) */
 int egraph_dsl_eval(
     const char *src,

@@ -1,0 +1,30 @@
+; G23 (v1.7.0) CLI Showcase: EGRPH04 Subsumption-Aware Delta-Snapshots + Semilattice Function Merge
+(relation edge (i64 i64))
+(function cost (i64) i64 :merge min)
+
+(edge 1 2)
+(edge 2 3)
+(edge 3 4)
+(set (cost 1) 100)
+(set (cost 2) 200)
+(set (cost 3) 300)
+
+; Persist base EGRPH03 snapshot
+(save-db "/tmp/egraph_g23_cli_base.egdb")
+(verify-snapshot "/tmp/egraph_g23_cli_base.egdb")
+
+; Mutate incrementally: add new edges + tighten semilattice min cost
+(edge 4 5)
+(edge 5 6)
+(set (cost 2) 42)
+
+; Emit compact SHA-256-chained EGRPH04 delta-snapshot & verify header
+(save-db-delta "/tmp/egraph_g23_cli_base.egdb" "/tmp/egraph_g23_cli_patch.egdelta")
+(verify-snapshot "/tmp/egraph_g23_cli_patch.egdelta")
+
+; Reload clean base + apply delta patch in-place and assert exact restored facts!
+(apply-db-delta "/tmp/egraph_g23_cli_base.egdb" "/tmp/egraph_g23_cli_patch.egdelta")
+(check (edge 4 5))
+(check (edge 5 6))
+(check (cost 2 42))
+(query (cost ?n ?c))

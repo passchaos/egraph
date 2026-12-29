@@ -28,6 +28,7 @@ pub const VerifyError = error{
     AlphaEqMismatch,
     RootMismatch,
     RulePatternMismatch,
+    InvalidGuardDigest,
 } || cert_mod.CertError;
 
 pub const PatternNode = union(enum) {
@@ -51,6 +52,7 @@ pub const VerifyReport = struct {
     rule_steps_checked: usize,
     ac_steps_checked: usize,
     alpha_steps_checked: usize,
+    guard_steps_checked: usize = 0,
     lhs_term: u32,
     rhs_term: u32,
 };
@@ -73,6 +75,14 @@ fn matchPattern(cert: *const DagProofCert, nodes: []const PatternNode, pat_idx: 
             return true;
         },
     }
+}
+
+fn parseGuardName(rule_name: []const u8) VerifyError!struct { base: []const u8, guarded: bool } {
+    const pos = std.mem.indexOf(u8, rule_name, "@guard:") orelse return .{ .base = rule_name, .guarded = false };
+    const hex = rule_name[pos + 7 ..];
+    if (pos == 0 or hex.len != 16) return error.InvalidGuardDigest;
+    for (hex) |c| if (!((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'))) return error.InvalidGuardDigest;
+    return .{ .base = rule_name[0..pos], .guarded = true };
 }
 
 fn checkRuleSpec(cert: *const DagProofCert, rule_name: []const u8, lhs: u32, rhs: u32, reversed: bool, specs: []const VerifierRuleSpec) bool {
@@ -157,6 +167,7 @@ pub fn verifyCert(cert: *const DagProofCert, rule_specs: []const VerifierRuleSpe
     var rule_c: usize = 0;
     var ac_c: usize = 0;
     var alpha_c: usize = 0;
+    var guard_c: usize = 0;
     for (cert.steps, 0..) |s, si| {
         if (s.lhs >= cert.terms.len or s.rhs >= cert.terms.len) return error.InvalidTermIndex;
         switch (s.kind) {
@@ -164,7 +175,9 @@ pub fn verifyCert(cert: *const DagProofCert, rule_specs: []const VerifierRuleSpe
             .external => {},
             .rule => {
                 if (s.arg0 >= cert.rule_names.len) return error.InvalidRuleIndex;
-                if (rule_specs.len > 0 and !checkRuleSpec(cert, cert.rule_names[s.arg0], s.lhs, s.rhs, s.arg1 != 0, rule_specs)) {
+                const gn = try parseGuardName(cert.rule_names[s.arg0]);
+                if (gn.guarded) guard_c += 1;
+                if (rule_specs.len > 0 and !checkRuleSpec(cert, gn.base, s.lhs, s.rhs, s.arg1 != 0, rule_specs)) {
                     return error.RulePatternMismatch;
                 }
                 rule_c += 1;
@@ -221,6 +234,7 @@ pub fn verifyCert(cert: *const DagProofCert, rule_specs: []const VerifierRuleSpe
         .rule_steps_checked = rule_c,
         .ac_steps_checked = ac_c,
         .alpha_steps_checked = alpha_c,
+        .guard_steps_checked = guard_c,
         .lhs_term = cert.lhs_term,
         .rhs_term = cert.rhs_term,
     };

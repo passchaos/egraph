@@ -393,6 +393,24 @@ pub fn HybridEngine(comptime Language: type, comptime Analysis: type) type {
             return stats;
         }
 
+        /// Deterministic multi-threaded variant of `runHybridSaturation` executing
+        /// work-stealing E-Machine search, parallel `rebuildWithPool`, and parallel
+        /// adaptive multi-query Free-Join batches across `pool` (`1T == 4T == 8T`).
+        pub fn runHybridSaturationParallel(
+            self: *Self,
+            eg_rewrites: []const pattern_mod.Rewrite(Language, Analysis),
+            rel_rules: []const rel.RelationalRule,
+            config: HybridSatConfig,
+            pool: ?*parallel_mod.ParallelPool,
+        ) Allocator.Error!HybridSatReport {
+            var cfg = config;
+            cfg.pool = pool;
+            cfg.batch_config.pool = pool;
+            const rep = try self.runHybridSaturation(eg_rewrites, rel_rules, cfg);
+            _ = try self.egraph.rebuildWithPool(pool);
+            return rep;
+        }
+
         /// Runs an alternating hybrid saturation loop:
         ///   E-Machine `Runner` -> forward sync -> Adaptive Shared-Index Free-Join batch ->
         ///   reverse union sync -> repeat until both engines reach simultaneous fixpoint!
