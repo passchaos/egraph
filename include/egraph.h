@@ -510,6 +510,41 @@ int egraph_rel_run_rules(
     int *out_saturated,
     size_t *out_iters);
 
+/* G20: Zero-Copy Streaming EGRPH03 Database Snapshots & Relational Term-Table Exact Extractor */
+int egraph_rel_save_snapshot(
+    const EGraphRelDb *db,
+    uint8_t **out_bytes,
+    size_t *out_len);
+int egraph_rel_load_snapshot(
+    const uint8_t *bytes,
+    size_t len,
+    EGraphRelDb **out_db);
+
+typedef struct EGraphRelTermSpec {
+    uint32_t table_id;
+    uint8_t output_col;     /* 255 => default (arity - 1) */
+    uint8_t cost_col;       /* 255 => none */
+    uint16_t child_col_mask; /* 0 => derive from eq_sort_mask */
+    double base_cost;
+} EGraphRelTermSpec;
+
+typedef struct EGraphRelExtractReport {
+    double total_cost;
+    double dag_cost;
+    size_t num_nodes;
+    int is_exact;
+} EGraphRelExtractReport;
+
+int egraph_rel_extract_dag(
+    const EGraphRelDb *db,
+    const EGraphRelTermSpec *specs,
+    size_t num_specs,
+    const uint32_t *roots,
+    size_t num_roots,
+    int optimal_dag, /* 0 => bottom-up tree extractor, 1 => exact shared-DAG Treewidth/BnB */
+    uint32_t lattice_cost_table, /* EGRAPH_INVALID_ID => none */
+    EGraphRelExtractReport *out_report);
+
 /* Standalone S-Expression DSL Evaluator (returns 0 on success, non-zero on error) */
 int egraph_dsl_eval(
     const char *src,

@@ -26,6 +26,7 @@ const slotted_mod = @import("slotted.zig");
 const ac_mod = @import("ac.zig");
 const proof_verifier_mod = @import("proof_verifier.zig");
 const rel_mod = @import("relational.zig");
+const rel_ext_mod = @import("relational_extract.zig");
 const optimal_mod = @import("optimal_extract.zig");
 const stream_mod = @import("stream_extract.zig");
 const parallel_mod = @import("parallel.zig");
@@ -2019,5 +2020,134 @@ pub export fn egraph_rel_run_rules(
     };
     if (out_saturated) |s| s.* = if (rep.saturated) 1 else 0;
     if (out_iters) |it| it.* = rep.iterations;
+    return EGRAPH_OK;
+}
+
+pub const EGraphRelTermSpec = extern struct {
+    table_id: u32,
+    output_col: u8 = 255,
+    cost_col: u8 = 255,
+    child_col_mask: u16 = 0,
+    base_cost: f64 = 1.0,
+};
+
+pub const EGraphRelExtractReport = extern struct {
+    total_cost: f64 = 0.0,
+    dag_cost: f64 = 0.0,
+    num_nodes: usize = 0,
+    is_exact: c_int = 0,
+};
+
+pub fn relSaveSnapshotWithAllocator(allocator: Allocator, h: *const EGraphRelDb) snap.SnapshotError![]u8 {
+    return snap.saveDatabaseSnapshot(allocator, &h.db);
+}
+
+pub fn relLoadSnapshotWithAllocator(allocator: Allocator, bytes: []const u8) snap.SnapshotError!*EGraphRelDb {
+    var loaded_db = try snap.loadDatabaseSnapshot(allocator, bytes);
+    errdefer loaded_db.deinit();
+    const h = try allocator.create(EGraphRelDb);
+    h.* = .{
+        .allocator = allocator,
+        .db = loaded_db,
+    };
+    return h;
+}
+
+pub fn relExtractDagWithAllocator(
+    allocator: Allocator,
+    h: *const EGraphRelDb,
+    c_specs: []const EGraphRelTermSpec,
+    roots: []const u32,
+    optimal_dag: bool,
+    lattice_cost_table: u32,
+) rel_ext_mod.RelExtractError!EGraphRelExtractReport {
+    if (c_specs.len == 0) return error.InvalidTableSpec;
+    if (roots.len == 0) return error.EmptyRoots;
+    const z_specs = try allocator.alloc(rel_ext_mod.TermTableSpec, c_specs.len);
+    defer allocator.free(z_specs);
+    for (c_specs, 0..) |cs, i| {
+        z_specs[i] = .{
+            .table = @enumFromInt(cs.table_id),
+            .output_col = if (cs.output_col == 255) null else cs.output_col,
+            .child_col_mask = if (cs.child_col_mask == 0) null else cs.child_col_mask,
+            .base_cost = cs.base_cost,
+            .cost_col = if (cs.cost_col == 255) null else cs.cost_col,
+        };
+    }
+    const cfg = rel_ext_mod.RelExtractConfig{
+        .lattice_cost_table = if (lattice_cost_table == EGRAPH_INVALID_ID) null else @enumFromInt(lattice_cost_table),
+    };
+    var dag = if (optimal_dag)
+        try rel_ext_mod.extractRelationalDagOptimal(allocator, &h.db, z_specs, roots, cfg)
+    else
+        try rel_ext_mod.extractRelationalTree(allocator, &h.db, z_specs, roots, cfg);
+    defer dag.deinit(allocator);
+    return .{
+        .total_cost = dag.total_cost,
+        .dag_cost = dag.dagCost(),
+        .num_nodes = dag.nodes.items.len,
+        .is_exact = if (dag.is_exact) 1 else 0,
+    };
+}
+
+pub export fn egraph_rel_save_snapshot(
+    db: ?*const EGraphRelDb,
+    out_bytes: ?*?[*]u8,
+    out_len: ?*usize,
+) callconv(.c) c_int {
+    const h = db orelse return EGRAPH_ERR_INVALID_ARGS;
+    const ob = out_bytes orelse return EGRAPH_ERR_INVALID_ARGS;
+    const ol = out_len orelse return EGRAPH_ERR_INVALID_ARGS;
+    const bytes = relSaveSnapshotWithAllocator(defaultAllocator(), h) catch |err| return switch (err) {
+        error.OutOfMemory => EGRAPH_ERR_OUT_OF_MEMORY,
+        else => EGRAPH_ERR_INVALID_SNAPSHOT,
+    };
+    ob.* = if (bytes.len > 0) bytes.ptr else null;
+    ol.* = bytes.len;
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_rel_load_snapshot(
+    bytes: ?[*]const u8,
+    len: usize,
+    out_db: ?*?*EGraphRelDb,
+) callconv(.c) c_int {
+    const b = bytes orelse return EGRAPH_ERR_INVALID_ARGS;
+    const od = out_db orelse return EGRAPH_ERR_INVALID_ARGS;
+    const h = relLoadSnapshotWithAllocator(defaultAllocator(), b[0..len]) catch |err| return switch (err) {
+        error.OutOfMemory => EGRAPH_ERR_OUT_OF_MEMORY,
+        else => EGRAPH_ERR_INVALID_SNAPSHOT,
+    };
+    od.* = h;
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_rel_extract_dag(
+    db: ?*const EGraphRelDb,
+    specs: ?[*]const EGraphRelTermSpec,
+    num_specs: usize,
+    roots: ?[*]const u32,
+    num_roots: usize,
+    optimal_dag: c_int,
+    lattice_cost_table: u32,
+    out_report: ?*EGraphRelExtractReport,
+) callconv(.c) c_int {
+    const h = db orelse return EGRAPH_ERR_INVALID_ARGS;
+    const sp = specs orelse return EGRAPH_ERR_INVALID_ARGS;
+    const rt = roots orelse return EGRAPH_ERR_INVALID_ARGS;
+    const orp = out_report orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (num_specs == 0 or num_roots == 0) return EGRAPH_ERR_INVALID_ARGS;
+    orp.* = relExtractDagWithAllocator(
+        defaultAllocator(),
+        h,
+        sp[0..num_specs],
+        rt[0..num_roots],
+        optimal_dag != 0,
+        lattice_cost_table,
+    ) catch |err| return switch (err) {
+        error.OutOfMemory => EGRAPH_ERR_OUT_OF_MEMORY,
+        error.InvalidTableSpec, error.EmptyRoots, error.UnreachableRoot => EGRAPH_ERR_INVALID_ARGS,
+        error.CyclicOrUnsatisfiable => EGRAPH_ERR_INTERNAL,
+    };
     return EGRAPH_OK;
 }

@@ -571,6 +571,20 @@ pub const DslSession = struct {
                 else => return error.SyntaxError,
             };
             return self.cmdLoadSnapshot(path, true);
+        } else if (std.mem.eql(u8, head, "save-db")) {
+            if (list.len != 2) return error.ArityMismatch;
+            const path = switch (list[1]) {
+                .str => |s| s,
+                else => return error.SyntaxError,
+            };
+            return self.cmdSaveDbSnapshot(path);
+        } else if (std.mem.eql(u8, head, "load-db")) {
+            if (list.len != 2) return error.ArityMismatch;
+            const path = switch (list[1]) {
+                .str => |s| s,
+                else => return error.SyntaxError,
+            };
+            return self.cmdLoadDbSnapshot(path);
         } else if (std.mem.eql(u8, head, "verify-snapshot")) {
             if (list.len != 2) return error.ArityMismatch;
             const path = switch (list[1]) {
@@ -1874,6 +1888,10 @@ pub const DslSession = struct {
                 self.slotted = loaded;
                 _ = &loaded;
             },
+            .unified_v3 => {
+                if (force_slotted) return error.InvalidMagic;
+                try self.installLoadedDb(bytes);
+            },
             .egraph_v1 => {
                 if (force_slotted) return error.InvalidMagic;
                 var loaded = try snap.loadSnapshot(DynNode, NoAnalysis, self.allocator, bytes);
@@ -1890,6 +1908,61 @@ pub const DslSession = struct {
         }
     }
 
+    fn cmdSaveDbSnapshot(self: *DslSession, path: []const u8) DslError!void {
+        _ = try self.db.rebuild();
+        const bytes = try snap.saveDatabaseSnapshot(self.allocator, &self.db);
+        if (self.file_hooks) |hooks| {
+            defer self.allocator.free(bytes);
+            hooks.writeFile(hooks.ctx, path, bytes) catch return error.SnapshotIoError;
+            return;
+        }
+        errdefer self.allocator.free(bytes);
+        if (self.mem_snapshots.getPtr(path)) |existing| {
+            self.allocator.free(existing.*);
+            existing.* = bytes;
+        } else {
+            const pcopy = try self.allocator.dupe(u8, path);
+            errdefer self.allocator.free(pcopy);
+            try self.mem_snapshots.put(self.allocator, pcopy, bytes);
+        }
+    }
+
+    fn installLoadedDb(self: *DslSession, bytes: []const u8) DslError!void {
+        var loaded = try snap.loadDatabaseSnapshot(self.allocator, bytes);
+        errdefer loaded.deinit();
+        var new_names: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (new_names.items) |n| self.allocator.free(n);
+            new_names.deinit(self.allocator);
+        }
+        var new_map: std.StringHashMapUnmanaged(rel.TableId) = .empty;
+        errdefer new_map.deinit(self.allocator);
+        for (loaded.tables.items, 0..) |*tbl, i| {
+            const ncopy = try self.allocator.dupe(u8, tbl.spec.name);
+            errdefer self.allocator.free(ncopy);
+            try new_names.append(self.allocator, ncopy);
+            try new_map.put(self.allocator, ncopy, @enumFromInt(@as(u32, @intCast(i))));
+        }
+        // Infallible swap (DslSession owns table name strings in `rel_names`):
+        for (self.rel_names.items) |n| self.allocator.free(n);
+        self.rel_names.deinit(self.allocator);
+        self.rel_by_name.deinit(self.allocator);
+        self.rel_names = new_names;
+        self.rel_by_name = new_map;
+        self.db.deinit();
+        self.db = loaded;
+    }
+
+    fn cmdLoadDbSnapshot(self: *DslSession, path: []const u8) DslError!void {
+        var owned_bytes: ?[]u8 = null;
+        defer if (owned_bytes) |b| self.allocator.free(b);
+        const bytes: []const u8 = if (self.file_hooks) |hooks| blk: {
+            owned_bytes = hooks.readFile(hooks.ctx, self.allocator, path) catch return error.SnapshotIoError;
+            break :blk owned_bytes.?;
+        } else self.mem_snapshots.get(path) orelse return error.SnapshotIoError;
+        try self.installLoadedDb(bytes);
+    }
+
     fn cmdVerifySnapshot(self: *DslSession, path: []const u8, out_buf: *std.ArrayList(u8)) DslError!void {
         var owned_bytes: ?[]u8 = null;
         defer if (owned_bytes) |b| self.allocator.free(b);
@@ -1903,6 +1976,7 @@ pub const DslSession = struct {
         switch (hdr) {
             .egraph_v1 => try out_buf.appendSlice(self.allocator, "ok EGRPH01\n"),
             .slotted_v2 => try out_buf.appendSlice(self.allocator, "ok EGRPH02\n"),
+            .unified_v3 => try out_buf.appendSlice(self.allocator, "ok EGRPH03\n"),
         }
     }
 

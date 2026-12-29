@@ -151,6 +151,33 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
             return self.runWithPoolInternal(egraph, rules, external_pool, null);
         }
 
+        /// Runs `rules` inside an incremental O(delta) `EGraph.checkpoint()` scope,
+        /// invokes `accept_fn(ctx, egraph, &report)`, and either commits (`true`) or
+        /// rolls back in O(delta) (`false`) without cloning the whole e-graph!
+        pub fn runSpeculative(
+            self: Self,
+            egraph: *EG,
+            rules: []const RW,
+            ctx: anytype,
+            comptime accept_fn: fn (@TypeOf(ctx), *const EG, *const RunReport) bool,
+        ) Allocator.Error!struct { report: RunReport, accepted: bool } {
+            const cp = try egraph.checkpoint();
+            var settled = false;
+            errdefer if (!settled) {
+                egraph.rollback(cp) catch {};
+            };
+            var rep = try self.runWithPool(egraph, rules, null);
+            errdefer rep.deinit(egraph.allocator);
+            if (accept_fn(ctx, egraph, &rep)) {
+                try egraph.commitCheckpoint(cp);
+                settled = true;
+                return .{ .report = rep, .accepted = true };
+            }
+            try egraph.rollback(cp);
+            settled = true;
+            return .{ .report = rep, .accepted = false };
+        }
+
         fn runWithPoolInternal(
             self: Self,
             egraph: *EG,

@@ -584,6 +584,42 @@ Three paired Linux `wait4` trials comparing Zig G19b/c (`bench/g19.zig`) vs unmo
 - **Strict C99 dynamic link:** `cc -std=c99 -O2 -Wall -Wextra -Werror` passes `bench/c99_g14.c`, `bench/c99_g15.c`, `bench/c99_g17.c`, `bench/c99_g18.c`, and `bench/c99_g19.c` (`C99_G19_REL_FREEJOIN_OK`).
 - **CLI v1.3.0 checks:** `--version` (`1.3.0`), **9/9** `bench/dsl/*.eg` scripts (incl. `g19_v13_showcase.eg`), `--format json` positive & negative error JSON.
 
+---
+
+## G20 (`v1.4.0`): Relational Exact DAG Extraction, Streaming `EGRPH03` Snapshots, and O(delta) Checkpoints
+
+G20 bumps `egraph` to `v1.4.0` (zero external dependencies, 100% consumer API compatible, `src/proof_verifier.zig` unchanged at **234 lines < 250**) with three major upgrades:
+
+1. **Unified Relational `Database` Exact Tree & Shared-DAG Extractor (`src/relational_extract.zig`, `src/relational.zig`):**
+   - `extractRelationalTree` runs a zero-boxing dirty-worklist fixed-point extractor over CSR parent adjacency (guaranteed acyclic on cyclic relational e-graphs).
+   - `extractRelationalDagOptimal` projects the canonical reachable term cone into a compact POD e-graph and dispatches to `treewidth.extractOptimalAuto` (Min-Fill Treewidth DP + Mandatory-Cut Branch-and-Bound), supporting multi-root sharing, custom `cost_fn`, subsumed rows, and external semilattice cost tables (`:merge min` / `:merge max` / custom).
+2. **Zero-Copy Streaming Binary `EGRPH03` Unified Snapshots (`src/snapshot.zig`, `src/cli_dsl.zig`, `src/c_abi.zig`, `include/egraph.h`):**
+   - Streams bulk SoA `u32` column slices, alive/subsumption bitsets, union-find arrays, epoch offsets, and semilattice merge policies directly into SHA-256 (`streamDatabaseSnapshot`, `saveDatabaseSnapshot`, `loadDatabaseSnapshot`, `saveUnifiedSnapshot`, `loadUnifiedSnapshot`, backward-compatible `verifyAnySnapshot`), plus CLI `(save-db)`/`(load-db)` and C99 `egraph_rel_save_snapshot` / `egraph_rel_load_snapshot` / `egraph_rel_extract_dag`.
+3. **Incremental O(delta) Push/Pop Checkpoint Scopes (`src/egraph.zig`, `src/runner.zig`):**
+   - Adds nested `checkpoint()` / `rollback()` / `commitCheckpoint()` undo-log scopes and `Runner.runSpeculative()` with zero overhead when inactive (`checkpoint_active == false`), rolling back union-find merges, hashcons mutations, origin nodes, parent handles, and touched pre-checkpoint classes in O(delta) without cloning the graph.
+
+### 1. Paired Head-to-Head Results: G20a Relational Extraction & G20b `EGRPH03` vs Rust `egglog 3.0.0`
+
+Three paired Linux `wait4` trials comparing Zig G20 (`bench/g20.zig`) vs unmodified Rust `egglog 3.0.0` (`04249aea16fe81575301e8e8efa48d879d757d1d`, `bench/egglog_g20_extract_snap.rs`, calling internal `EGraph::extract_value` with zero S-expr printing):
+
+| Workload (3 paired trials) | **Zig `egraph v1.4.0` ReleaseFast** | Unmodified Rust `egglog 3.0.0` | Speedup & Exactness |
+| --- | ---: | ---: | --- |
+| **G20a. 16L ML Residual DAG (Tree / Exact-DAG)** | **0.020–0.022 / 0.253–0.292 ms** (`dag_cost=209`, `65` nodes) | `extract_value`: **0.054–0.056 ms** (`98` nodes, `tree_cost=1,114,097`) | **2.5×–2.8× faster Tree** · exact shared DAG |
+| **G20a. 32L ML Residual DAG (Tree / Exact-DAG)** | **0.013–0.015 / 0.411–0.450 ms** (`dag_cost=417`, `129` nodes) | `extract_value`: **0.085–0.086 ms** (`194` nodes, `tree_cost=7.3e10`) | **5.7×–6.5× faster Tree** · exact shared DAG |
+| **G20a. 64L ML Residual DAG (Tree / Exact-DAG)** | **0.050–0.056 / 0.922–1.042 ms** (`dag_cost=833`, **`257` nodes**) | `extract_value`: **0.149 ms** (**`394` unfused nodes**, `u64::MAX` overflow!) | **2.7×–3.0× faster Tree** · **35% fewer nodes** (`exact=true`) |
+| **G20a. Child Peak RSS (`wait4 ru_maxrss`)** | **10.38–10.50 MiB** (`10,624–10,752 KiB`) | **10.62 MiB** (`10,880 KiB`) | Lower Peak RSS |
+| **G20b. `EGRPH03` 100,419 Rows (save / sha256 / load)** | **0.768–0.783 / 0.518–0.524 / 2.990–4.096 ms** (`797.2 KiB`) | 100k remat: **75.692–76.615 ms** (Zig remat: `15.18–18.61 ms`) | **18.5×–25.5× faster load** vs `egglog` (`4.5×–5.1×` vs Zig) |
+| **G20b. Child Peak RSS (`wait4 ru_maxrss`)** | **12.36–12.37 MiB** (`12,660–12,664 KiB`) | **19.28–19.29 MiB** (`19,744–19,748 KiB`) | **36% lower Peak RSS** |
+| **G20c. O(delta) `checkpoint()` + 64 Rewrites + `rollback()` (50k nodes)** | **62.3–64.0 µs** (`17.12 MiB` RSS, `checkInvariants()` PASS) | Full snapshot clone+reload: **7,675–8,117 µs** | **121.4×–126.9× faster** speculative rollback |
+
+### 2. Final G20 (`v1.4.0`) Validation & Reproducible Commands
+
+- **Debug & ReleaseSafe full suite:** **158/158 passed**, 0 leaks, exhaustive `checkAllAllocationFailures` OOM across relational extraction, `EGRPH03` streaming/unified snapshots, nested O(delta) checkpoints, and C99 `egraph_rel_*`.
+- **Standalone `ProofVerifier` size:** **234 lines** (`< 250` lines, zero `EGraph`/`AcEGraph`/`SlottedEGraph`/`UnionFind` imports).
+- **ReleaseSafe build:** **8/8 steps** (`zig-out/bin/egraph` v1.4.0, `libegraph.a`, `libegraph.so`, `include/egraph.h`).
+- **Strict C99 dynamic link:** `cc -std=c99 -O2 -Wall -Wextra -Werror` passes `bench/c99_g14.c`, `bench/c99_g15.c`, `bench/c99_g17.c`, `bench/c99_g18.c`, `bench/c99_g19.c`, and `bench/c99_g20.c` (`C99_G20_EGRPH03_EXTRACT_OK`).
+- **CLI v1.4.0 checks:** `--version` (`1.4.0`), **10/10** `bench/dsl/*.eg` scripts (incl. `g20_v14_showcase.eg`), `--format json` positive & negative error JSON.
+
 ```bash
 cd /home/passchaos/project-z/egraph
 ZIG=/nav_env/tmp/opencode/zig-aarch64-linux-0.16.0/zig

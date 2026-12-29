@@ -229,6 +229,114 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
         // Optional zero-overhead explanation forest (`null` by default = 0 allocations, 0 ns).
         explanations: ?*ExplanationForest(Language) = null,
 
+        // G20 Incremental O(delta) Push/Pop Checkpoint Undo Hooks (`null` by default = 0 bytes,
+        // 0 allocations, 0 compiled undo generics unless `checkpoint()` is actually called!).
+        undo_hooks: ?*UndoHooks = null,
+
+        pub const CheckpointToken = struct {
+            depth: usize,
+        };
+
+        const UndoHooks = struct {
+            min_parent_len: usize = 0,
+            depth: usize = 0,
+            deinit_fn: *const fn (*Self) void,
+            record_class_fn: *const fn (*Self, Id) Allocator.Error!void,
+            record_hashcons_fn: *const fn (*Self, Language, ?Id) Allocator.Error!void,
+            record_origin_fn: *const fn (*Self, Id) Allocator.Error!void,
+            record_parent_next_fn: *const fn (*Self, u32) Allocator.Error!void,
+            record_uf_merge_fn: *const fn (*Self, Id) Allocator.Error!void,
+        };
+
+        const HashconsUndo = struct {
+            key: Language,
+            prev_val: ?Id,
+        };
+
+        const OriginUndo = struct {
+            id: Id,
+            old_node: Language,
+        };
+
+        const ParentNextUndo = struct {
+            idx: u32,
+            old_next: u32,
+        };
+
+        const SavedClass = struct {
+            is_slab_singleton: bool,
+            heap_nodes: []Language,
+            parent_head: u32,
+            parent_tail: u32,
+            data: Analysis.Data,
+
+            fn deinit(self: *SavedClass, allocator: Allocator, analysis: *Analysis) void {
+                if (!self.is_slab_singleton and self.heap_nodes.len > 0) {
+                    if (comptime lang_mod.hasCustomDeinit(Language)) {
+                        for (self.heap_nodes) |*n| lang_mod.deinitNode(Language, n, allocator);
+                    }
+                    allocator.free(self.heap_nodes);
+                }
+                analysis_mod.callDeinitData(Analysis, analysis, &self.data, allocator);
+            }
+        };
+
+        const CheckpointFrame = struct {
+            slab_len: usize,
+            parent_pool_len: usize,
+            parent_free_head: u32,
+            total_nodes: usize,
+            clean: bool,
+            memo_version: u64,
+            current_epoch: u64,
+            modified_log_len: usize,
+            epoch_starts_len: usize,
+            saved_pending: []Id = &.{},
+            saved_analysis_pending: []Id = &.{},
+            saved_dirty_classes: []Id = &.{},
+            saved_classes: std.AutoHashMapUnmanaged(Id, SavedClass) = .empty,
+            uf_merges: std.ArrayList(Id) = .empty,
+            hashcons_edits: std.ArrayList(HashconsUndo) = .empty,
+            origin_edits: std.ArrayList(OriginUndo) = .empty,
+            parent_next_edits: std.ArrayList(ParentNextUndo) = .empty,
+
+            fn deinit(self: *CheckpointFrame, allocator: Allocator, analysis: *Analysis) void {
+                if (self.saved_pending.len > 0) allocator.free(self.saved_pending);
+                if (self.saved_analysis_pending.len > 0) allocator.free(self.saved_analysis_pending);
+                if (self.saved_dirty_classes.len > 0) allocator.free(self.saved_dirty_classes);
+                var it = self.saved_classes.valueIterator();
+                while (it.next()) |sc| sc.deinit(allocator, analysis);
+                self.saved_classes.deinit(allocator);
+                self.uf_merges.deinit(allocator);
+                if (comptime lang_mod.hasCustomDeinit(Language)) {
+                    for (self.hashcons_edits.items) |*e| lang_mod.deinitNode(Language, &e.key, allocator);
+                    for (self.origin_edits.items) |*e| lang_mod.deinitNode(Language, &e.old_node, allocator);
+                }
+                self.hashcons_edits.deinit(allocator);
+                self.origin_edits.deinit(allocator);
+                self.parent_next_edits.deinit(allocator);
+            }
+        };
+
+        const UndoState = struct {
+            hooks: UndoHooks,
+            stack: std.ArrayList(CheckpointFrame) = .empty,
+
+            fn fromHooks(uh: *UndoHooks) *UndoState {
+                return @fieldParentPtr("hooks", uh);
+            }
+
+            fn destroy(self: *Self) void {
+                if (self.undo_hooks) |uh| {
+                    const st = fromHooks(uh);
+                    for (st.stack.items) |*cp| cp.deinit(self.allocator, &self.analysis);
+                    st.stack.deinit(self.allocator);
+                    self.allocator.destroy(st);
+                    self.undo_hooks = null;
+                }
+            }
+        };
+
         pub fn init(allocator: Allocator) Self {
             return initWithAnalysis(allocator, .{});
         }
@@ -283,6 +391,10 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
             self.epoch_starts.deinit(self.allocator);
             self.delta_nodes.deinit(self.allocator);
 
+            if (self.undo_hooks) |uh| {
+                uh.deinit_fn(self);
+            }
+
             if (self.explanations) |ex| {
                 ex.deinit(self.allocator);
                 self.allocator.destroy(ex);
@@ -330,8 +442,423 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
         }
 
         inline fn freeParentPoolSlot(self: *Self, idx: u32) void {
+            if (self.undo_hooks) |uh| {
+                if (idx < uh.min_parent_len) return;
+            }
             self.parent_pool.items[idx].next = self.parent_free_head;
             self.parent_free_head = idx;
+        }
+
+        inline fn topCheckpoint(self: *Self) *CheckpointFrame {
+            const st = UndoState.fromHooks(self.undo_hooks.?);
+            return &st.stack.items[st.stack.items.len - 1];
+        }
+
+        noinline fn recordClassMutationSlow(self: *Self, cid: Id) Allocator.Error!void {
+            const cp = self.topCheckpoint();
+            if (cid.index() >= cp.slab_len) return;
+            const gop = try cp.saved_classes.getOrPut(self.allocator, cid);
+            if (gop.found_existing) return;
+            errdefer _ = cp.saved_classes.remove(cid);
+            const cls = self.getClassConstPtrCanonical(cid) orelse {
+                _ = cp.saved_classes.remove(cid);
+                return;
+            };
+            var heap_nodes: []Language = &.{};
+            const is_slab = !cls.nodes.isHeap() and (comptime !lang_mod.hasCustomDeinit(Language));
+            if (!is_slab and cls.nodes.items.len > 0) {
+                heap_nodes = try self.allocator.alloc(Language, cls.nodes.items.len);
+                var cloned: usize = 0;
+                errdefer {
+                    if (comptime lang_mod.hasCustomDeinit(Language)) {
+                        for (heap_nodes[0..cloned]) |*n| lang_mod.deinitNode(Language, n, self.allocator);
+                    }
+                    self.allocator.free(heap_nodes);
+                }
+                for (cls.nodes.items, 0..) |n, i| {
+                    heap_nodes[i] = try lang_mod.cloneNode(Language, n, self.allocator);
+                    cloned += 1;
+                }
+            }
+            const data_copy: Analysis.Data = if (comptime @hasDecl(Analysis, "cloneData"))
+                try Analysis.cloneData(cls.data, self.allocator)
+            else
+                cls.data;
+            gop.value_ptr.* = .{
+                .is_slab_singleton = is_slab,
+                .heap_nodes = heap_nodes,
+                .parent_head = cls.parent_head,
+                .parent_tail = cls.parent_tail,
+                .data = data_copy,
+            };
+        }
+
+        inline fn recordClassMutation(self: *Self, cid: Id) Allocator.Error!void {
+            if (self.undo_hooks) |uh| return uh.record_class_fn(self, cid);
+        }
+
+        noinline fn recordHashconsMutationSlow(self: *Self, key: Language, prev_val: ?Id) Allocator.Error!void {
+            const cp = self.topCheckpoint();
+            var kcopy = try lang_mod.cloneNode(Language, key, self.allocator);
+            errdefer lang_mod.deinitNode(Language, &kcopy, self.allocator);
+            try cp.hashcons_edits.append(self.allocator, .{ .key = kcopy, .prev_val = prev_val });
+        }
+
+        inline fn recordHashconsMutation(self: *Self, key: Language, prev_val: ?Id) Allocator.Error!void {
+            if (self.undo_hooks) |uh| return uh.record_hashcons_fn(self, key, prev_val);
+        }
+
+        noinline fn recordOriginMutationSlow(self: *Self, id: Id) Allocator.Error!void {
+            const cp = self.topCheckpoint();
+            if (id.index() >= cp.slab_len) return;
+            var ncopy = try lang_mod.cloneNode(Language, self.originNodeConstPtr(id).*, self.allocator);
+            errdefer lang_mod.deinitNode(Language, &ncopy, self.allocator);
+            try cp.origin_edits.append(self.allocator, .{ .id = id, .old_node = ncopy });
+        }
+
+        inline fn recordOriginMutation(self: *Self, id: Id) Allocator.Error!void {
+            if (self.undo_hooks) |uh| return uh.record_origin_fn(self, id);
+        }
+
+        noinline fn recordParentNextMutationSlow(self: *Self, idx: u32) Allocator.Error!void {
+            const cp = self.topCheckpoint();
+            if (idx >= cp.parent_pool_len) return;
+            try cp.parent_next_edits.append(self.allocator, .{ .idx = idx, .old_next = self.parent_pool.items[idx].next });
+        }
+
+        inline fn recordParentNextMutation(self: *Self, idx: u32) Allocator.Error!void {
+            if (self.undo_hooks) |uh| return uh.record_parent_next_fn(self, idx);
+        }
+
+        noinline fn recordUfMergeSlow(self: *Self, loser: Id) Allocator.Error!void {
+            const cp = self.topCheckpoint();
+            if (loser.index() >= cp.slab_len) return;
+            try cp.uf_merges.append(self.allocator, loser);
+        }
+
+        inline fn recordUfMerge(self: *Self, loser: Id) Allocator.Error!void {
+            if (self.undo_hooks) |uh| return uh.record_uf_merge_fn(self, loser);
+        }
+
+        noinline fn hashconsSetLogged(self: *Self, key: Language, val: Id) Allocator.Error!void {
+            if (self.hashcons.getPtr(key)) |hc_val| {
+                if (hc_val.* != val) {
+                    try self.recordHashconsMutation(key, hc_val.*);
+                    hc_val.* = val;
+                }
+            } else {
+                try self.recordHashconsMutation(key, null);
+                var hc_key = try lang_mod.cloneNode(Language, key, self.allocator);
+                errdefer lang_mod.deinitNode(Language, &hc_key, self.allocator);
+                try self.hashcons.put(self.allocator, hc_key, val);
+            }
+        }
+
+        noinline fn hashconsRemoveLogged(self: *Self, key: Language) Allocator.Error!void {
+            if (self.undo_hooks) |uh| {
+                if (self.hashcons.get(key)) |old_v| {
+                    try uh.record_hashcons_fn(self, key, old_v);
+                } else return;
+            }
+            if (self.hashcons.fetchRemove(key)) |removed| {
+                var old_key = removed.key;
+                lang_mod.deinitNode(Language, &old_key, self.allocator);
+            }
+        }
+
+        /// Pushes an incremental O(delta) undo checkpoint onto the e-graph.
+        /// Subsequent `add`, `union_`, `rebuild`, and `Runner` mutations log only
+        /// touched pre-checkpoint state (zero full-graph cloning!). Supports nested
+        /// checkpoints. Call `commitCheckpoint(tok)` to keep changes or
+        /// `rollback(tok)` to restore exact pre-checkpoint state in O(delta).
+        pub noinline fn checkpoint(self: *Self) Allocator.Error!CheckpointToken {
+            if (!self.has_unions and self.slab_len > 0) {
+                try self.materializeUnionArrays();
+            }
+            const saved_pending: []Id = if (self.pending.items.len > 0) try self.allocator.dupe(Id, self.pending.items) else &.{};
+            errdefer if (saved_pending.len > 0) self.allocator.free(saved_pending);
+            const saved_ap: []Id = if (self.analysis_pending.items.len > 0) try self.allocator.dupe(Id, self.analysis_pending.items) else &.{};
+            errdefer if (saved_ap.len > 0) self.allocator.free(saved_ap);
+            const saved_dc: []Id = if (self.dirty_classes.items.len > 0) try self.allocator.dupe(Id, self.dirty_classes.items) else &.{};
+            errdefer if (saved_dc.len > 0) self.allocator.free(saved_dc);
+
+            const frame = CheckpointFrame{
+                .slab_len = self.slab_len,
+                .parent_pool_len = self.parent_pool.items.len,
+                .parent_free_head = self.parent_free_head,
+                .total_nodes = self.total_nodes,
+                .clean = self.clean,
+                .memo_version = self.memo_version,
+                .current_epoch = self.current_epoch,
+                .modified_log_len = self.modified_log.items.len,
+                .epoch_starts_len = self.epoch_starts.items.len,
+                .saved_pending = saved_pending,
+                .saved_analysis_pending = saved_ap,
+                .saved_dirty_classes = saved_dc,
+            };
+            var created_state = false;
+            const st: *UndoState = if (self.undo_hooks) |uh|
+                UndoState.fromHooks(uh)
+            else blk: {
+                const ptr = try self.allocator.create(UndoState);
+                ptr.* = .{
+                    .hooks = .{
+                        .min_parent_len = frame.parent_pool_len,
+                        .depth = 0,
+                        .deinit_fn = &UndoState.destroy,
+                        .record_class_fn = &recordClassMutationSlow,
+                        .record_hashcons_fn = &recordHashconsMutationSlow,
+                        .record_origin_fn = &recordOriginMutationSlow,
+                        .record_parent_next_fn = &recordParentNextMutationSlow,
+                        .record_uf_merge_fn = &recordUfMergeSlow,
+                    },
+                };
+                created_state = true;
+                break :blk ptr;
+            };
+            errdefer if (created_state) self.allocator.destroy(st);
+
+            try st.stack.append(self.allocator, frame);
+            st.hooks.depth = st.stack.items.len;
+            self.undo_hooks = &st.hooks;
+            self.parent_free_head = invalid_edge;
+            return .{ .depth = st.stack.items.len };
+        }
+
+        /// Returns the current number of active nested checkpoints.
+        pub inline fn checkpointDepth(self: *const Self) usize {
+            return if (self.undo_hooks) |uh| uh.depth else 0;
+        }
+
+        /// Commits (accepts) the top checkpoint scope (and any nested scopes above `token`).
+        /// If nested inside an outer checkpoint, merges undo records into the outer scope
+        /// so rolling back the outer scope still cleanly reverts committed inner changes!
+        pub noinline fn commitCheckpoint(self: *Self, token: CheckpointToken) Allocator.Error!void {
+            const st = UndoState.fromHooks(self.undo_hooks.?);
+            std.debug.assert(token.depth >= 1 and token.depth <= st.stack.items.len);
+            while (st.stack.items.len >= token.depth) {
+                var top = st.stack.pop().?;
+                if (st.stack.items.len == 0) {
+                    self.parent_free_head = top.parent_free_head;
+                    top.deinit(self.allocator, &self.analysis);
+                    UndoState.destroy(self);
+                    break;
+                }
+                const parent = &st.stack.items[st.stack.items.len - 1];
+                errdefer {
+                    st.stack.appendAssumeCapacity(top);
+                    st.hooks.depth = st.stack.items.len;
+                }
+                try parent.uf_merges.ensureUnusedCapacity(self.allocator, top.uf_merges.items.len);
+                try parent.hashcons_edits.ensureUnusedCapacity(self.allocator, top.hashcons_edits.items.len);
+                try parent.origin_edits.ensureUnusedCapacity(self.allocator, top.origin_edits.items.len);
+                try parent.parent_next_edits.ensureUnusedCapacity(self.allocator, top.parent_next_edits.items.len);
+                try parent.saved_classes.ensureUnusedCapacity(self.allocator, top.saved_classes.count());
+
+                var it = top.saved_classes.iterator();
+                while (it.next()) |entry| {
+                    const cid = entry.key_ptr.*;
+                    if (cid.index() < parent.slab_len and !parent.saved_classes.contains(cid)) {
+                        parent.saved_classes.putAssumeCapacity(cid, entry.value_ptr.*);
+                        entry.value_ptr.* = .{
+                            .is_slab_singleton = true,
+                            .heap_nodes = &.{},
+                            .parent_head = invalid_edge,
+                            .parent_tail = invalid_edge,
+                            .data = undefined,
+                        };
+                    }
+                }
+                for (top.uf_merges.items) |loser| {
+                    if (loser.index() < parent.slab_len) parent.uf_merges.appendAssumeCapacity(loser);
+                }
+                for (top.parent_next_edits.items) |ed| {
+                    if (ed.idx < parent.parent_pool_len) parent.parent_next_edits.appendAssumeCapacity(ed);
+                }
+                for (top.origin_edits.items) |ed| {
+                    if (ed.id.index() < parent.slab_len) {
+                        parent.origin_edits.appendAssumeCapacity(ed);
+                    } else if (comptime lang_mod.hasCustomDeinit(Language)) {
+                        var tmp = ed.old_node;
+                        lang_mod.deinitNode(Language, &tmp, self.allocator);
+                    }
+                }
+                top.origin_edits.clearRetainingCapacity();
+                for (top.hashcons_edits.items) |ed| {
+                    parent.hashcons_edits.appendAssumeCapacity(ed);
+                }
+                top.hashcons_edits.clearRetainingCapacity();
+                top.deinit(self.allocator, &self.analysis);
+                st.hooks.depth = st.stack.items.len;
+            }
+        }
+
+        /// Rolls back all mutations performed since `token` in O(delta) time (unwinding
+        /// any deeper nested checkpoints automatically), restoring exact pre-checkpoint
+        /// union-find, hashcons, classes, parent edges, analysis data, and node counts!
+        pub noinline fn rollback(self: *Self, token: CheckpointToken) Allocator.Error!void {
+            const st = UndoState.fromHooks(self.undo_hooks.?);
+            std.debug.assert(token.depth >= 1 and token.depth <= st.stack.items.len);
+            while (st.stack.items.len >= token.depth) {
+                var cp = st.stack.pop().?;
+                st.hooks.depth = st.stack.items.len;
+                defer cp.deinit(self.allocator, &self.analysis);
+
+                // 1. Replay hashcons mutations in reverse order.
+                var hi = cp.hashcons_edits.items.len;
+                while (hi > 0) {
+                    hi -= 1;
+                    const ev = cp.hashcons_edits.items[hi];
+                    if (ev.prev_val) |prev_id| {
+                        if (self.hashcons.getPtr(ev.key)) |vp| {
+                            vp.* = prev_id;
+                        } else {
+                            var kcopy = try lang_mod.cloneNode(Language, ev.key, self.allocator);
+                            errdefer lang_mod.deinitNode(Language, &kcopy, self.allocator);
+                            try self.hashcons.put(self.allocator, kcopy, prev_id);
+                        }
+                    } else {
+                        if (self.hashcons.fetchRemove(ev.key)) |removed| {
+                            var rk = removed.key;
+                            lang_mod.deinitNode(Language, &rk, self.allocator);
+                        }
+                    }
+                }
+
+                // 2. Restore union-find parent pointers in reverse order.
+                var ui = cp.uf_merges.items.len;
+                while (ui > 0) {
+                    ui -= 1;
+                    const loser = cp.uf_merges.items[ui];
+                    self.unionfind.parents.items[loser.index()] = loser;
+                }
+
+                // 3. Restore mutated origin nodes in `node_slabs` in reverse order.
+                var oi = cp.origin_edits.items.len;
+                while (oi > 0) {
+                    oi -= 1;
+                    const ev = cp.origin_edits.items[oi];
+                    const dst = self.originNodePtr(ev.id);
+                    if (comptime lang_mod.hasCustomDeinit(Language)) {
+                        lang_mod.deinitNode(Language, dst, self.allocator);
+                    }
+                    dst.* = ev.old_node;
+                }
+                cp.origin_edits.clearRetainingCapacity();
+
+                // 4. Restore modified pre-checkpoint `parent_pool` next links & truncate pool.
+                var pi = cp.parent_next_edits.items.len;
+                while (pi > 0) {
+                    pi -= 1;
+                    const ev = cp.parent_next_edits.items[pi];
+                    self.parent_pool.items[ev.idx].next = ev.old_next;
+                }
+                self.parent_pool.shrinkRetainingCapacity(cp.parent_pool_len);
+                self.parent_free_head = cp.parent_free_head;
+
+                // 5. Remove all classes created after `cp.slab_len` from dense class arrays.
+                var ci: usize = self.class_ids.items.len;
+                while (ci > 0) {
+                    ci -= 1;
+                    const cid = self.class_ids.items[ci];
+                    if (cid.index() >= cp.slab_len) {
+                        self.class_values.items[ci].deinit(self.allocator, &self.analysis);
+                        const last = self.class_ids.items.len - 1;
+                        if (ci != last) {
+                            const moved_id = self.class_ids.items[last];
+                            self.class_ids.items[ci] = moved_id;
+                            self.class_values.items[ci] = self.class_values.items[last];
+                            if (self.has_unions) self.class_slots.items[moved_id.index()] = @intCast(ci);
+                        }
+                        _ = self.class_ids.pop();
+                        _ = self.class_values.pop();
+                        if (self.has_unions and cid.index() < self.class_slots.items.len) {
+                            self.class_slots.items[cid.index()] = invalid_slot;
+                        }
+                    }
+                }
+
+                // Deinit origin nodes for discarded Ids `cp.slab_len .. self.slab_len`.
+                if (comptime lang_mod.hasCustomDeinit(Language)) {
+                    for (cp.slab_len..self.slab_len) |idx| {
+                        lang_mod.deinitNode(Language, &self.node_slabs.items[idx >> slab_shift][idx & slab_mask], self.allocator);
+                    }
+                }
+                self.slab_len = cp.slab_len;
+                if (self.has_unions) {
+                    self.unionfind.parents.shrinkRetainingCapacity(cp.slab_len);
+                    self.class_slots.shrinkRetainingCapacity(cp.slab_len);
+                }
+
+                // 6. Restore every touched pre-checkpoint class (updating live slots or re-inserting losers).
+                var sit = cp.saved_classes.iterator();
+                while (sit.next()) |entry| {
+                    const cid = entry.key_ptr.*;
+                    const sc = entry.value_ptr.*;
+                    const restored_nodes: NodeList = if (sc.is_slab_singleton)
+                        .{
+                            .items = @as([*]Language, @ptrCast(self.originNodePtr(cid)))[0..1],
+                            .capacity = 0,
+                        }
+                    else
+                        .{
+                            .items = sc.heap_nodes,
+                            .capacity = @intCast(sc.heap_nodes.len),
+                        };
+                    const restored_cls = EClass{
+                        .nodes = restored_nodes,
+                        .id = cid,
+                        .parent_head = sc.parent_head,
+                        .parent_tail = sc.parent_tail,
+                        .data = sc.data,
+                    };
+                    entry.value_ptr.* = .{
+                        .is_slab_singleton = true,
+                        .heap_nodes = &.{},
+                        .parent_head = invalid_edge,
+                        .parent_tail = invalid_edge,
+                        .data = undefined,
+                    };
+
+                    const cur_slot: u32 = if (self.has_unions) self.class_slots.items[cid.index()] else @intCast(cid.index());
+                    if (cur_slot != invalid_slot and cur_slot < self.class_values.items.len and self.class_ids.items[cur_slot] == cid) {
+                        self.class_values.items[cur_slot].deinit(self.allocator, &self.analysis);
+                        self.class_values.items[cur_slot] = restored_cls;
+                    } else {
+                        const new_slot: u32 = @intCast(self.class_ids.items.len);
+                        try self.class_ids.append(self.allocator, cid);
+                        try self.class_values.append(self.allocator, restored_cls);
+                        if (self.has_unions) self.class_slots.items[cid.index()] = new_slot;
+                    }
+                }
+
+                // 7. Restore pending queues, scalars, epochs, and mark op_index dirty.
+                self.total_nodes = cp.total_nodes;
+                self.clean = cp.clean;
+                self.memo_version = cp.memo_version;
+                self.pending.clearRetainingCapacity();
+                if (cp.saved_pending.len > 0) try self.pending.appendSlice(self.allocator, cp.saved_pending);
+                self.analysis_pending.clearRetainingCapacity();
+                if (cp.saved_analysis_pending.len > 0) try self.analysis_pending.appendSlice(self.allocator, cp.saved_analysis_pending);
+                self.dirty_classes.clearRetainingCapacity();
+                if (cp.saved_dirty_classes.len > 0) try self.dirty_classes.appendSlice(self.allocator, cp.saved_dirty_classes);
+                if (self.op_index_enabled) self.op_index_dirty = true;
+                if (self.epoch_tracking) {
+                    self.current_epoch = cp.current_epoch;
+                    if (cp.modified_log_len <= self.modified_log.items.len) {
+                        self.modified_log.shrinkRetainingCapacity(cp.modified_log_len);
+                    }
+                    if (cp.epoch_starts_len <= self.epoch_starts.items.len) {
+                        self.epoch_starts.shrinkRetainingCapacity(cp.epoch_starts_len);
+                    }
+                    self.delta_nodes.reset();
+                }
+
+                if (st.stack.items.len == 0) {
+                    UndoState.destroy(self);
+                    break;
+                }
+            }
         }
 
         fn pushParentId(self: *Self, child_class: *EClass, parent_id: Id) Allocator.Error!void {
@@ -540,6 +1067,7 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
         /// Returns the canonical representative `Id` for `id` with single-pass path halving.
         pub inline fn findMut(self: *Self, id: Id) Id {
             if (!self.has_unions) return id;
+            if (self.undo_hooks != null) return self.unionfind.find(id);
             return self.unionfind.findMut(id);
         }
 
@@ -1064,6 +1592,14 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
                 try self.op_index.append(self.allocator, tag, id);
             }
 
+            if (self.undo_hooks != null) {
+                try self.recordHashconsMutation(node, null);
+                for (raw_children, 0..) |child_id, idx| {
+                    if (idx > 0 and isDuplicateChild(raw_children[0..idx], child_id)) continue;
+                    try self.recordClassMutation(child_id);
+                }
+            }
+
             // === INFALLIBLE COMMIT PHASE ===
             const slab_slot = &self.node_slabs.items[slab_idx >> slab_shift][slab_idx & slab_mask];
             slab_slot.* = node;
@@ -1265,6 +1801,14 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
                 try self.op_index.append(self.allocator, tag, id);
             }
 
+            if (self.undo_hooks != null) {
+                try self.recordHashconsMutation(node, null);
+                for (raw_children, 0..) |child_id, idx| {
+                    if (idx > 0 and isDuplicateChild(raw_children[0..idx], child_id)) continue;
+                    try self.recordClassMutation(child_id);
+                }
+            }
+
             // === INFALLIBLE COMMIT PHASE ===
             slab_slot.* = origin_copy;
             self.slab_len += 1;
@@ -1433,6 +1977,15 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
                 try ex.ensureEdgeCapacity(self.allocator);
             }
 
+            if (self.undo_hooks != null) {
+                try self.recordClassMutation(winner);
+                try self.recordClassMutation(loser);
+                try self.recordUfMerge(loser);
+                if (loser_class.parent_head != invalid_edge and winner_class.parent_head != invalid_edge) {
+                    try self.recordParentNextMutation(winner_class.parent_tail);
+                }
+            }
+
             const did_merge = try analysis_mod.callMerge(Analysis, &self.analysis, &winner_class.data, loser_class.data);
 
             // Infallible commit phase:
@@ -1588,10 +2141,8 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
                         const pid = self.parent_pool.items[cur].parent_id;
                         const p_node = self.originNodePtr(pid);
                         if (self.hasNonCanonicalChild(p_node)) {
-                            if (self.hashcons.fetchRemove(p_node.*)) |removed| {
-                                var old_key = removed.key;
-                                lang_mod.deinitNode(Language, &old_key, self.allocator);
-                            }
+                            try self.recordOriginMutation(pid);
+                            try self.hashconsRemoveLogged(p_node.*);
                             self.canonicalizeNode(p_node);
                         }
                         cur = self.parent_pool.items[cur].next;
@@ -1616,9 +2167,10 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
 
                 // G18 Parallel Work-Stealing Phase 3b: disjoint e-class canonicalization & dedup!
                 const use_par_p3b = comptime !lang_mod.hasCustomDeinit(Language);
-                if (use_par_p3b and pool != null and pool.?.num_workers > 1 and self.scratch_worklist.items.len >= 256) {
+                if (self.undo_hooks == null and use_par_p3b and pool != null and pool.?.num_workers > 1 and self.scratch_worklist.items.len >= 256) {
                     try self.parallelCanonicalizeDirtyClasses(pool.?, self.scratch_worklist.items);
                 } else for (self.scratch_worklist.items) |cid| {
+                    try self.recordClassMutation(cid);
                     const eclass = self.getClassPtrCanonical(cid) orelse continue;
                     const old_len = eclass.nodes.items.len;
 
@@ -1626,19 +2178,11 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
                     if (old_len == 1) {
                         const node = &eclass.nodes.items[0];
                         if (self.hasNonCanonicalChild(node)) {
-                            if (self.hashcons.fetchRemove(node.*)) |removed| {
-                                var old_key = removed.key;
-                                lang_mod.deinitNode(Language, &old_key, self.allocator);
-                            }
+                            if (!eclass.nodes.isHeap()) try self.recordOriginMutation(cid);
+                            try self.hashconsRemoveLogged(node.*);
                             self.canonicalizeNode(node);
                         }
-                        if (self.hashcons.getPtr(node.*)) |hc_val| {
-                            hc_val.* = cid;
-                        } else {
-                            var hc_key = try lang_mod.cloneNode(Language, node.*, self.allocator);
-                            errdefer lang_mod.deinitNode(Language, &hc_key, self.allocator);
-                            try self.hashcons.put(self.allocator, hc_key, cid);
-                        }
+                        try self.hashconsSetLogged(node.*, cid);
                         if (self.epoch_tracking) {
                             try self.modified_log.append(self.allocator, cid);
                             try self.delta_nodes.record(self.allocator, @intCast(lang_mod.opTag(Language, node)), cid);
@@ -1656,23 +2200,14 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
                     var write_idx: usize = 0;
                     for (eclass.nodes.items) |*node| {
                         if (self.hasNonCanonicalChild(node)) {
-                            if (self.hashcons.fetchRemove(node.*)) |removed| {
-                                var old_key = removed.key;
-                                lang_mod.deinitNode(Language, &old_key, self.allocator);
-                            }
+                            try self.hashconsRemoveLogged(node.*);
                             self.canonicalizeNode(node);
                         }
                         const gop = self.scratch_node_dedup.getOrPutAssumeCapacity(node.*);
                         if (!gop.found_existing) {
                             eclass.nodes.items[write_idx] = node.*;
                             write_idx += 1;
-                            if (self.hashcons.getPtr(node.*)) |hc_val| {
-                                hc_val.* = cid;
-                            } else {
-                                var hc_key = try lang_mod.cloneNode(Language, node.*, self.allocator);
-                                errdefer lang_mod.deinitNode(Language, &hc_key, self.allocator);
-                                try self.hashcons.put(self.allocator, hc_key, cid);
-                            }
+                            try self.hashconsSetLogged(node.*, cid);
                         } else {
                             lang_mod.deinitNode(Language, node, self.allocator);
                         }
@@ -1905,6 +2440,7 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
             const old_head = class_ptr.parent_head;
             if (old_head == invalid_edge) return 0;
 
+            try self.recordClassMutation(eclass_id);
             class_ptr.parent_head = invalid_edge;
             class_ptr.parent_tail = invalid_edge;
 
@@ -1939,10 +2475,8 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
                 const p_node_ptr = self.originNodePtr(pid);
                 const children_changed = self.hasNonCanonicalChild(p_node_ptr);
                 if (children_changed) {
-                    if (self.hashcons.fetchRemove(p_node_ptr.*)) |removed| {
-                        var old_key = removed.key;
-                        lang_mod.deinitNode(Language, &old_key, self.allocator);
-                    }
+                    try self.recordOriginMutation(pid);
+                    try self.hashconsRemoveLogged(p_node_ptr.*);
                     self.canonicalizeNode(p_node_ptr);
                 }
 
@@ -1965,18 +2499,11 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
                     }
                     p_class = self.findMut(p_class);
 
-                    if (self.hashcons.getPtr(p_node)) |hc_val| {
-                        hc_val.* = p_class;
-                    } else {
-                        var hc_key = try lang_mod.cloneNode(Language, p_node, self.allocator);
-                        errdefer lang_mod.deinitNode(Language, &hc_key, self.allocator);
-                        try self.hashcons.put(self.allocator, hc_key, p_class);
-                    }
+                    try self.hashconsSetLogged(p_node, p_class);
                 } else {
                     gop.value_ptr.* = pid;
 
-                    if (self.hashcons.getPtr(p_node)) |hc_val| {
-                        const hc_raw = hc_val.*;
+                    if (self.hashcons.get(p_node)) |hc_raw| {
                         const hc_canon = self.findMut(hc_raw);
                         if (hc_canon != p_class) {
                             const lhs_id = if (self.explanations != null) pid else p_class;
@@ -1985,16 +2512,10 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
                                 merges += 1;
                             }
                             p_class = self.findMut(p_class);
-                            if (self.hashcons.getPtr(p_node)) |hc_val2| {
-                                hc_val2.* = p_class;
-                            }
-                        } else {
-                            hc_val.* = p_class;
                         }
+                        try self.hashconsSetLogged(p_node, p_class);
                     } else {
-                        var hc_key = try lang_mod.cloneNode(Language, p_node, self.allocator);
-                        errdefer lang_mod.deinitNode(Language, &hc_key, self.allocator);
-                        try self.hashcons.put(self.allocator, hc_key, p_class);
+                        try self.hashconsSetLogged(p_node, p_class);
                     }
                 }
             }
@@ -2034,6 +2555,7 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
                 self.canonicalizeNode(&tmp_node);
 
                 const new_data = try analysis_mod.callMake(Analysis, &self.analysis, self, &tmp_node);
+                try self.recordClassMutation(p_id);
                 const p_class = self.getClassPtrCanonical(p_id) orelse continue;
                 const did_merge = try analysis_mod.callMerge(Analysis, &self.analysis, &p_class.data, new_data);
                 if (did_merge.a_changed) {

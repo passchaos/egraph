@@ -21,7 +21,9 @@ const id_mod = @import("id.zig");
 const lang_mod = @import("language.zig");
 const analysis_mod = @import("analysis.zig");
 const egraph_mod = @import("egraph.zig");
+const builtin = @import("builtin");
 const slotted_mod = @import("slotted.zig");
+const rel_mod = @import("relational.zig");
 
 pub const Id = id_mod.Id;
 
@@ -29,6 +31,10 @@ pub const magic_bytes: [8]u8 = "EGRPH01\x00".*;
 pub const format_version: u32 = 1;
 pub const slotted_magic_bytes: [8]u8 = "EGRPH02\x00".*;
 pub const slotted_format_version: u32 = 2;
+pub const unified_magic_bytes: [8]u8 = "EGRPH03\x00".*;
+pub const unified_format_version: u32 = 3;
+pub const flag_unified_has_db: u32 = 1 << 0;
+pub const flag_unified_has_egraph: u32 = 1 << 1;
 pub const header_size: usize = 32;
 pub const checksum_size: usize = Sha256.digest_length;
 
@@ -48,6 +54,18 @@ pub const SnapshotError = Allocator.Error || error{
     /// Snapshot payload violates structural invariants (e.g. invalid parent root,
     /// trailing garbage bytes, out-of-range enum tag, or invalid child `Id`).
     CorruptPayload,
+    /// Table uses a non-serializable `.custom` function pointer merge policy.
+    UnsupportedCustomMerge,
+};
+
+pub const UnifiedSnapshotHeader = struct {
+    version: u32,
+    flags: u32,
+    num_tables: u32,
+    total_rows: u32,
+    uf_len: u32,
+    eg_bytes_len: u32,
+    sha256: [checksum_size]u8,
 };
 
 pub const SnapshotHeader = struct {
@@ -486,6 +504,7 @@ pub const SlottedSnapshotHeader = struct {
 pub const AnySnapshotHeader = union(enum) {
     egraph_v1: SnapshotHeader,
     slotted_v2: SlottedSnapshotHeader,
+    unified_v3: UnifiedSnapshotHeader,
 };
 
 /// Zero-copy verification of an `EGRPH02` Slotted E-Graph snapshot header and
@@ -522,7 +541,7 @@ pub fn verifySlottedSnapshot(bytes: []const u8) SnapshotError!SlottedSnapshotHea
     };
 }
 
-/// Zero-copy verification accepting either `EGRPH01` (`EGraph`) or `EGRPH02` (`SlottedEGraph`).
+/// Zero-copy verification accepting `EGRPH01` (`EGraph`), `EGRPH02` (`SlottedEGraph`), or `EGRPH03` (`Database`/Unified).
 pub fn verifyAnySnapshot(bytes: []const u8) SnapshotError!AnySnapshotHeader {
     if (bytes.len < header_size + checksum_size) return error.TruncatedSnapshot;
     if (std.mem.eql(u8, bytes[0..8], &magic_bytes)) {
@@ -530,6 +549,9 @@ pub fn verifyAnySnapshot(bytes: []const u8) SnapshotError!AnySnapshotHeader {
     }
     if (std.mem.eql(u8, bytes[0..8], &slotted_magic_bytes)) {
         return .{ .slotted_v2 = try verifySlottedSnapshot(bytes) };
+    }
+    if (std.mem.eql(u8, bytes[0..8], &unified_magic_bytes)) {
+        return .{ .unified_v3 = try verifyDatabaseSnapshot(bytes) };
     }
     return error.InvalidMagic;
 }
@@ -767,4 +789,457 @@ pub fn loadSlottedSnapshot(
 
     try seg.rebuildHashconsFromClasses();
     return seg;
+}
+
+// ============================================================================
+// EGRPH03: Zero-Copy Streaming Unified Relational Database + EGraph Snapshots
+// ============================================================================
+
+fn encodeMergePolicy(policy: rel_mod.MergePolicy) SnapshotError!u8 {
+    return switch (policy) {
+        .overwrite => 0,
+        .keep_old => 1,
+        .min => 2,
+        .max => 3,
+        .sum_sat => 4,
+        .bit_or => 5,
+        .bit_and => 6,
+        .union_val => 7,
+        .interval_meet => 8,
+        .interval_join => 9,
+        .custom => return error.UnsupportedCustomMerge,
+    };
+}
+
+fn decodeMergePolicy(tag: u8) SnapshotError!rel_mod.MergePolicy {
+    return switch (tag) {
+        0 => .overwrite,
+        1 => .keep_old,
+        2 => .min,
+        3 => .max,
+        4 => .sum_sat,
+        5 => .bit_or,
+        6 => .bit_and,
+        7 => .union_val,
+        8 => .interval_meet,
+        9 => .interval_join,
+        else => return error.CorruptPayload,
+    };
+}
+
+/// Streaming SHA-256 hashing writer wrapping any byte-sink with `writeAll([]const u8)`.
+fn StreamingHashSink(comptime Sink: type) type {
+    return struct {
+        sink: Sink,
+        hasher: Sha256 = Sha256.init(.{}),
+
+        fn writeBytes(self: *@This(), data: []const u8) !void {
+            if (data.len == 0) return;
+            self.hasher.update(data);
+            try self.sink.writeAll(data);
+        }
+
+        fn writeInt(self: *@This(), comptime T: type, val: T) !void {
+            var tmp: [@sizeOf(T)]u8 = undefined;
+            std.mem.writeInt(T, &tmp, val, .little);
+            try self.writeBytes(&tmp);
+        }
+
+        fn writeSliceU32(self: *@This(), items: []const u32) !void {
+            if (items.len == 0) return;
+            if (comptime builtin.cpu.arch.endian() == .little) {
+                try self.writeBytes(std.mem.sliceAsBytes(items));
+            } else {
+                for (items) |v| try self.writeInt(u32, v);
+            }
+        }
+
+        fn writeSliceU64(self: *@This(), items: []const u64) !void {
+            if (items.len == 0) return;
+            if (comptime builtin.cpu.arch.endian() == .little) {
+                try self.writeBytes(std.mem.sliceAsBytes(items));
+            } else {
+                for (items) |v| try self.writeInt(u64, v);
+            }
+        }
+
+        fn finishChecksum(self: *@This()) !void {
+            var digest: [checksum_size]u8 = undefined;
+            self.hasher.final(&digest);
+            try self.sink.writeAll(&digest);
+        }
+    };
+}
+
+const ArrayListSink = struct {
+    allocator: Allocator,
+    buf: *std.ArrayList(u8),
+    pub fn writeAll(self: ArrayListSink, data: []const u8) Allocator.Error!void {
+        try self.buf.appendSlice(self.allocator, data);
+    }
+};
+
+fn dbEncodedByteSize(db: *const rel_mod.Database, eg_bytes_len: usize) SnapshotError!usize {
+    var total: usize = header_size + checksum_size;
+    total += 16; // epoch (u64) + uf_parents_len (u32) + uf_displaced_len (u32)
+    total += db.uf.parents.items.len * 4;
+    total += db.uf.displaced.items.len * 4;
+    for (db.tables.items) |*tbl| {
+        _ = try encodeMergePolicy(tbl.spec.merge);
+        // name_len(u32) + name + arity(u8)+n_keys(u8)+eq_mask(u16)+merge(u8)+pad(3)
+        // + num_rows(u32)+live_rows(u32)+subsumed_rows(u32)+rebuild_cursor(u32)
+        // + epoch_offsets_len(u32)+alive_words(u32)+subsumed_words(u32)
+        total += 4 + tbl.spec.name.len + 8 + 16 + 12;
+        total += tbl.epoch_offsets.items.len * 4;
+        const alive_words = (tbl.num_rows + 63) >> 6;
+        total += alive_words * 8;
+        const sub_words: usize = if (tbl.subsumed_rows > 0) @min(tbl.subsumed_bits.items.len, alive_words) else 0;
+        total += sub_words * 8;
+        total += @as(usize, tbl.spec.arity) * @as(usize, tbl.num_rows) * 4;
+    }
+    total += eg_bytes_len;
+    return total;
+}
+
+/// Streams a SHA-256 checksummed `EGRPH03` snapshot of `db` (plus optional
+/// embedded `EGRPH01` `eg_bytes`) directly to any `sink` exposing `writeAll([]const u8)`
+/// with zero intermediate whole-snapshot buffering!
+pub fn streamDatabaseSnapshot(
+    db: *const rel_mod.Database,
+    eg_bytes: ?[]const u8,
+    sink: anytype,
+) !void {
+    // Validate all merge policies before streaming any bytes.
+    var total_rows: u64 = 0;
+    for (db.tables.items) |*tbl| {
+        _ = try encodeMergePolicy(tbl.spec.merge);
+        total_rows += tbl.live_rows;
+    }
+    const eg_slice = eg_bytes orelse &[_]u8{};
+    const flags: u32 = flag_unified_has_db | (if (eg_bytes != null) flag_unified_has_egraph else 0);
+
+    var hs = StreamingHashSink(@TypeOf(sink)){ .sink = sink };
+    try hs.writeBytes(&unified_magic_bytes);
+    try hs.writeInt(u32, unified_format_version);
+    try hs.writeInt(u32, flags);
+    try hs.writeInt(u32, @intCast(db.tables.items.len));
+    try hs.writeInt(u32, @intCast(@min(total_rows, std.math.maxInt(u32))));
+    try hs.writeInt(u32, @intCast(db.uf.parents.items.len));
+    try hs.writeInt(u32, @intCast(eg_slice.len));
+
+    // Database payload: epoch + UF + bulk columnar SoA tables.
+    try hs.writeInt(u64, @intCast(db.epoch));
+    try hs.writeInt(u32, @intCast(db.uf.parents.items.len));
+    try hs.writeInt(u32, @intCast(db.uf.displaced.items.len));
+    try hs.writeSliceU32(db.uf.parents.items);
+    try hs.writeSliceU32(db.uf.displaced.items);
+
+    for (db.tables.items) |*tbl| {
+        const merge_tag = try encodeMergePolicy(tbl.spec.merge);
+        try hs.writeInt(u32, @intCast(tbl.spec.name.len));
+        try hs.writeBytes(tbl.spec.name);
+        try hs.writeInt(u8, tbl.spec.arity);
+        try hs.writeInt(u8, tbl.spec.n_keys);
+        try hs.writeInt(u16, tbl.spec.eq_sort_mask);
+        try hs.writeInt(u8, merge_tag);
+        try hs.writeBytes(&[_]u8{ 0, 0, 0 });
+
+        try hs.writeInt(u32, tbl.num_rows);
+        try hs.writeInt(u32, tbl.live_rows);
+        try hs.writeInt(u32, tbl.subsumed_rows);
+        try hs.writeInt(u32, @intCast(@min(tbl.rebuild_cursor, std.math.maxInt(u32))));
+
+        const alive_words: usize = (tbl.num_rows + 63) >> 6;
+        const sub_words: usize = if (tbl.subsumed_rows > 0) @min(tbl.subsumed_bits.items.len, alive_words) else 0;
+        try hs.writeInt(u32, @intCast(tbl.epoch_offsets.items.len));
+        try hs.writeInt(u32, @intCast(alive_words));
+        try hs.writeInt(u32, @intCast(sub_words));
+
+        try hs.writeSliceU32(tbl.epoch_offsets.items);
+        if (alive_words > 0) try hs.writeSliceU64(tbl.alive_bits.items[0..alive_words]);
+        if (sub_words > 0) try hs.writeSliceU64(tbl.subsumed_bits.items[0..sub_words]);
+        for (0..tbl.spec.arity) |c| {
+            try hs.writeSliceU32(tbl.cols[c].items[0..tbl.num_rows]);
+        }
+    }
+
+    if (eg_slice.len > 0) {
+        try hs.writeBytes(eg_slice);
+    }
+    try hs.finishChecksum();
+}
+
+/// Serializes `db` into an exact-sized single-allocation SHA-256 checksummed `EGRPH03` buffer.
+pub fn saveDatabaseSnapshot(allocator: Allocator, db: *const rel_mod.Database) SnapshotError![]u8 {
+    const exact_size = try dbEncodedByteSize(db, 0);
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    try buf.ensureTotalCapacityPrecise(allocator, exact_size);
+    try streamDatabaseSnapshot(db, null, ArrayListSink{ .allocator = allocator, .buf = &buf });
+    return buf.toOwnedSlice(allocator);
+}
+
+/// Serializes both an `EGraph` (`EGRPH01`) and a relational `Database` (`EGRPH03`)
+/// atomically into a single SHA-256 checksummed `EGRPH03` unified snapshot.
+pub fn saveUnifiedSnapshot(
+    comptime Language: type,
+    comptime Analysis: type,
+    allocator: Allocator,
+    eg: *const egraph_mod.EGraph(Language, Analysis),
+    db: *const rel_mod.Database,
+) SnapshotError![]u8 {
+    const eg_bytes = try saveSnapshot(Language, Analysis, allocator, eg);
+    defer allocator.free(eg_bytes);
+    const exact_size = try dbEncodedByteSize(db, eg_bytes.len);
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    try buf.ensureTotalCapacityPrecise(allocator, exact_size);
+    try streamDatabaseSnapshot(db, eg_bytes, ArrayListSink{ .allocator = allocator, .buf = &buf });
+    return buf.toOwnedSlice(allocator);
+}
+
+/// Verifies an `EGRPH03` snapshot's magic, version, and trailing SHA-256 digest
+/// in constant time without allocating any heap memory.
+pub fn verifyDatabaseSnapshot(bytes: []const u8) SnapshotError!UnifiedSnapshotHeader {
+    if (bytes.len < header_size + checksum_size) return error.TruncatedSnapshot;
+    if (!std.mem.eql(u8, bytes[0..8], &unified_magic_bytes)) return error.InvalidMagic;
+
+    const payload_end = bytes.len - checksum_size;
+    var computed: [checksum_size]u8 = undefined;
+    Sha256.hash(bytes[0..payload_end], &computed, .{});
+    const stored = bytes[payload_end..bytes.len];
+    if (!std.crypto.timing_safe.eql([checksum_size]u8, computed, stored[0..checksum_size].*)) {
+        return error.ChecksumMismatch;
+    }
+
+    var r = ByteReader{ .data = bytes[8..payload_end] };
+    const version = try r.readInt(u32);
+    if (version != unified_format_version) return error.UnsupportedVersion;
+    const flags = try r.readInt(u32);
+    const num_tables = try r.readInt(u32);
+    const total_rows = try r.readInt(u32);
+    const uf_len = try r.readInt(u32);
+    const eg_bytes_len = try r.readInt(u32);
+    if ((flags & flag_unified_has_db) == 0) return error.CorruptPayload;
+    if (((flags & flag_unified_has_egraph) != 0) != (eg_bytes_len > 0)) return error.CorruptPayload;
+
+    return .{
+        .version = version,
+        .flags = flags,
+        .num_tables = num_tables,
+        .total_rows = total_rows,
+        .uf_len = uf_len,
+        .eg_bytes_len = eg_bytes_len,
+        .sha256 = computed,
+    };
+}
+
+fn readSliceU32Bulk(r: *ByteReader, dst: []u32) SnapshotError!void {
+    if (dst.len == 0) return;
+    const byte_len = std.math.mul(usize, dst.len, 4) catch return error.TruncatedSnapshot;
+    const src = try r.readBytes(byte_len);
+    if (comptime builtin.cpu.arch.endian() == .little) {
+        @memcpy(std.mem.sliceAsBytes(dst), src);
+    } else {
+        for (dst, 0..) |*v, i| {
+            v.* = std.mem.readInt(u32, src[i * 4 ..][0..4], .little);
+        }
+    }
+}
+
+fn readSliceU64Bulk(r: *ByteReader, dst: []u64) SnapshotError!void {
+    if (dst.len == 0) return;
+    const byte_len = std.math.mul(usize, dst.len, 8) catch return error.TruncatedSnapshot;
+    const src = try r.readBytes(byte_len);
+    if (comptime builtin.cpu.arch.endian() == .little) {
+        @memcpy(std.mem.sliceAsBytes(dst), src);
+    } else {
+        for (dst, 0..) |*v, i| {
+            v.* = std.mem.readInt(u64, src[i * 8 ..][0..8], .little);
+        }
+    }
+}
+
+fn loadDbPayloadFromReader(
+    allocator: Allocator,
+    r: *ByteReader,
+    hdr: UnifiedSnapshotHeader,
+) SnapshotError!rel_mod.Database {
+    var db = rel_mod.Database.init(allocator);
+    errdefer db.deinit();
+
+    const epoch_u64 = try r.readInt(u64);
+    const uf_parents_len = try r.readInt(u32);
+    const uf_displaced_len = try r.readInt(u32);
+    if (uf_parents_len != hdr.uf_len) return error.CorruptPayload;
+    if (@as(usize, uf_parents_len) > r.remaining() / 4) return error.TruncatedSnapshot;
+    if (@as(usize, uf_displaced_len) > r.remaining() / 4) return error.TruncatedSnapshot;
+
+    db.epoch = @intCast(epoch_u64);
+    if (uf_parents_len > 0) {
+        try db.uf.parents.resize(allocator, uf_parents_len);
+        try readSliceU32Bulk(r, db.uf.parents.items);
+        for (db.uf.parents.items) |p| {
+            if (p >= uf_parents_len) return error.CorruptPayload;
+        }
+        // Verify UF acyclicity.
+        for (0..uf_parents_len) |i| {
+            var cur: usize = i;
+            var hops: usize = 0;
+            while (db.uf.parents.items[cur] != cur) {
+                cur = db.uf.parents.items[cur];
+                hops += 1;
+                if (hops > uf_parents_len) return error.CorruptPayload;
+            }
+        }
+    }
+    if (uf_displaced_len > 0) {
+        try db.uf.displaced.resize(allocator, uf_displaced_len);
+        try readSliceU32Bulk(r, db.uf.displaced.items);
+        for (db.uf.displaced.items) |d| {
+            if (d >= uf_parents_len) return error.CorruptPayload;
+        }
+    }
+
+    try db.tables.ensureTotalCapacity(allocator, hdr.num_tables);
+    try db.owned_table_names.ensureTotalCapacity(allocator, hdr.num_tables);
+
+    var actual_live_total: u64 = 0;
+    for (0..hdr.num_tables) |_| {
+        const name_len = try r.readInt(u32);
+        if (name_len > r.remaining()) return error.TruncatedSnapshot;
+        const name_src = try r.readBytes(name_len);
+        const arity = try r.readByte();
+        const n_keys = try r.readByte();
+        const eq_sort_mask = try r.readInt(u16);
+        const merge_tag = try r.readByte();
+        _ = try r.readBytes(3); // reserved padding
+
+        if (arity == 0 or arity > rel_mod.max_arity or n_keys == 0 or n_keys > arity) return error.CorruptPayload;
+        const merge_policy = try decodeMergePolicy(merge_tag);
+
+        const num_rows = try r.readInt(u32);
+        const live_rows = try r.readInt(u32);
+        const subsumed_rows = try r.readInt(u32);
+        const rebuild_cursor = try r.readInt(u32);
+        if (live_rows > num_rows or subsumed_rows > live_rows) return error.CorruptPayload;
+        if (rebuild_cursor > uf_displaced_len) return error.CorruptPayload;
+
+        const ep_len = try r.readInt(u32);
+        const alive_words = try r.readInt(u32);
+        const sub_words = try r.readInt(u32);
+        const expected_alive_words: u32 = (num_rows + 63) >> 6;
+        if (ep_len == 0 or alive_words != expected_alive_words or sub_words > alive_words) return error.CorruptPayload;
+        if (subsumed_rows > 0 and sub_words == 0) return error.CorruptPayload;
+
+        const owned_name = try allocator.dupe(u8, name_src);
+        errdefer allocator.free(owned_name);
+
+        var tbl = rel_mod.Relation{
+            .spec = .{
+                .name = owned_name,
+                .arity = arity,
+                .n_keys = n_keys,
+                .eq_sort_mask = eq_sort_mask,
+                .merge = merge_policy,
+            },
+            .num_rows = num_rows,
+            .live_rows = live_rows,
+            .subsumed_rows = subsumed_rows,
+            .rebuild_cursor = rebuild_cursor,
+            .version = 1,
+        };
+        errdefer tbl.deinit(allocator);
+
+        if (@as(usize, ep_len) > r.remaining() / 4) return error.TruncatedSnapshot;
+        try tbl.epoch_offsets.resize(allocator, ep_len);
+        try readSliceU32Bulk(r, tbl.epoch_offsets.items);
+        if (tbl.epoch_offsets.items[0] != 0) return error.CorruptPayload;
+        for (1..ep_len) |ei| {
+            if (tbl.epoch_offsets.items[ei] < tbl.epoch_offsets.items[ei - 1] or tbl.epoch_offsets.items[ei] > num_rows) {
+                return error.CorruptPayload;
+            }
+        }
+
+        if (alive_words > 0) {
+            if (@as(usize, alive_words) > r.remaining() / 8) return error.TruncatedSnapshot;
+            try tbl.alive_bits.resize(allocator, alive_words);
+            try readSliceU64Bulk(r, tbl.alive_bits.items);
+            var pop: u64 = 0;
+            for (tbl.alive_bits.items, 0..) |w, wi| {
+                const masked = if (wi + 1 == alive_words and (num_rows & 63) != 0)
+                    w & ((@as(u64, 1) << @as(u6, @intCast(num_rows & 63))) - 1)
+                else
+                    w;
+                if (masked != w) return error.CorruptPayload;
+                pop += @popCount(masked);
+            }
+            if (pop != live_rows) return error.CorruptPayload;
+        }
+
+        if (sub_words > 0) {
+            if (@as(usize, sub_words) > r.remaining() / 8) return error.TruncatedSnapshot;
+            try tbl.subsumed_bits.resize(allocator, sub_words);
+            try readSliceU64Bulk(r, tbl.subsumed_bits.items);
+            var pop: u64 = 0;
+            for (tbl.subsumed_bits.items, 0..) |w, wi| {
+                const masked = if (wi + 1 == alive_words and (num_rows & 63) != 0)
+                    w & ((@as(u64, 1) << @as(u6, @intCast(num_rows & 63))) - 1)
+                else
+                    w;
+                if (masked != w) return error.CorruptPayload;
+                pop += @popCount(masked);
+            }
+            if (pop != subsumed_rows) return error.CorruptPayload;
+        }
+
+        for (0..arity) |c| {
+            if (@as(usize, num_rows) > r.remaining() / 4) return error.TruncatedSnapshot;
+            try tbl.cols[c].resize(allocator, num_rows);
+            try readSliceU32Bulk(r, tbl.cols[c].items);
+        }
+
+        try tbl.rebuildKeyIndex(allocator);
+        db.owned_table_names.appendAssumeCapacity(owned_name);
+        db.tables.appendAssumeCapacity(tbl);
+        actual_live_total += live_rows;
+    }
+
+    if (@min(actual_live_total, std.math.maxInt(u32)) != hdr.total_rows) return error.CorruptPayload;
+    return db;
+}
+
+/// Zero-deserialization-spike loader restoring a `relational.Database` from a
+/// verified `EGRPH03` snapshot with exact table specs, semilattice merge policies,
+/// union-find chains, epochs, subsumption bitsets, and single-pass key indices.
+pub fn loadDatabaseSnapshot(allocator: Allocator, bytes: []const u8) SnapshotError!rel_mod.Database {
+    const hdr = try verifyDatabaseSnapshot(bytes);
+    const payload_end = bytes.len - checksum_size;
+    var r = ByteReader{ .data = bytes[header_size..payload_end] };
+    var db = try loadDbPayloadFromReader(allocator, &r, hdr);
+    errdefer db.deinit();
+    if (r.remaining() != hdr.eg_bytes_len) return error.CorruptPayload;
+    return db;
+}
+
+/// Loads both the embedded `EGraph` (`EGRPH01`) and `relational.Database` (`EGRPH03`)
+/// from a verified unified `EGRPH03` snapshot.
+pub fn loadUnifiedSnapshot(
+    comptime Language: type,
+    comptime Analysis: type,
+    allocator: Allocator,
+    bytes: []const u8,
+    analysis_state: Analysis,
+) SnapshotError!struct { egraph: egraph_mod.EGraph(Language, Analysis), db: rel_mod.Database } {
+    const hdr = try verifyDatabaseSnapshot(bytes);
+    if ((hdr.flags & flag_unified_has_egraph) == 0 or hdr.eg_bytes_len == 0) return error.CorruptPayload;
+    const payload_end = bytes.len - checksum_size;
+    var r = ByteReader{ .data = bytes[header_size..payload_end] };
+    var db = try loadDbPayloadFromReader(allocator, &r, hdr);
+    errdefer db.deinit();
+    if (r.remaining() != hdr.eg_bytes_len) return error.CorruptPayload;
+    const eg_slice = try r.readBytes(hdr.eg_bytes_len);
+    var eg = try loadSnapshotWithAnalysisAndCodec(Language, Analysis, DefaultCodec(Language), allocator, analysis_state, eg_slice);
+    errdefer eg.deinit();
+    return .{ .egraph = eg, .db = db };
 }

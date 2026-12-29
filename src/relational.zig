@@ -432,6 +432,54 @@ pub const Relation = struct {
         self.key_tombstones = 0;
     }
 
+    /// Rebuilds the flat open-addressed primary-key index in a single pre-sized pass
+    /// over all live rows (used by zero-copy streaming `EGRPH03` snapshot loading).
+    pub fn rebuildKeyIndex(self: *Relation, allocator: Allocator) Allocator.Error!void {
+        if (self.key_slots.len > 0) {
+            allocator.free(self.key_slots);
+            self.key_slots = &.{};
+        }
+        if (self.key_hashes.len > 0) {
+            allocator.free(self.key_hashes);
+            self.key_hashes = &.{};
+        }
+        self.key_count = 0;
+        self.key_tombstones = 0;
+        if (self.live_rows == 0) return;
+
+        var cap: usize = 64;
+        const needed: usize = (@as(usize, self.live_rows) * 10) / 6 + 4;
+        while (cap < needed) cap *= 2;
+
+        const new_slots = try allocator.alloc(RowId, cap);
+        errdefer allocator.free(new_slots);
+        @memset(new_slots, empty_slot);
+        const new_hashes = try allocator.alloc(u32, cap);
+        errdefer allocator.free(new_hashes);
+
+        const mask: usize = cap - 1;
+        const n_keys = self.spec.n_keys;
+        var key_buf: [max_arity]Value = undefined;
+        var inserted: u32 = 0;
+        for (0..self.num_rows) |ri| {
+            const r: RowId = @intCast(ri);
+            if (!self.isAlive(r)) continue;
+            for (0..n_keys) |c| key_buf[c] = self.cols[c].items[r];
+            const h32: u32 = @truncate(hashTuple(key_buf[0..n_keys]));
+            var idx: usize = @as(usize, h32) & mask;
+            while (new_slots[idx] != empty_slot) {
+                idx = (idx + 1) & mask;
+            }
+            new_slots[idx] = r;
+            new_hashes[idx] = h32;
+            inserted += 1;
+        }
+        self.key_slots = new_slots;
+        self.key_hashes = new_hashes;
+        self.key_count = inserted;
+        self.key_tombstones = 0;
+    }
+
     /// O(1) primary-key probe returning the live `RowId` matching `keys[0..n_keys]`, or `null`.
     pub fn lookupKey(self: *const Relation, keys: []const Value) ?RowId {
         if (self.key_slots.len == 0) return null;
@@ -1358,6 +1406,8 @@ pub const Database = struct {
     staged_deletes: std.ArrayList(StagedKeyOp) = .empty,
     staged_subsumes: std.ArrayList(StagedKeyOp) = .empty,
     staged_unions: std.ArrayList([2]Value) = .empty,
+    /// Optional heap-owned table names allocated when deserializing `EGRPH03` snapshots.
+    owned_table_names: std.ArrayList([]u8) = .empty,
 
     pub fn init(allocator: Allocator) Database {
         return .{
@@ -1380,6 +1430,8 @@ pub const Database = struct {
         self.staged_deletes.deinit(self.allocator);
         self.staged_subsumes.deinit(self.allocator);
         self.staged_unions.deinit(self.allocator);
+        for (self.owned_table_names.items) |name| self.allocator.free(name);
+        self.owned_table_names.deinit(self.allocator);
         self.* = undefined;
     }
 
@@ -2488,6 +2540,29 @@ pub const Database = struct {
     /// reference API above is retained with no provenance allocation overhead.
     pub fn beginDRedMaintenance(self: *Database, rules: []const RelationalRule, config: @import("relational_dred.zig").DRedConfig) @import("relational_dred.zig").DRedError!@import("relational_dred.zig").DRedMaintenance {
         return @import("relational_dred.zig").DRedMaintenance.init(self, rules, config);
+    }
+
+    /// Optimal bottom-up tree extraction directly over relational term tables.
+    pub fn extractTree(
+        self: *const Database,
+        allocator: Allocator,
+        specs: []const @import("relational_extract.zig").TermTableSpec,
+        roots: []const Value,
+        config: @import("relational_extract.zig").RelExtractConfig,
+    ) @import("relational_extract.zig").RelExtractError!@import("relational_extract.zig").RelDagExpr {
+        return @import("relational_extract.zig").extractRelationalTree(allocator, self, specs, roots, config);
+    }
+
+    /// Globally optimal multi-root shared-subexpression DAG extraction directly
+    /// over relational term tables (Treewidth DP + Mandatory-Cut Branch-and-Bound).
+    pub fn extractDagOptimal(
+        self: *const Database,
+        allocator: Allocator,
+        specs: []const @import("relational_extract.zig").TermTableSpec,
+        roots: []const Value,
+        config: @import("relational_extract.zig").RelExtractConfig,
+    ) @import("relational_extract.zig").RelExtractError!@import("relational_extract.zig").RelDagExpr {
+        return @import("relational_extract.zig").extractRelationalDagOptimal(allocator, self, specs, roots, config);
     }
 
     pub fn runStratifiedAggregated(self: *Database, rules: []const RelationalRule, aggregates: []const AggregateSpec, max_iters: usize) MaintenanceError!MaintenanceStats {

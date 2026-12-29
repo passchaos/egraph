@@ -1,0 +1,33 @@
+; G20 v1.4.0 Showcase: Streaming EGRPH03 Database Persistence + Semilattice Merges + Proof Verification
+(enable-explanations)
+(datatype Expr (Leaf i64) (Add Expr Expr))
+(let a (Leaf 1))
+(let b (Leaf 2))
+(let s1 (Add a b))
+(let s2 (Add b a))
+(union a b)
+(run 1)
+(save-proof s1 s2 "g20_v14.egprf")
+(verify-proof "g20_v14.egprf")
+
+; Build semilattice relational tables, persist as EGRPH03, verify SHA-256, mutate, then reload!
+(relation CfgEdge (i64 i64))
+(function Reach (i64) i64 :merge bit-or)
+(function Cost (i64) i64 :merge min)
+(CfgEdge 0 1) (CfgEdge 1 2) (CfgEdge 2 1)
+(set (Reach 0) 1)
+(set (Reach 1) 2)
+(set (Reach 2) 4)
+(set (Cost 0) 10)
+(set (Cost 0) 3)
+(rule ((Reach u m) (CfgEdge u v)) ((set (Reach v) m)))
+(run 16)
+(save-db "g20_v14.egdb")
+(verify-snapshot "g20_v14.egdb")
+
+; Overwrite Cost(0) -> 1, then reload EGRPH03 snapshot and confirm exact Cost(0)=3 & Reach(2)=7 restored!
+(set (Cost 0) 1)
+(load-db "g20_v14.egdb")
+(check (Cost 0 3))
+(check (Reach 1 7))
+(check (Reach 2 7))
