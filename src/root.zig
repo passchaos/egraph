@@ -26,6 +26,18 @@ pub const semi_naive = @import("semi_naive.zig");
 pub const colored = @import("colored.zig");
 pub const snapshot = @import("snapshot.zig");
 pub const slotted = @import("slotted.zig");
+pub const ac = @import("ac.zig");
+pub const AcOpSpec = ac.AcOpSpec;
+pub const AcRegistry = ac.AcRegistry;
+pub const AcNode = ac.AcNode;
+pub const AcEGraph = ac.AcEGraph;
+pub const AcPatNode = ac.AcPatNode;
+pub const AcPattern = ac.AcPattern;
+pub const AcMatch = ac.AcMatch;
+pub const AcRewrite = ac.AcRewrite;
+pub const AcRunnerConfig = ac.AcRunnerConfig;
+pub const AcRunReport = ac.AcRunReport;
+pub const AcRunner = ac.AcRunner;
 pub const slotted_relational = @import("slotted_relational.zig");
 pub const SlottedRelationalView = slotted_relational.SlottedRelationalView;
 pub const dsl = @import("cli_dsl.zig");
@@ -165,4 +177,6 @@ test {
     _ = @import("tests_dred.zig");
     _ = @import("tests_slotted_delta.zig");
     _ = @import("tests_stream.zig");
+    _ = @import("tests_ac.zig");
+    _ = @import("tests_g16.zig");
 }

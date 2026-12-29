@@ -1,8 +1,11 @@
-//! Per-tuple support-counted Delete-and-Rederive with indexed positive joins.
+//! Compact flat-slab per-tuple support-counted Delete-and-Rederive (`DRed`).
 //! Positive/stratified-negative set rules and min/max functional candidates retain
 //! all ground derivations, including currently subsumed lattice alternatives.
 //! Cyclic supports are overdeleted before rederivation; counts alone never prove
-//! recursive grounding. The G14 materializer remains an explicit reference path.
+//! recursive grounding. All tuple payloads, derivation premises/blockers, edge
+//! adjacency lists, column buckets, and open-addressed ID indices live in flat
+//! index-packed slabs (`u32` IDs + bitset active flags) with zero per-tuple or
+//! per-derivation heap allocations.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const rel = @import("relational.zig");
@@ -34,94 +37,233 @@ pub const DRedStats = struct {
     /// Reference initializer/fallback work, not partial DRed work.
     reference: maintenance.MaintenanceStats = .{},
 };
+
+const FLAG_BASE: u8 = 1 << 0;
+const FLAG_AVAILABLE: u8 = 1 << 1;
+const FLAG_ACTIVE: u8 = 1 << 2;
+
+/// 28-byte compact tuple header; values live in flat `value_pool` and adjacency
+/// edges live in flat `edge_pool` (with `incoming` linked intrusively via `Derivation`).
+const Tuple = struct {
+    table: u16,
+    arity: u8,
+    flags: u8 = 0,
+    val_start: u32,
+    supports: u32 = 0,
+    depth: u32 = invalid,
+    incoming_head: u32 = invalid,
+    outgoing_head: u32 = invalid,
+    negative_head: u32 = invalid,
+
+    inline fn isBase(self: Tuple) bool {
+        return (self.flags & FLAG_BASE) != 0;
+    }
+    inline fn isAvailable(self: Tuple) bool {
+        return (self.flags & FLAG_AVAILABLE) != 0;
+    }
+    inline fn isActive(self: Tuple) bool {
+        return (self.flags & FLAG_ACTIVE) != 0;
+    }
+    inline fn setBase(self: *Tuple, v: bool) void {
+        if (v) self.flags |= FLAG_BASE else self.flags &= ~FLAG_BASE;
+    }
+    inline fn setAvailable(self: *Tuple, v: bool) void {
+        if (v) self.flags |= FLAG_AVAILABLE else self.flags &= ~FLAG_AVAILABLE;
+    }
+    inline fn setActiveFlag(self: *Tuple, v: bool) void {
+        if (v) self.flags |= FLAG_ACTIVE else self.flags &= ~FLAG_ACTIVE;
+    }
+};
+
+/// 20-byte compact derivation header; active bits live in `derivation_active` bitset
+/// and premises/blockers live in flat `premise_pool`/`blocker_pool`.
+const Derivation = struct {
+    rule: u16,
+    premise_len: u8,
+    blocker_len: u8,
+    head: u32,
+    premise_start: u32,
+    blocker_start: u32,
+    next_incoming: u32 = invalid,
+};
+
+/// 8-byte flat intrusive pool node used for `edge_pool` and `col_pool`.
+const PoolNode = struct {
+    item: u32,
+    next: u32,
+};
+
+/// 24-byte open-addressed linear-probed column-index bucket (`head == invalid` means empty).
+const ColBucket = struct {
+    table: u16 = 0,
+    column: u8 = 0,
+    _pad: u8 = 0,
+    head: u32 = invalid,
+    len: u32 = 0,
+    value: Value = 0,
+};
+
+const FlatIdTable = struct {
+    slots: []u32 = &.{},
+    len: usize = 0,
+
+    fn deinit(self: *FlatIdTable, a: Allocator) void {
+        if (self.slots.len != 0) a.free(self.slots);
+        self.* = .{};
+    }
+
+    fn clearRetainingCapacity(self: *FlatIdTable) void {
+        if (self.slots.len != 0) @memset(self.slots, invalid);
+        self.len = 0;
+    }
+
+    fn capacityBytes(self: *const FlatIdTable) usize {
+        return self.slots.len * @sizeOf(u32);
+    }
+};
+
+const ColIndex = struct {
+    buckets: []ColBucket = &.{},
+    len: usize = 0,
+
+    fn deinit(self: *ColIndex, a: Allocator) void {
+        if (self.buckets.len != 0) a.free(self.buckets);
+        self.* = .{};
+    }
+
+    fn clearRetainingCapacity(self: *ColIndex) void {
+        for (self.buckets) |*b| b.head = invalid;
+        self.len = 0;
+    }
+
+    inline fn hashKey(table: u16, col: u8, val: Value) u64 {
+        var h: u64 = (@as(u64, table) << 8) | @as(u64, col);
+        h = (h ^ val) *% 0x9e3779b97f4a7c15;
+        h ^= h >> 30;
+        h *%= 0xbf58476d1ce4e5b9;
+        return h ^ (h >> 27);
+    }
+
+    fn grow(self: *ColIndex, a: Allocator, min_cap: usize) Allocator.Error!void {
+        var cap: usize = if (self.buckets.len == 0) 64 else self.buckets.len * 2;
+        while (cap < min_cap) cap *= 2;
+        const fresh = try a.alloc(ColBucket, cap);
+        for (fresh) |*b| b.* = .{};
+        const mask = cap - 1;
+        for (self.buckets) |b| {
+            if (b.head == invalid) continue;
+            var pos = @as(usize, @truncate(hashKey(b.table, b.column, b.value))) & mask;
+            while (fresh[pos].head != invalid) pos = (pos + 1) & mask;
+            fresh[pos] = b;
+        }
+        if (self.buckets.len != 0) a.free(self.buckets);
+        self.buckets = fresh;
+    }
+
+    fn ensureForInsert(self: *ColIndex, a: Allocator) Allocator.Error!void {
+        if (self.buckets.len == 0 or (self.len + 1) * 3 > self.buckets.len * 2) {
+            try self.grow(a, if (self.buckets.len == 0) 64 else self.buckets.len * 2);
+        }
+    }
+
+    fn get(self: *const ColIndex, table: u16, col: u8, val: Value) ?ColBucket {
+        if (self.buckets.len == 0) return null;
+        const mask = self.buckets.len - 1;
+        var pos = @as(usize, @truncate(hashKey(table, col, val))) & mask;
+        while (true) {
+            const b = self.buckets[pos];
+            if (b.head == invalid) return null;
+            if (b.table == table and b.column == col and b.value == val) return b;
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    fn insertAssumeCapacity(self: *ColIndex, table: u16, col: u8, val: Value, pool_idx: u32, pool: []PoolNode) void {
+        const mask = self.buckets.len - 1;
+        var pos = @as(usize, @truncate(hashKey(table, col, val))) & mask;
+        while (true) {
+            const b = &self.buckets[pos];
+            if (b.head == invalid) {
+                b.* = .{ .table = table, .column = col, .head = pool_idx, .len = 1, .value = val };
+                pool[pool_idx].next = invalid;
+                self.len += 1;
+                return;
+            }
+            if (b.table == table and b.column == col and b.value == val) {
+                pool[pool_idx].next = b.head;
+                b.head = pool_idx;
+                b.len += 1;
+                return;
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    fn capacityBytes(self: *const ColIndex) usize {
+        return self.buckets.len * @sizeOf(ColBucket);
+    }
+};
+
+inline fn mixHash(seed: u64, x: u64) u64 {
+    var h = (seed ^ x) *% 0x9e3779b97f4a7c15;
+    h ^= h >> 30;
+    return h *% 0xbf58476d1ce4e5b9;
+}
+
+inline fn hashTupleValues(table: u16, values: []const Value) u64 {
+    var h: u64 = mixHash(0x517cc1b727220a95, (@as(u64, table) << 8) | @as(u64, @intCast(values.len)));
+    for (values) |v| h = mixHash(h, v);
+    return h ^ (h >> 27);
+}
+
+inline fn hashDerivationKey(rule: u16, head: u32, premises: []const u32) u64 {
+    var h: u64 = mixHash(0x2545f4914f6cdd1d, (@as(u64, rule) << 32) | @as(u64, head));
+    for (premises) |p| h = mixHash(h, p);
+    return h ^ (h >> 27);
+}
+
 const TupleKey = struct {
-    table: u32,
+    table: u16,
     arity: u8,
     values: [max_arity]Value = .{0} ** max_arity,
 };
-const TupleContext = struct {
-    pub fn hash(_: @This(), key: TupleKey) u64 {
-        var h = std.hash.Wyhash.init(key.table);
-        h.update(&.{key.arity});
-        h.update(std.mem.sliceAsBytes(key.values[0..key.arity]));
-        return h.final();
-    }
-    pub fn eql(_: @This(), a: TupleKey, b: TupleKey) bool {
-        return a.table == b.table and a.arity == b.arity and std.mem.eql(Value, a.values[0..a.arity], b.values[0..b.arity]);
-    }
-};
-const ColumnKey = struct { table: u32, column: u8, value: Value };
-const Tuple = struct {
-    key: TupleKey,
-    base: bool = false,
-    available: bool = false,
-    active: bool = false,
-    supports: usize = 0,
-    depth: u32 = invalid,
-    outgoing: std.ArrayList(u32) = .empty,
-    incoming: std.ArrayList(u32) = .empty,
-    negative: std.ArrayList(u32) = .empty,
-    deletion_generation: u64 = 0,
-};
-const Derivation = struct {
-    rule: u32,
-    head: u32,
-    premises: []u32,
-    blockers: []u32,
-    active: bool = false,
-};
-const DerivationKey = struct { rule: u32, head: u32, premises: []const u32 };
-const DerivationContext = struct {
-    derivations: []const Derivation,
-    fn key(self: @This(), id: u32) DerivationKey {
-        const d = self.derivations[id];
-        return .{ .rule = d.rule, .head = d.head, .premises = d.premises };
-    }
-    fn hashKey(key_: DerivationKey) u64 {
-        var h = std.hash.Wyhash.init(key_.rule);
-        h.update(std.mem.asBytes(&key_.head));
-        h.update(std.mem.sliceAsBytes(key_.premises));
-        return h.final();
-    }
-    pub fn hash(self: @This(), id: u32) u64 {
-        return hashKey(self.key(id));
-    }
-    pub fn eql(self: @This(), a: u32, b: u32) bool {
-        return self.eqlKey(self.key(a), self.key(b));
-    }
-    fn eqlKey(_: @This(), a: DerivationKey, b: DerivationKey) bool {
-        return a.rule == b.rule and a.head == b.head and std.mem.eql(u32, a.premises, b.premises);
-    }
-};
-const DerivationAdapter = struct {
-    derivations: []const Derivation,
-    pub fn hash(_: @This(), key_: DerivationKey) u64 {
-        return DerivationContext.hashKey(key_);
-    }
-    pub fn eql(self: @This(), key_: DerivationKey, id: u32) bool {
-        return (DerivationContext{ .derivations = self.derivations }).eqlKey(key_, (DerivationContext{ .derivations = self.derivations }).key(id));
-    }
-};
-const Pending = struct { rule: u32, head: TupleKey, premises: []const u32, blockers: []const TupleKey };
 
 pub const DRedMaintenance = struct {
     core: maintenance.Maintenance,
     config: DRedConfig,
+    /// Per-table bitmask of columns actually queried by constants or join variables.
+    indexed_cols: []u16 = &.{},
+    has_functional_tables: bool = false,
+    /// Flat tuple storage (`tuples` + contiguous `value_pool` + optional `group_next`).
     tuples: std.ArrayList(Tuple) = .empty,
-    tuple_index: std.HashMapUnmanaged(TupleKey, u32, TupleContext, 80) = .empty,
-    columns: std.AutoHashMapUnmanaged(ColumnKey, std.ArrayList(u32)) = .empty,
-    groups: std.HashMapUnmanaged(TupleKey, std.ArrayList(u32), TupleContext, 80) = .empty,
+    value_pool: std.ArrayList(Value) = .empty,
+    tuple_index: FlatIdTable = .{},
+    /// Functional-table (`n_keys < arity`) group chains; empty when all tables are sets.
+    group_index: FlatIdTable = .{},
+    group_next: std.ArrayList(u32) = .empty,
+    /// Per-table row lists + flat open-addressed column index (`col_index` + `col_pool`).
     table_rows: []std.ArrayList(u32) = &.{},
+    col_index: ColIndex = .{},
+    col_pool: std.ArrayList(PoolNode) = .empty,
+    /// Flat derivation storage + compact active bitset + flat edge/premise/blocker pools.
     derivations: std.ArrayList(Derivation) = .empty,
-    derivation_index: std.HashMapUnmanaged(u32, void, DerivationContext, 80) = .empty,
+    derivation_active: std.ArrayList(u64) = .empty,
+    premise_pool: std.ArrayList(u32) = .empty,
+    blocker_pool: std.ArrayList(u32) = .empty,
+    edge_pool: std.ArrayList(PoolNode) = .empty,
+    derivation_index: FlatIdTable = .{},
+    /// Work queues.
     deletions: std.ArrayList(u32) = .empty,
     refresh: std.ArrayList(u32) = .empty,
     activations: std.ArrayList(u32) = .empty,
     valid: bool = false,
-    generation: u64 = 0,
     max_depth: u32 = invalid,
 
     pub fn init(db: *rel.Database, rules: []const rel.RelationalRule, config: DRedConfig) DRedError!DRedMaintenance {
+        if (db.tables.items.len > std.math.maxInt(u16) or rules.len > std.math.maxInt(u16)) {
+            return error.UnsupportedMaintenance;
+        }
+        var has_functional = false;
         // Set truth and min/max candidates have unambiguous ground provenance.
         // Non-idempotent/custom/UF merges require the explicit reference path.
         for (db.tables.items) |table| {
@@ -129,57 +271,115 @@ pub const DRedMaintenance = struct {
             if (table.spec.n_keys < table.spec.arity) {
                 if (table.spec.arity != table.spec.n_keys + 1) return error.UnsupportedMaintenance;
                 switch (table.spec.merge) {
-                    .min, .max => {},
+                    .min, .max => has_functional = true,
                     else => return error.UnsupportedMaintenance,
                 }
             }
         }
         var core = try maintenance.Maintenance.init(db, rules, &.{}, config.facts);
         errdefer core.deinit();
-        const rows = try db.allocator.alloc(std.ArrayList(u32), db.tables.items.len);
+        const n_tables = db.tables.items.len;
+        const rows = try db.allocator.alloc(std.ArrayList(u32), n_tables);
         for (rows) |*row| row.* = .empty;
-        return .{ .core = core, .config = config, .table_rows = rows };
+        errdefer db.allocator.free(rows);
+        const col_masks = try db.allocator.alloc(u16, n_tables);
+        @memset(col_masks, 0);
+        // Only index columns that can actually be bound in Join.visit (constants or
+        // variables occurring >= 2 times across a rule's positive query atoms).
+        for (rules) |rule| {
+            var var_occ: [rel.max_vars]u16 = .{0} ** rel.max_vars;
+            for (rule.query.atoms) |atom| {
+                for (atom.terms) |term| switch (term) {
+                    .variable => |v| var_occ[v] +|= 1,
+                    .constant => {},
+                };
+            }
+            for (rule.query.atoms) |atom| {
+                const ti = atom.table.index();
+                for (atom.terms, 0..) |term, ci| switch (term) {
+                    .constant => col_masks[ti] |= @as(u16, 1) << @as(u4, @intCast(ci)),
+                    .variable => |v| if (var_occ[v] >= 2) {
+                        col_masks[ti] |= @as(u16, 1) << @as(u4, @intCast(ci));
+                    },
+                };
+            }
+        }
+        return .{
+            .core = core,
+            .config = config,
+            .indexed_cols = col_masks,
+            .has_functional_tables = has_functional,
+            .table_rows = rows,
+        };
     }
-    fn allocator(self: *const DRedMaintenance) Allocator {
+
+    inline fn allocator(self: *const DRedMaintenance) Allocator {
         return self.core.allocator;
     }
+
+    /// Total heap bytes currently reserved by DRed's flat provenance structures.
+    pub fn provenanceBytes(self: *const DRedMaintenance) usize {
+        var total: usize = 0;
+        total += self.indexed_cols.len * @sizeOf(u16);
+        total += self.tuples.capacity * @sizeOf(Tuple);
+        total += self.value_pool.capacity * @sizeOf(Value);
+        total += self.tuple_index.capacityBytes();
+        total += self.group_index.capacityBytes();
+        total += self.group_next.capacity * @sizeOf(u32);
+        total += self.table_rows.len * @sizeOf(std.ArrayList(u32));
+        for (self.table_rows) |r| total += r.capacity * @sizeOf(u32);
+        total += self.col_index.capacityBytes();
+        total += self.col_pool.capacity * @sizeOf(PoolNode);
+        total += self.derivations.capacity * @sizeOf(Derivation);
+        total += self.derivation_active.capacity * @sizeOf(u64);
+        total += self.premise_pool.capacity * @sizeOf(u32);
+        total += self.blocker_pool.capacity * @sizeOf(u32);
+        total += self.edge_pool.capacity * @sizeOf(PoolNode);
+        total += self.derivation_index.capacityBytes();
+        total += self.deletions.capacity * @sizeOf(u32);
+        total += self.refresh.capacity * @sizeOf(u32);
+        total += self.activations.capacity * @sizeOf(u32);
+        return total;
+    }
+
     fn clear(self: *DRedMaintenance) void {
-        const a = self.allocator();
-        for (self.tuples.items) |*tuple| {
-            tuple.outgoing.deinit(a);
-            tuple.incoming.deinit(a);
-            tuple.negative.deinit(a);
-        }
         self.tuples.clearRetainingCapacity();
+        self.value_pool.clearRetainingCapacity();
         self.tuple_index.clearRetainingCapacity();
-        var columns = self.columns.valueIterator();
-        while (columns.next()) |list| list.deinit(a);
-        self.columns.clearRetainingCapacity();
-        var groups = self.groups.valueIterator();
-        while (groups.next()) |list| list.deinit(a);
-        self.groups.clearRetainingCapacity();
+        self.group_index.clearRetainingCapacity();
+        self.group_next.clearRetainingCapacity();
         for (self.table_rows) |*row| row.clearRetainingCapacity();
-        for (self.derivations.items) |d| {
-            a.free(d.premises);
-            a.free(d.blockers);
-        }
+        self.col_index.clearRetainingCapacity();
+        self.col_pool.clearRetainingCapacity();
         self.derivations.clearRetainingCapacity();
+        self.derivation_active.clearRetainingCapacity();
+        self.premise_pool.clearRetainingCapacity();
+        self.blocker_pool.clearRetainingCapacity();
+        self.edge_pool.clearRetainingCapacity();
         self.derivation_index.clearRetainingCapacity();
         self.deletions.clearRetainingCapacity();
         self.refresh.clearRetainingCapacity();
         self.activations.clearRetainingCapacity();
         self.valid = false;
     }
+
     pub fn deinit(self: *DRedMaintenance) void {
         const a = self.allocator();
-        self.clear();
         self.tuples.deinit(a);
+        self.value_pool.deinit(a);
         self.tuple_index.deinit(a);
-        self.columns.deinit(a);
-        self.groups.deinit(a);
+        self.group_index.deinit(a);
+        self.group_next.deinit(a);
         for (self.table_rows) |*row| row.deinit(a);
         a.free(self.table_rows);
+        a.free(self.indexed_cols);
+        self.col_index.deinit(a);
+        self.col_pool.deinit(a);
         self.derivations.deinit(a);
+        self.derivation_active.deinit(a);
+        self.premise_pool.deinit(a);
+        self.blocker_pool.deinit(a);
+        self.edge_pool.deinit(a);
         self.derivation_index.deinit(a);
         self.deletions.deinit(a);
         self.refresh.deinit(a);
@@ -187,6 +387,7 @@ pub const DRedMaintenance = struct {
         self.core.deinit();
         self.* = undefined;
     }
+
     pub fn insertFact(self: *DRedMaintenance, table: TableId, row: []const Value) DRedError!bool {
         return self.core.insertFact(table, row);
     }
@@ -200,127 +401,437 @@ pub const DRedMaintenance = struct {
         self.core.compact();
         self.valid = false;
     }
-    fn key(table: TableId, values: []const Value) TupleKey {
-        var result = TupleKey{ .table = @intCast(table.index()), .arity = @intCast(values.len) };
-        @memcpy(result.values[0..values.len], values);
-        return result;
+
+    inline fn tupleValues(self: *const DRedMaintenance, id: u32) []const Value {
+        const t = self.tuples.items[id];
+        return self.value_pool.items[t.val_start .. t.val_start + t.arity];
     }
-    fn groupKey(self: *const DRedMaintenance, tuple: TupleKey) TupleKey {
-        return key(@enumFromInt(tuple.table), tuple.values[0..self.core.db.tables.items[tuple.table].spec.n_keys]);
+
+    inline fn tupleKeySlice(self: *const DRedMaintenance, id: u32) []const Value {
+        const t = self.tuples.items[id];
+        const n_keys = self.core.db.tables.items[t.table].spec.n_keys;
+        return self.value_pool.items[t.val_start .. t.val_start + n_keys];
     }
-    fn getTuple(self: *DRedMaintenance, tuple: TupleKey) DRedError!u32 {
-        if (self.tuple_index.get(tuple)) |id| return id;
-        if ((self.config.max_tuples != 0 and self.tuples.items.len >= self.config.max_tuples) or self.tuples.items.len >= invalid) return error.ProvenanceLimitExceeded;
+
+    inline fn derivationPremises(self: *const DRedMaintenance, sid: u32) []const u32 {
+        const d = self.derivations.items[sid];
+        return self.premise_pool.items[d.premise_start .. d.premise_start + d.premise_len];
+    }
+
+    inline fn derivationBlockers(self: *const DRedMaintenance, sid: u32) []const u32 {
+        const d = self.derivations.items[sid];
+        return self.blocker_pool.items[d.blocker_start .. d.blocker_start + d.blocker_len];
+    }
+
+    inline fn isDerivationActive(self: *const DRedMaintenance, sid: u32) bool {
+        return (self.derivation_active.items[sid >> 6] & (@as(u64, 1) << @as(u6, @truncate(sid)))) != 0;
+    }
+
+    inline fn setDerivationActive(self: *DRedMaintenance, sid: u32, active: bool) void {
+        const word = &self.derivation_active.items[sid >> 6];
+        const bit = @as(u64, 1) << @as(u6, @truncate(sid));
+        if (active) word.* |= bit else word.* &= ~bit;
+    }
+
+    fn lookupTuple(self: *const DRedMaintenance, table: u16, values: []const Value) ?u32 {
+        if (self.tuple_index.slots.len == 0) return null;
+        const mask = self.tuple_index.slots.len - 1;
+        var pos = @as(usize, @truncate(hashTupleValues(table, values))) & mask;
+        while (true) {
+            const id = self.tuple_index.slots[pos];
+            if (id == invalid) return null;
+            const t = self.tuples.items[id];
+            if (t.table == table and t.arity == values.len and std.mem.eql(Value, self.value_pool.items[t.val_start .. t.val_start + t.arity], values)) {
+                return id;
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    fn growTupleIndex(self: *DRedMaintenance) Allocator.Error!void {
         const a = self.allocator();
+        const cap: usize = if (self.tuple_index.slots.len == 0) 64 else self.tuple_index.slots.len * 2;
+        const fresh = try a.alloc(u32, cap);
+        @memset(fresh, invalid);
+        const mask = cap - 1;
+        for (self.tuple_index.slots) |id| {
+            if (id == invalid) continue;
+            const t = self.tuples.items[id];
+            var pos = @as(usize, @truncate(hashTupleValues(t.table, self.value_pool.items[t.val_start .. t.val_start + t.arity]))) & mask;
+            while (fresh[pos] != invalid) pos = (pos + 1) & mask;
+            fresh[pos] = id;
+        }
+        if (self.tuple_index.slots.len != 0) a.free(self.tuple_index.slots);
+        self.tuple_index.slots = fresh;
+    }
+
+    fn insertTupleIndexAssumeCapacity(self: *DRedMaintenance, id: u32) void {
+        const t = self.tuples.items[id];
+        const mask = self.tuple_index.slots.len - 1;
+        var pos = @as(usize, @truncate(hashTupleValues(t.table, self.value_pool.items[t.val_start .. t.val_start + t.arity]))) & mask;
+        while (self.tuple_index.slots[pos] != invalid) pos = (pos + 1) & mask;
+        self.tuple_index.slots[pos] = id;
+        self.tuple_index.len += 1;
+    }
+
+    fn lookupGroup(self: *const DRedMaintenance, table: u16, keys: []const Value) ?u32 {
+        if (self.group_index.slots.len == 0) return null;
+        const mask = self.group_index.slots.len - 1;
+        var pos = @as(usize, @truncate(hashTupleValues(table, keys))) & mask;
+        while (true) {
+            const head = self.group_index.slots[pos];
+            if (head == invalid) return null;
+            const t = self.tuples.items[head];
+            if (t.table == table and std.mem.eql(Value, self.value_pool.items[t.val_start .. t.val_start + keys.len], keys)) {
+                return head;
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    fn growGroupIndex(self: *DRedMaintenance) Allocator.Error!void {
+        const a = self.allocator();
+        const cap: usize = if (self.group_index.slots.len == 0) 64 else self.group_index.slots.len * 2;
+        const fresh = try a.alloc(u32, cap);
+        @memset(fresh, invalid);
+        const mask = cap - 1;
+        for (self.group_index.slots) |head| {
+            if (head == invalid) continue;
+            const t = self.tuples.items[head];
+            const n_keys = self.core.db.tables.items[t.table].spec.n_keys;
+            var pos = @as(usize, @truncate(hashTupleValues(t.table, self.value_pool.items[t.val_start .. t.val_start + n_keys]))) & mask;
+            while (fresh[pos] != invalid) pos = (pos + 1) & mask;
+            fresh[pos] = head;
+        }
+        if (self.group_index.slots.len != 0) a.free(self.group_index.slots);
+        self.group_index.slots = fresh;
+    }
+
+    fn insertGroupAssumeCapacity(self: *DRedMaintenance, id: u32, table: u16, keys: []const Value) void {
+        const mask = self.group_index.slots.len - 1;
+        var pos = @as(usize, @truncate(hashTupleValues(table, keys))) & mask;
+        while (true) {
+            const head = self.group_index.slots[pos];
+            if (head == invalid) {
+                self.group_index.slots[pos] = id;
+                self.group_next.items[id] = invalid;
+                self.group_index.len += 1;
+                return;
+            }
+            const t = self.tuples.items[head];
+            if (t.table == table and std.mem.eql(Value, self.value_pool.items[t.val_start .. t.val_start + keys.len], keys)) {
+                self.group_next.items[id] = head;
+                self.group_index.slots[pos] = id;
+                return;
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    fn lookupDerivation(self: *const DRedMaintenance, rule: u16, head: u32, premises: []const u32) ?u32 {
+        if (self.derivation_index.slots.len == 0) return null;
+        const mask = self.derivation_index.slots.len - 1;
+        var pos = @as(usize, @truncate(hashDerivationKey(rule, head, premises))) & mask;
+        while (true) {
+            const sid = self.derivation_index.slots[pos];
+            if (sid == invalid) return null;
+            const d = self.derivations.items[sid];
+            if (d.rule == rule and d.head == head and d.premise_len == premises.len and std.mem.eql(u32, self.premise_pool.items[d.premise_start .. d.premise_start + d.premise_len], premises)) {
+                return sid;
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    fn growDerivationIndex(self: *DRedMaintenance) Allocator.Error!void {
+        const a = self.allocator();
+        const cap: usize = if (self.derivation_index.slots.len == 0) 64 else self.derivation_index.slots.len * 2;
+        const fresh = try a.alloc(u32, cap);
+        @memset(fresh, invalid);
+        const mask = cap - 1;
+        for (self.derivation_index.slots) |sid| {
+            if (sid == invalid) continue;
+            const d = self.derivations.items[sid];
+            var pos = @as(usize, @truncate(hashDerivationKey(d.rule, d.head, self.premise_pool.items[d.premise_start .. d.premise_start + d.premise_len]))) & mask;
+            while (fresh[pos] != invalid) pos = (pos + 1) & mask;
+            fresh[pos] = sid;
+        }
+        if (self.derivation_index.slots.len != 0) a.free(self.derivation_index.slots);
+        self.derivation_index.slots = fresh;
+    }
+
+    fn insertDerivationIndexAssumeCapacity(self: *DRedMaintenance, sid: u32) void {
+        const d = self.derivations.items[sid];
+        const mask = self.derivation_index.slots.len - 1;
+        var pos = @as(usize, @truncate(hashDerivationKey(d.rule, d.head, self.premise_pool.items[d.premise_start .. d.premise_start + d.premise_len]))) & mask;
+        while (self.derivation_index.slots[pos] != invalid) pos = (pos + 1) & mask;
+        self.derivation_index.slots[pos] = sid;
+        self.derivation_index.len += 1;
+    }
+
+    fn getTuple(self: *DRedMaintenance, table: u16, values: []const Value) DRedError!u32 {
+        if (self.lookupTuple(table, values)) |id| return id;
+        if ((self.config.max_tuples != 0 and self.tuples.items.len >= self.config.max_tuples) or self.tuples.items.len >= invalid) {
+            return error.ProvenanceLimitExceeded;
+        }
+        const a = self.allocator();
+        const spec = self.core.db.tables.items[table].spec;
+        const is_func = spec.n_keys < spec.arity;
+        const mask = self.indexed_cols[table];
+        const indexed_count: usize = @popCount(mask);
+
+        if (self.tuple_index.slots.len == 0 or (self.tuple_index.len + 1) * 3 > self.tuple_index.slots.len * 2) {
+            try self.growTupleIndex();
+        }
+        if (is_func and (self.group_index.slots.len == 0 or (self.group_index.len + 1) * 3 > self.group_index.slots.len * 2)) {
+            try self.growGroupIndex();
+        }
+        try self.tuples.ensureUnusedCapacity(a, 1);
+        try self.value_pool.ensureUnusedCapacity(a, values.len);
+        if (self.has_functional_tables) try self.group_next.ensureUnusedCapacity(a, 1);
+        try self.table_rows[table].ensureUnusedCapacity(a, 1);
+        if (indexed_count != 0) {
+            try self.col_pool.ensureUnusedCapacity(a, indexed_count);
+            while (self.col_index.buckets.len == 0 or (self.col_index.len + indexed_count) * 3 > self.col_index.buckets.len * 2) {
+                try self.col_index.grow(a, @max(@as(usize, 64), (self.col_index.len + indexed_count) * 2));
+            }
+        }
+
         const id: u32 = @intCast(self.tuples.items.len);
-        try self.tuples.append(a, .{ .key = tuple });
-        try self.tuple_index.put(a, tuple, id);
-        try self.table_rows[tuple.table].append(a, id);
-        const group = try self.groups.getOrPut(a, self.groupKey(tuple));
-        if (!group.found_existing) group.value_ptr.* = .empty;
-        try group.value_ptr.append(a, id);
-        for (tuple.values[0..tuple.arity], 0..) |value, col| {
-            const column = try self.columns.getOrPut(a, .{ .table = tuple.table, .column = @intCast(col), .value = value });
-            if (!column.found_existing) column.value_ptr.* = .empty;
-            try column.value_ptr.append(a, id);
+        const val_start: u32 = @intCast(self.value_pool.items.len);
+        self.value_pool.appendSliceAssumeCapacity(values);
+        self.tuples.appendAssumeCapacity(.{ .table = table, .arity = @intCast(values.len), .val_start = val_start });
+        if (self.has_functional_tables) self.group_next.appendAssumeCapacity(invalid);
+        self.insertTupleIndexAssumeCapacity(id);
+        self.table_rows[table].appendAssumeCapacity(id);
+        if (is_func) self.insertGroupAssumeCapacity(id, table, self.value_pool.items[val_start .. val_start + spec.n_keys]);
+        if (mask != 0) {
+            for (values, 0..) |value, col| {
+                if ((mask & (@as(u16, 1) << @as(u4, @intCast(col)))) == 0) continue;
+                const p_idx: u32 = @intCast(self.col_pool.items.len);
+                self.col_pool.appendAssumeCapacity(.{ .item = id, .next = invalid });
+                self.col_index.insertAssumeCapacity(table, @intCast(col), value, p_idx, self.col_pool.items);
+            }
         }
         return id;
     }
-    fn ready(self: *const DRedMaintenance, d: Derivation) bool {
-        for (d.premises, 0..) |premise, ai| {
+
+    fn ready(self: *const DRedMaintenance, sid: u32) bool {
+        const d = self.derivations.items[sid];
+        const head_table = self.tuples.items[d.head].table;
+        const premises = self.premise_pool.items[d.premise_start .. d.premise_start + d.premise_len];
+        for (premises, 0..) |premise, ai| {
             const tuple = self.tuples.items[premise];
-            const table = self.core.db.tables.items[tuple.key.table];
-            const self_lattice = table.spec.n_keys < table.spec.arity and tuple.key.table == self.tuples.items[d.head].key.table and self.core.rules[d.rule].query.atoms[ai].table.index() == tuple.key.table;
+            const table = self.core.db.tables.items[tuple.table];
+            const self_lattice = table.spec.n_keys < table.spec.arity and tuple.table == head_table and self.core.rules[d.rule].query.atoms[ai].table.index() == tuple.table;
             // A recursive lattice derivation can depend on an earlier subsumed
             // value. Its retained proof remains valid until its raw support dies.
-            if (!(if (self_lattice) tuple.available else tuple.active)) return false;
+            if (!(if (self_lattice) tuple.isAvailable() else tuple.isActive())) return false;
         }
-        for (d.blockers) |blocker| if (self.tuples.items[blocker].active) return false;
+        const blockers = self.blocker_pool.items[d.blocker_start .. d.blocker_start + d.blocker_len];
+        for (blockers) |blocker| if (self.tuples.items[blocker].isActive()) return false;
         return true;
     }
+
     fn enqueueRefresh(self: *DRedMaintenance, id: u32) Allocator.Error!void {
         const a = self.allocator();
-        try self.refresh.appendSlice(a, self.tuples.items[id].outgoing.items);
-        try self.refresh.appendSlice(a, self.tuples.items[id].negative.items);
+        var cur = self.tuples.items[id].outgoing_head;
+        while (cur != invalid) {
+            const node = self.edge_pool.items[cur];
+            try self.refresh.append(a, node.item);
+            cur = node.next;
+        }
+        cur = self.tuples.items[id].negative_head;
+        while (cur != invalid) {
+            const node = self.edge_pool.items[cur];
+            try self.refresh.append(a, node.item);
+            cur = node.next;
+        }
     }
+
     fn setActive(self: *DRedMaintenance, id: u32, active: bool, stats: *DRedStats) DRedError!void {
-        if (self.tuples.items[id].active == active) return;
+        if (self.tuples.items[id].isActive() == active) return;
         const a = self.allocator();
         try self.enqueueRefresh(id);
-        if (active) try self.activations.append(a, id) else {
-            const tuple = self.tuples.items[id];
-            const spec = self.core.db.tables.items[tuple.key.table].spec;
-            for (tuple.outgoing.items) |sid| {
-                const head = self.derivations.items[sid].head;
+        if (active) {
+            try self.activations.append(a, id);
+        } else {
+            const t_table = self.tuples.items[id].table;
+            const spec = self.core.db.tables.items[t_table].spec;
+            var cur = self.tuples.items[id].outgoing_head;
+            while (cur != invalid) {
+                const node = self.edge_pool.items[cur];
+                const head = self.derivations.items[node.item].head;
+                cur = node.next;
                 // Same-table recursive min/max proofs retain a subsumed raw value.
-                if (spec.n_keys < spec.arity and self.tuples.items[head].key.table == tuple.key.table) continue;
+                if (spec.n_keys < spec.arity and self.tuples.items[head].table == t_table) continue;
                 try self.deletions.append(a, head);
             }
         }
-        self.tuples.items[id].active = active;
+        self.tuples.items[id].setActiveFlag(active);
         stats.selected_changes += 1;
     }
-    fn select(self: *DRedMaintenance, group_key: TupleKey, stats: *DRedStats) DRedError!void {
-        const group = self.groups.get(group_key) orelse return;
-        const spec = self.core.db.tables.items[group_key.table].spec;
+
+    /// Fast O(1) selection for set tables (no group lookup) and intrusive chain
+    /// selection for functional `min`/`max` tables.
+    fn selectForTuple(self: *DRedMaintenance, id: u32, stats: *DRedStats) DRedError!void {
+        const t = self.tuples.items[id];
+        const spec = self.core.db.tables.items[t.table].spec;
+        if (spec.n_keys == spec.arity) {
+            const avail = t.isAvailable();
+            const act = t.isActive();
+            if (avail == act) return;
+            const vals = self.value_pool.items[t.val_start .. t.val_start + t.arity];
+            if (avail) {
+                const table = self.core.db.getTableMut(@enumFromInt(t.table));
+                const policy = table.spec.merge;
+                table.spec.merge = .overwrite;
+                defer table.spec.merge = policy;
+                _ = try self.core.db.insert(@enumFromInt(t.table), vals);
+                try self.setActive(id, true, stats);
+            } else {
+                try self.setActive(id, false, stats);
+                _ = self.core.db.deleteKey(@enumFromInt(t.table), vals);
+            }
+            return;
+        }
+        var kbuf: [max_arity]Value = undefined;
+        @memcpy(kbuf[0..spec.n_keys], self.value_pool.items[t.val_start .. t.val_start + spec.n_keys]);
+        try self.selectGroup(t.table, kbuf[0..spec.n_keys], stats);
+    }
+
+    fn selectGroup(self: *DRedMaintenance, table_idx: u16, keys: []const Value, stats: *DRedStats) DRedError!void {
+        const head = self.lookupGroup(table_idx, keys) orelse return;
+        const spec = self.core.db.tables.items[table_idx].spec;
         var previous: ?u32 = null;
         var winner: ?u32 = null;
-        for (group.items) |id| {
-            const tuple = self.tuples.items[id];
-            if (tuple.active) previous = id;
-            if (!tuple.available) continue;
-            if (winner == null) winner = id else if (spec.n_keys < spec.arity) {
-                const old = self.tuples.items[winner.?].key.values[spec.n_keys];
-                const value = tuple.key.values[spec.n_keys];
+        var cur = head;
+        while (cur != invalid) : (cur = self.group_next.items[cur]) {
+            const tuple = self.tuples.items[cur];
+            if (tuple.isActive()) previous = cur;
+            if (!tuple.isAvailable()) continue;
+            if (winner == null) {
+                winner = cur;
+            } else if (spec.n_keys < spec.arity) {
+                const old = self.value_pool.items[self.tuples.items[winner.?].val_start + spec.n_keys];
+                const value = self.value_pool.items[tuple.val_start + spec.n_keys];
                 const better = switch (spec.merge) {
                     .min => value < old,
                     .max => value > old,
                     else => unreachable,
                 };
-                if (better) winner = id;
+                if (better) winner = cur;
             }
         }
         if (previous == winner) return;
-        if (previous) |id| try self.setActive(id, false, stats);
-        if (winner) |id| {
-            const tuple = self.tuples.items[id].key;
+        if (previous) |pid| try self.setActive(pid, false, stats);
+        if (winner) |wid| {
+            const wt = self.tuples.items[wid];
+            const vals = self.value_pool.items[wt.val_start .. wt.val_start + wt.arity];
             // Exact selected replacement, not another irreversible lattice join.
-            const table = self.core.db.getTableMut(@enumFromInt(tuple.table));
+            const table = self.core.db.getTableMut(@enumFromInt(wt.table));
             const policy = table.spec.merge;
             table.spec.merge = .overwrite;
             defer table.spec.merge = policy;
-            _ = try self.core.db.insert(@enumFromInt(tuple.table), tuple.values[0..tuple.arity]);
-            try self.setActive(id, true, stats);
-        } else _ = self.core.db.deleteKey(@enumFromInt(group_key.table), group_key.values[0..group_key.arity]);
+            _ = try self.core.db.insert(@enumFromInt(wt.table), vals);
+            try self.setActive(wid, true, stats);
+        } else {
+            _ = self.core.db.deleteKey(@enumFromInt(table_idx), keys);
+        }
     }
-    fn record(self: *DRedMaintenance, pending: Pending) DRedError!void {
-        const head = try self.getTuple(pending.head);
-        const dk = DerivationKey{ .rule = pending.rule, .head = head, .premises = pending.premises };
-        if (self.derivation_index.getKeyAdapted(dk, DerivationAdapter{ .derivations = self.derivations.items })) |id| {
-            try self.refresh.append(self.allocator(), id);
+
+    fn record(
+        self: *DRedMaintenance,
+        rule: u16,
+        head_table: u16,
+        head_vals: []const Value,
+        premises: []const u32,
+        blocker_keys: []const TupleKey,
+    ) DRedError!void {
+        const head = try self.getTuple(head_table, head_vals);
+        if (self.lookupDerivation(rule, head, premises)) |sid| {
+            try self.refresh.append(self.allocator(), sid);
             return;
         }
-        if ((self.config.max_derivations != 0 and self.derivations.items.len >= self.config.max_derivations) or self.derivations.items.len >= invalid) return error.ProvenanceLimitExceeded;
+        if ((self.config.max_derivations != 0 and self.derivations.items.len >= self.config.max_derivations) or self.derivations.items.len >= invalid) {
+            return error.ProvenanceLimitExceeded;
+        }
         const a = self.allocator();
-        const premises = try a.dupe(u32, pending.premises);
-        errdefer a.free(premises);
-        const blockers = try a.alloc(u32, pending.blockers.len);
-        errdefer a.free(blockers);
-        for (pending.blockers, 0..) |blocker, i| blockers[i] = try self.getTuple(blocker);
-        const id: u32 = @intCast(self.derivations.items.len);
+        var stack_blockers: [8]u32 = undefined;
+        var heap_blockers: ?[]u32 = null;
+        defer if (heap_blockers) |hb| a.free(hb);
+        const blocker_ids: []u32 = if (blocker_keys.len <= stack_blockers.len)
+            stack_blockers[0..blocker_keys.len]
+        else blk: {
+            const hb = try a.alloc(u32, blocker_keys.len);
+            heap_blockers = hb;
+            break :blk hb;
+        };
+        for (blocker_keys, 0..) |bk, i| {
+            blocker_ids[i] = try self.getTuple(bk.table, bk.values[0..bk.arity]);
+        }
+
+        const sid: u32 = @intCast(self.derivations.items.len);
+        const words_needed = (@as(usize, sid) + 64) >> 6;
+        if (self.derivation_active.items.len < words_needed) {
+            try self.derivation_active.ensureTotalCapacity(a, words_needed);
+        }
+        if (self.derivation_index.slots.len == 0 or (self.derivation_index.len + 1) * 3 > self.derivation_index.slots.len * 2) {
+            try self.growDerivationIndex();
+        }
+
+        var uniq_edges: usize = 0;
+        for (premises, 0..) |pid, i| {
+            if (std.mem.indexOfScalar(u32, premises[0..i], pid) == null) uniq_edges += 1;
+        }
+        for (blocker_ids, 0..) |pid, i| {
+            if (std.mem.indexOfScalar(u32, blocker_ids[0..i], pid) == null) uniq_edges += 1;
+        }
+
         try self.derivations.ensureUnusedCapacity(a, 1);
-        try self.derivation_index.ensureUnusedCapacityContext(a, 1, .{ .derivations = self.derivations.items });
-        try self.tuples.items[head].incoming.ensureUnusedCapacity(a, 1);
-        for (premises, 0..) |pid, i| if (std.mem.indexOfScalar(u32, premises[0..i], pid) == null) try self.tuples.items[pid].outgoing.ensureUnusedCapacity(a, 1);
-        for (blockers, 0..) |pid, i| if (std.mem.indexOfScalar(u32, blockers[0..i], pid) == null) try self.tuples.items[pid].negative.ensureUnusedCapacity(a, 1);
+        try self.premise_pool.ensureUnusedCapacity(a, premises.len);
+        try self.blocker_pool.ensureUnusedCapacity(a, blocker_ids.len);
+        try self.edge_pool.ensureUnusedCapacity(a, uniq_edges);
         try self.refresh.ensureUnusedCapacity(a, 1);
-        self.derivations.appendAssumeCapacity(.{ .rule = pending.rule, .head = head, .premises = premises, .blockers = blockers });
-        self.derivation_index.putAssumeCapacityContext(id, {}, .{ .derivations = self.derivations.items });
-        self.tuples.items[head].incoming.appendAssumeCapacity(id);
-        for (premises, 0..) |pid, i| if (std.mem.indexOfScalar(u32, premises[0..i], pid) == null) self.tuples.items[pid].outgoing.appendAssumeCapacity(id);
-        for (blockers, 0..) |pid, i| if (std.mem.indexOfScalar(u32, blockers[0..i], pid) == null) self.tuples.items[pid].negative.appendAssumeCapacity(id);
-        self.refresh.appendAssumeCapacity(id);
+
+        while (self.derivation_active.items.len < words_needed) {
+            self.derivation_active.appendAssumeCapacity(0);
+        }
+        const p_start: u32 = @intCast(self.premise_pool.items.len);
+        self.premise_pool.appendSliceAssumeCapacity(premises);
+        const b_start: u32 = @intCast(self.blocker_pool.items.len);
+        self.blocker_pool.appendSliceAssumeCapacity(blocker_ids);
+
+        const prev_inc = self.tuples.items[head].incoming_head;
+        self.derivations.appendAssumeCapacity(.{
+            .rule = rule,
+            .premise_len = @intCast(premises.len),
+            .blocker_len = @intCast(blocker_ids.len),
+            .head = head,
+            .premise_start = p_start,
+            .blocker_start = b_start,
+            .next_incoming = prev_inc,
+        });
+        self.tuples.items[head].incoming_head = sid;
+        self.insertDerivationIndexAssumeCapacity(sid);
+
+        for (premises, 0..) |pid, i| {
+            if (std.mem.indexOfScalar(u32, premises[0..i], pid) == null) {
+                const e_idx: u32 = @intCast(self.edge_pool.items.len);
+                self.edge_pool.appendAssumeCapacity(.{ .item = sid, .next = self.tuples.items[pid].outgoing_head });
+                self.tuples.items[pid].outgoing_head = e_idx;
+            }
+        }
+        for (blocker_ids, 0..) |pid, i| {
+            if (std.mem.indexOfScalar(u32, blocker_ids[0..i], pid) == null) {
+                const e_idx: u32 = @intCast(self.edge_pool.items.len);
+                self.edge_pool.appendAssumeCapacity(.{ .item = sid, .next = self.tuples.items[pid].negative_head });
+                self.tuples.items[pid].negative_head = e_idx;
+            }
+        }
+        self.refresh.appendAssumeCapacity(sid);
     }
+
     fn actionValue(term: rel.ActionTerm, bindings: []const Value) Value {
         return switch (term) {
             .variable => |v| bindings[v],
@@ -334,15 +845,23 @@ pub const DRedMaintenance = struct {
             .fresh_id => unreachable,
         };
     }
+
+    const IterSource = union(enum) {
+        single: u32,
+        table: struct { table: u16, limit: usize },
+        col_chain: u32,
+        empty,
+    };
+
     const Join = struct {
         owner: *DRedMaintenance,
         rule: *const rel.RelationalRule,
-        rule_index: u32,
-        allocator_: Allocator,
-        pending: *std.ArrayList(Pending),
+        rule_index: u16,
+        stats: *DRedStats,
         fixed_atom: ?usize = null,
         fixed_tuple: u32 = invalid,
-        fn visit(self: *Join, selected: u16, bindings: [rel.max_vars]Value, bound: [rel.max_vars]bool, premises: [max_arity]u32) Allocator.Error!void {
+
+        fn visit(self: *Join, selected: u16, bindings: [rel.max_vars]Value, bound: [rel.max_vars]bool, premises: [max_arity]u32) DRedError!void {
             if (@popCount(selected) == self.rule.query.atoms.len) {
                 for (self.rule.query.filters) |filter| {
                     const l = bindings[filter.lhs_var];
@@ -354,7 +873,17 @@ pub const DRedMaintenance = struct {
                         .le => l <= r,
                     }) return;
                 }
-                const blockers = try self.allocator_.alloc(TupleKey, self.rule.query.not_in.len);
+                const n_not = self.rule.query.not_in.len;
+                var stack_bk: [8]TupleKey = undefined;
+                var heap_bk: ?[]TupleKey = null;
+                defer if (heap_bk) |hb| self.owner.allocator().free(hb);
+                const blockers: []TupleKey = if (n_not <= stack_bk.len)
+                    stack_bk[0..n_not]
+                else blk: {
+                    const hb = try self.owner.allocator().alloc(TupleKey, n_not);
+                    heap_bk = hb;
+                    break :blk hb;
+                };
                 for (self.rule.query.not_in, 0..) |atom, i| {
                     blockers[i] = .{ .table = @intCast(atom.table.index()), .arity = @intCast(atom.terms.len) };
                     for (atom.terms, 0..) |term, col| blockers[i].values[col] = switch (term) {
@@ -362,148 +891,209 @@ pub const DRedMaintenance = struct {
                         .variable => |v| bindings[v],
                     };
                 }
+                var head_vals: [max_arity]Value = undefined;
                 for (self.rule.actions) |action| {
                     const ins = action.insert;
-                    var head = TupleKey{ .table = @intCast(ins.table.index()), .arity = @intCast(ins.args.len) };
-                    for (ins.args, 0..) |arg, col| head.values[col] = actionValue(arg, &bindings);
-                    try self.pending.append(self.allocator_, .{ .rule = self.rule_index, .head = head, .premises = try self.allocator_.dupe(u32, premises[0..self.rule.query.atoms.len]), .blockers = blockers });
+                    for (ins.args, 0..) |arg, col| head_vals[col] = actionValue(arg, &bindings);
+                    self.stats.joins += 1;
+                    try self.owner.record(
+                        self.rule_index,
+                        @intCast(ins.table.index()),
+                        head_vals[0..ins.args.len],
+                        premises[0..self.rule.query.atoms.len],
+                        blockers,
+                    );
                 }
                 return;
             }
             var atom_index: usize = 0;
-            var best: []const u32 = &.{};
+            var best_source: IterSource = .empty;
+            var best_len: usize = std.math.maxInt(usize);
             var have = false;
-            var fixed: [1]u32 = .{self.fixed_tuple};
             for (self.rule.query.atoms, 0..) |atom, ai| {
                 if (selected & (@as(u16, 1) << @as(u4, @intCast(ai))) != 0) continue;
-                var rows: []const u32 = self.owner.table_rows[atom.table.index()].items;
-                if (self.fixed_atom != null and self.fixed_atom.? == ai) rows = &fixed else {
+                const ti: u16 = @intCast(atom.table.index());
+                var source: IterSource = .{ .table = .{ .table = ti, .limit = self.owner.table_rows[ti].items.len } };
+                var len: usize = self.owner.table_rows[ti].items.len;
+                if (self.fixed_atom != null and self.fixed_atom.? == ai) {
+                    source = .{ .single = self.fixed_tuple };
+                    len = 1;
+                } else {
                     for (atom.terms, 0..) |term, ci| {
                         const value: ?Value = switch (term) {
                             .constant => |v| v,
                             .variable => |v| if (bound[v]) bindings[v] else null,
                         };
                         if (value) |v| {
-                            const list = self.owner.columns.get(.{ .table = @intCast(atom.table.index()), .column = @intCast(ci), .value = v });
-                            const indexed: []const u32 = if (list) |l| l.items else &.{};
-                            if (indexed.len < rows.len) rows = indexed;
+                            if (self.owner.col_index.get(ti, @intCast(ci), v)) |bucket| {
+                                if (bucket.len < len) {
+                                    source = .{ .col_chain = bucket.head };
+                                    len = bucket.len;
+                                }
+                            } else {
+                                source = .empty;
+                                len = 0;
+                                break;
+                            }
                         }
                     }
                 }
-                if (!have or rows.len < best.len) {
+                if (!have or len < best_len) {
                     atom_index = ai;
-                    best = rows;
+                    best_source = source;
+                    best_len = len;
                     have = true;
+                    if (best_len == 0) break;
                 }
             }
-            const atom = self.rule.query.atoms[atom_index];
-            for (best) |id| {
-                const tuple = self.owner.tuples.items[id];
-                if (!tuple.active) continue;
-                var next_bindings = bindings;
-                var next_bound = bound;
-                var good = true;
-                for (atom.terms, 0..) |term, ci| switch (term) {
-                    .constant => |v| {
-                        if (v != tuple.key.values[ci]) {
-                            good = false;
-                            break;
-                        }
-                    },
-                    .variable => |v| {
-                        if (next_bound[v] and next_bindings[v] != tuple.key.values[ci]) {
-                            good = false;
-                            break;
-                        }
-                        next_bound[v] = true;
-                        next_bindings[v] = tuple.key.values[ci];
-                    },
-                };
-                if (!good) continue;
-                var next_premises = premises;
-                next_premises[atom_index] = id;
-                try self.visit(selected | (@as(u16, 1) << @as(u4, @intCast(atom_index))), next_bindings, next_bound, next_premises);
+            if (best_len == 0) return;
+
+            switch (best_source) {
+                .empty => return,
+                .single => |id| try self.stepCandidate(atom_index, id, selected, bindings, bound, premises),
+                .table => |tr| {
+                    var idx: usize = 0;
+                    while (idx < tr.limit) : (idx += 1) {
+                        const id = self.owner.table_rows[tr.table].items[idx];
+                        try self.stepCandidate(atom_index, id, selected, bindings, bound, premises);
+                    }
+                },
+                .col_chain => |head| {
+                    var cur = head;
+                    while (cur != invalid) {
+                        const node = self.owner.col_pool.items[cur];
+                        cur = node.next;
+                        try self.stepCandidate(atom_index, node.item, selected, bindings, bound, premises);
+                    }
+                },
             }
         }
+
+        fn stepCandidate(
+            self: *Join,
+            atom_index: usize,
+            id: u32,
+            selected: u16,
+            bindings: [rel.max_vars]Value,
+            bound: [rel.max_vars]bool,
+            premises: [max_arity]u32,
+        ) DRedError!void {
+            const tuple = self.owner.tuples.items[id];
+            if (!tuple.isActive()) return;
+            const vals = self.owner.value_pool.items[tuple.val_start .. tuple.val_start + tuple.arity];
+            const atom = self.rule.query.atoms[atom_index];
+            var next_bindings = bindings;
+            var next_bound = bound;
+            for (atom.terms, 0..) |term, ci| switch (term) {
+                .constant => |v| {
+                    if (v != vals[ci]) return;
+                },
+                .variable => |v| {
+                    if (next_bound[v] and next_bindings[v] != vals[ci]) return;
+                    next_bound[v] = true;
+                    next_bindings[v] = vals[ci];
+                },
+            };
+            var next_premises = premises;
+            next_premises[atom_index] = id;
+            try self.visit(selected | (@as(u16, 1) << @as(u4, @intCast(atom_index))), next_bindings, next_bound, next_premises);
+        }
     };
+
     fn matches(self: *DRedMaintenance, activated: ?u32, stats: *DRedStats) DRedError!void {
         if (activated) |id| {
+            const tid = self.tuples.items[id].table;
             var relevant = false;
             for (self.core.rules) |rule| {
                 for (rule.query.atoms) |atom| {
-                    if (atom.table.index() == self.tuples.items[id].key.table) relevant = true;
+                    if (atom.table.index() == tid) relevant = true;
                 }
             }
             if (!relevant) return;
         }
-        var arena = std.heap.ArenaAllocator.init(self.allocator());
-        defer arena.deinit();
-        var pending: std.ArrayList(Pending) = .empty;
         for (self.core.rules, 0..) |*rule, ri| {
-            var join = Join{ .owner = self, .rule = rule, .rule_index = @intCast(ri), .allocator_ = arena.allocator(), .pending = &pending };
+            var join = Join{
+                .owner = self,
+                .rule = rule,
+                .rule_index = @intCast(ri),
+                .stats = stats,
+            };
             if (activated) |id| {
+                const tid = self.tuples.items[id].table;
                 for (rule.query.atoms, 0..) |atom, ai| {
-                    if (atom.table.index() != self.tuples.items[id].key.table) continue;
+                    if (atom.table.index() != tid) continue;
                     join.fixed_atom = ai;
                     join.fixed_tuple = id;
                     try join.visit(0, .{0} ** rel.max_vars, .{false} ** rel.max_vars, .{invalid} ** max_arity);
                 }
-            } else try join.visit(0, .{0} ** rel.max_vars, .{false} ** rel.max_vars, .{invalid} ** max_arity);
+            } else {
+                try join.visit(0, .{0} ** rel.max_vars, .{false} ** rel.max_vars, .{invalid} ** max_arity);
+            }
         }
-        stats.joins += pending.items.len;
-        for (pending.items) |p| try self.record(p);
     }
+
     fn overdelete(self: *DRedMaintenance, id: u32, stats: *DRedStats) DRedError!void {
-        if (self.tuples.items[id].base or !self.tuples.items[id].available) return;
-        self.tuples.items[id].deletion_generation = self.generation;
+        if (self.tuples.items[id].isBase() or !self.tuples.items[id].isAvailable()) return;
         self.tuples.items[id].depth = invalid;
+        self.tuples.items[id].setAvailable(false);
         const a = self.allocator();
-        self.tuples.items[id].available = false;
         stats.overdeleted += 1;
         // Disable ALL incoming supports, not merely those already known dead.
         // Grounded alternatives are rechecked only after the delete frontier drains.
-        for (self.tuples.items[id].incoming.items) |sid| {
-            if (self.derivations.items[sid].active) {
-                self.derivations.items[sid].active = false;
+        var inc = self.tuples.items[id].incoming_head;
+        while (inc != invalid) {
+            if (self.isDerivationActive(inc)) {
+                self.setDerivationActive(inc, false);
                 self.tuples.items[id].supports -= 1;
             }
-            try self.refresh.append(a, sid);
+            try self.refresh.append(a, inc);
+            inc = self.derivations.items[inc].next_incoming;
         }
-        for (self.tuples.items[id].outgoing.items) |sid| {
-            try self.refresh.append(a, sid);
-            try self.deletions.append(a, self.derivations.items[sid].head);
+        var out = self.tuples.items[id].outgoing_head;
+        while (out != invalid) {
+            const node = self.edge_pool.items[out];
+            out = node.next;
+            try self.refresh.append(a, node.item);
+            try self.deletions.append(a, self.derivations.items[node.item].head);
         }
-        try self.select(self.groupKey(self.tuples.items[id].key), stats);
+        try self.selectForTuple(id, stats);
     }
+
     fn checkSupport(self: *DRedMaintenance, sid: u32, stats: *DRedStats) DRedError!void {
         stats.derivations_checked += 1;
+        const was_active = self.isDerivationActive(sid);
+        const is_ready = self.ready(sid);
+        if (is_ready == was_active) return;
         const d = self.derivations.items[sid];
-        const is_ready = self.ready(d);
-        if (is_ready == d.active) return;
         var depth: u32 = 0;
         if (is_ready) {
-            for (d.premises) |premise| depth = @max(depth, self.tuples.items[premise].depth);
+            for (self.premise_pool.items[d.premise_start .. d.premise_start + d.premise_len]) |premise| {
+                depth = @max(depth, self.tuples.items[premise].depth);
+            }
             depth +|= 1;
-            if (!self.tuples.items[d.head].available and depth > self.max_depth) {
+            if (!self.tuples.items[d.head].isAvailable() and depth > self.max_depth) {
                 stats.saturated = false;
                 return;
             }
         }
-        self.derivations.items[sid].active = is_ready;
+        self.setDerivationActive(sid, is_ready);
         if (is_ready) {
             self.tuples.items[d.head].supports += 1;
             self.tuples.items[d.head].depth = @min(self.tuples.items[d.head].depth, depth);
-            if (!self.tuples.items[d.head].available) {
-                self.tuples.items[d.head].available = true;
+            if (!self.tuples.items[d.head].isAvailable()) {
+                self.tuples.items[d.head].setAvailable(true);
                 stats.rederived += 1;
                 try self.enqueueRefresh(d.head);
-                try self.select(self.groupKey(self.tuples.items[d.head].key), stats);
+                try self.selectForTuple(d.head, stats);
             }
         } else {
             self.tuples.items[d.head].supports -= 1;
-            if (!self.tuples.items[d.head].base and self.tuples.items[d.head].available) try self.deletions.append(self.allocator(), d.head);
+            if (!self.tuples.items[d.head].isBase() and self.tuples.items[d.head].isAvailable()) {
+                try self.deletions.append(self.allocator(), d.head);
+            }
         }
     }
+
     fn settle(self: *DRedMaintenance, stats: *DRedStats) DRedError!void {
         var activation_index: usize = 0;
         var events: usize = 0;
@@ -520,10 +1110,11 @@ pub const DRedMaintenance = struct {
             }
             const id = self.activations.items[activation_index];
             activation_index += 1;
-            if (self.tuples.items[id].active) try self.matches(id, stats);
+            if (self.tuples.items[id].isActive()) try self.matches(id, stats);
         }
         self.activations.clearRetainingCapacity();
     }
+
     fn initialize(self: *DRedMaintenance, max_iters: usize, stats: *DRedStats) DRedError!void {
         self.clear();
         const reset = try self.allocator().alloc(bool, self.core.base.items.len);
@@ -536,11 +1127,11 @@ pub const DRedMaintenance = struct {
                 const rid: rel.RowId = @intCast(ri);
                 if (!base.isAlive(rid)) continue;
                 base.getRow(rid, &row);
-                const id = try self.getTuple(key(@enumFromInt(ti), row[0..base.spec.arity]));
-                self.tuples.items[id].base = true;
-                self.tuples.items[id].available = true;
+                const id = try self.getTuple(@intCast(ti), row[0..base.spec.arity]);
+                self.tuples.items[id].setBase(true);
+                self.tuples.items[id].setAvailable(true);
                 self.tuples.items[id].depth = 0;
-                try self.select(self.groupKey(self.tuples.items[id].key), stats);
+                try self.selectForTuple(id, stats);
             }
         }
         self.activations.clearRetainingCapacity();
@@ -560,6 +1151,7 @@ pub const DRedMaintenance = struct {
         self.core.force_rebuild = !stats.saturated;
         stats.initialized = true;
     }
+
     pub fn run(self: *DRedMaintenance, max_iters: usize) DRedError!DRedStats {
         try self.core.check();
         self.max_depth = @intCast(@min(max_iters, std.math.maxInt(u32)));
@@ -571,32 +1163,36 @@ pub const DRedMaintenance = struct {
         if (!self.valid or self.core.force_rebuild) {
             try self.initialize(max_iters, &stats);
         } else if (self.core.changes.items.len != 0) {
-            self.generation +|= 1;
-            if (self.generation == std.math.maxInt(u64)) {
-                for (self.tuples.items) |*tuple| tuple.deletion_generation = 0;
-                self.generation = 1;
-            }
             for (self.core.changes.items) |change| {
-                const ti = change.table.index();
+                const ti: u16 = @intCast(change.table.index());
                 const spec = self.core.db.tables.items[ti].spec;
-                const group_key = key(change.table, change.row[0..spec.n_keys]);
-                if (self.groups.get(group_key)) |group| {
-                    for (group.items) |id| {
-                        if (!self.tuples.items[id].base) continue;
-                        self.tuples.items[id].base = false;
-                        try self.deletions.append(self.allocator(), id);
+                if (spec.n_keys == spec.arity) {
+                    if (self.lookupTuple(ti, change.row[0..spec.arity])) |id| {
+                        if (self.tuples.items[id].isBase()) {
+                            self.tuples.items[id].setBase(false);
+                            try self.deletions.append(self.allocator(), id);
+                        }
+                    }
+                } else {
+                    if (self.lookupGroup(ti, change.row[0..spec.n_keys])) |head| {
+                        var cur = head;
+                        while (cur != invalid) : (cur = self.group_next.items[cur]) {
+                            if (!self.tuples.items[cur].isBase()) continue;
+                            self.tuples.items[cur].setBase(false);
+                            try self.deletions.append(self.allocator(), cur);
+                        }
                     }
                 }
                 const base = &self.core.base.items[ti];
-                if (base.lookupKey(group_key.values[0..group_key.arity])) |rid| {
+                if (base.lookupKey(change.row[0..spec.n_keys])) |rid| {
                     var row: [max_arity]Value = undefined;
                     base.getRow(rid, &row);
-                    const id = try self.getTuple(key(change.table, row[0..spec.arity]));
-                    self.tuples.items[id].base = true;
-                    self.tuples.items[id].available = true;
+                    const id = try self.getTuple(ti, row[0..spec.arity]);
+                    self.tuples.items[id].setBase(true);
+                    self.tuples.items[id].setAvailable(true);
                     self.tuples.items[id].depth = 0;
                     try self.enqueueRefresh(id);
-                    try self.select(group_key, &stats);
+                    try self.selectForTuple(id, &stats);
                 }
             }
             try self.settle(&stats);

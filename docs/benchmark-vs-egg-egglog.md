@@ -343,3 +343,69 @@ cp bench/egglog_g15.rs /tmp/egraph-g14-rust-ba4c/src/main.rs
 CARGO_HOME=/nav_env/.cargo /nav_env/.cargo/bin/cargo build --release --offline --manifest-path /tmp/egraph-g14-rust-ba4c/Cargo.toml
 /tmp/egraph-g14-rust-ba4c/target/release/egraph-g14-egglog-bench --both
 ```
+
+---
+
+## G16 (`v1.0.0`): Low-RSS Compact DRed, Canonical AC Flattening, and CLI Telemetry
+
+G16 replaces pointer-heavy per-tuple allocations in `src/relational_dred.zig` with flat index-packed CSR/pool slabs, introduces opt-in canonical n-ary AC flattening and subset-multiset matching (`src/ac.zig`), and upgrades the standalone `egraph` CLI (`src/cli.zig`, `src/cli_dsl.zig`) with `(check-dred ...)`, `(peak-extract ...)`, `(stream-extract ...)`, `--version`, and `--format json` telemetry. Zero external dependencies are used; all existing consumer APIs and C99 ABI symbols remain 100% compatible.
+
+### 1. Low-RSS Flat-Slab Compact DRed (`src/relational_dred.zig`)
+
+G15's DRed stored per-tuple `ArrayList`s, 72-byte inline `TupleKey`s, unconditional `groups` maps on set tables, and all-column indices, peaking at `145,336 KiB` (`141.93 MiB`) in the 3-way 100k-fact harness. G16 packs all provenance into flat arena slabs:
+- 28-byte `Tuple` headers + contiguous `value_pool` + 20-byte `Derivation` headers + 1-bit packed `derivation_active` bitset + 8-byte `PoolNode` slabs (`edge_pool` & `col_pool`) + intrusive `Derivation.next_incoming` links.
+- Open-addressed linear-probed `u32` ID tables (`tuple_index`, `derivation_index`, and `group_index` allocated **only** when functional `min`/`max` tables exist; set tables perform O(1) direct selection without any group hash map).
+- Rule-analyzed selective column indexing (only columns bound by constants or join variables occurring `>= 2` times in a rule's positive atoms are indexed) + direct streaming joins without a temporary `Pending` arena.
+
+Three paired back-to-back Linux `wait4` trials (`/tmp/egraph-g16-paired.log`) comparing Zig G16 `--dred-only`, Zig G15 3-way harness (`DRed` + G14 + fresh), and unmodified Rust `egglog 3.0.0 --release` (`04249aea16fe81575301e8e8efa48d879d757d1d`, `rustc 1.99.0`, parse/init excluded):
+
+| Metric (3 paired trials, exact post-retraction `9,500` / `94,508` paths) | G15 Old DRed | **G16 Compact DRed** | Rust `egglog 3.0.0` exact fresh | G16 Improvement |
+| --- | ---: | ---: | ---: | --- |
+| **10,098-fact exact retraction** | 109.7–171.1 µs | **45.7–74.0 µs** (3-way: 54.4–55.4 µs) | 8.160–8.356 ms | **2.0×–2.4× vs G15**, **110×–179× vs `egglog`** |
+| **100,419-fact exact retraction** | 211.9–217.1 µs | **105.5–113.5 µs** (3-way: 106.7–111.2 µs) | 75.729–76.391 ms | **1.9×–2.0× vs G15**, **667×–714× vs `egglog`** |
+| **3-way harness child Peak RSS (`wait4`)** | 145,332–145,336 KiB (141.93 MiB) | **32,460–32,492 KiB (31.70–31.73 MiB)** | — | **4.48× lower Peak RSS** |
+| **Standalone `DRed`-only child Peak RSS (`wait4`)** | — | **19,516–19,520 KiB (19.06 MiB)** | 20,092 KiB (19.62 MiB) | **Lower RSS than stateless Rust `egglog`** while keeping full provenance (`13.08 MiB = 137 B/fact`) |
+| **3-run process wall time (`10k + 100k`)** | 991.8–1017.0 ms (3-way) | **254.0–256.2 ms** (DRed-only) / **405.8–412.3 ms** (3-way) | 362.5–368.5 ms | **2.47× faster 3-way harness**, faster than Rust stateless fresh |
+
+Rust `egglog`'s `(delete ...)` + `(run 256)` (`0.036–0.067 ms`) retains `9,504` / `94,512` stale paths and remains excluded as non-equivalent.
+
+### 2. Canonical N-Ary AC Flattening & Subset-Multiset Matching (`src/ac.zig`)
+
+Three paired back-to-back trials (`/tmp/egraph-g16-paired.log`) comparing Zig G16 `AcEGraph`, Zig binary `EGraph`, unmodified Rust `egg 0.11.0 --release` (`73975c9819efb4af2f3c6c1b44fa53f8c5742574`), and unmodified Rust `egglog 3.0.0 --release` (`04249aea16fe81575301e8e8efa48d879d757d1d`, parse/init excluded):
+
+| AC Workload | **Zig G16 `AcEGraph`** | Zig Binary `EGraph` | Rust `egg 0.11.0` (`--release`) | Rust `egglog 3.0.0` (`--release`) |
+| --- | ---: | ---: | ---: | ---: |
+| **Pure AC 6-term** (`comm+assoc`, exact finite) | **2.2 µs** (`15` nodes / `15` cls) | 1.510–1.617 ms (`608` nodes / `63` cls) | 1.606–1.697 ms (`608` nodes / `63` cls) | 1.510–1.648 ms (`608` nodes) |
+| **Pure AC 8-term** (`comm+assoc`, exact finite) | **3.3 µs** (`21` nodes / `21` cls) | 31.129–34.351 ms (`6,058` nodes / `255` cls) | 36.629–37.140 ms (`6,058` nodes / `255` cls) | 18.795–21.456 ms (`6,058` nodes) |
+| **Pure AC 10-term** (`comm+assoc`, exact finite) | **4.7–4.9 µs** (`27` nodes / `27` cls) | 885.49–1001.98 ms (`57,012` nodes / `1,023` cls) | 1,211.24–1,330.17 ms (`57,012` nodes / `1,023` cls) | 472.93–551.89 ms (`57,012` nodes) |
+| **AC Cancel 6-term** (`s0+...+neg(s0)`, 50k cap) | **3.5–3.9 µs** (`13` nodes, `sat=true`) | 140.21–162.24 ms (`39,153` nodes, `sat=false`) | 122.86–136.32 ms (`21,754` live nodes, `NodeLimit`) | — |
+| **AC Cancel 8-term** (`s0+...+neg(s0)`, 50k cap) | **4.8–4.9 µs** (`17` nodes, `sat=true`) | 157.66–173.73 ms (`41,430` nodes, `sat=false`) | 171.33–194.26 ms (`37,404` live nodes, `NodeLimit`) | — |
+| **AC Cancel 10-term** (`s0+...+neg(s0)`, 50k cap) | **6.3–6.4 µs** (`21` nodes, `sat=true, simp=true`) | 38.73–49.65 ms (`44,677` nodes, **`simp=false`**) | 74.68–91.06 ms (`41,038` live nodes, **`simp=false`**) | — |
+| **AC 8-term Distributive Factoring** | **6.0 µs** (`17` nodes, `sat=true`) | — | — | — |
+
+Honest methodological note: All three binary engines produce exact identical canonical counts on Pure AC (`2^N - 1` classes and `N + (3^N - 2^{N+1} + 1)` e-nodes = `608 / 6,058 / 57,012`); Rust `egg`'s `total_number_of_nodes()` is reported rather than `memo.len()`. `AcEGraph` builds step-by-step binary prefixes & suffixes in the Pure AC benchmark (`3N - 3 = 15/21/27` nodes; direct `addAc` creates `N + 1 = 7/9/11` nodes). `AcEGraph` is an algorithmic representation upgrade (flat canonical n-ary multisets vs binary trees), not an identical binary-rule comparison.
+
+### 3. Final G16 (`v1.0.0`) Validation & Reproducible Commands
+
+- **Debug tests:** **130/130 passed** (`28s`, MaxRSS `116 MiB`; compile `34s`, MaxRSS `2 GiB`), including exhaustive `checkAllAllocationFailures` OOM over compact DRed, AC normalization/matching, C99 ABI, and G16 CLI commands.
+- **ReleaseSafe tests:** **130/130 passed** (`4s`, MaxRSS `105 MiB` — `3.2×` lower RSS than G15's `336 MiB`!).
+- **ReleaseSafe build:** **8/8 steps** (`zig-out/bin/egraph`, `libegraph.a`, `libegraph.so`, `include/egraph.h`).
+- **Strict C99 dynamic link:** `cc -std=c99 -O2 -Wall -Wextra -Werror` passes both `bench/c99_g14.c` (`C99_G14_NATIVE_OK`) and `bench/c99_g15.c` (`C99_G15_PEAK_STREAM_OK`).
+- **CLI v1.0.0 checks:** `--version`, **6/6** `bench/dsl/*.eg` scripts, `--format json` telemetry + JSON error path, and 3 text negative paths pass with zero allocator diagnostics.
+- **Zero core regressions:** `bench` M1 `88.6 ns/node`, M2 `195.8 ns/merge`, W1 `49.6 µs/run`; `bench-vs` W1 `0.960 ms`, G10a 128-Einsum `6.707 ms` (`1792` nodes), G14a 64L @ 227 KiB `0.922 ms`, G15b multi-topology 8T `2.45×`.
+
+```bash
+cd /home/passchaos/project-z/egraph
+ZIG=/nav_env/tmp/opencode/zig-aarch64-linux-0.16.0/zig
+"$ZIG" fmt --check src/ bench/ build.zig build.zig.zon
+git diff --check
+"$ZIG" build test --summary all
+"$ZIG" build test -Doptimize=ReleaseSafe --summary all
+"$ZIG" build -Doptimize=ReleaseSafe --summary all
+cc -std=c99 -O2 -Wall -Wextra -Werror -Izig-out/include bench/c99_g14.c -Lzig-out/lib -Wl,-rpath,"$PWD/zig-out/lib" -legraph -o /tmp/c99_g14_g16 && /tmp/c99_g14_g16
+cc -std=c99 -O2 -Wall -Wextra -Werror -Izig-out/include bench/c99_g15.c -Lzig-out/lib -Wl,-rpath,"$PWD/zig-out/lib" -legraph -o /tmp/c99_g15_g16 && /tmp/c99_g15_g16
+./zig-out/bin/egraph --version
+./zig-out/bin/egraph --format json bench/dsl/g16_v1_showcase.eg
+"$ZIG" build bench -Doptimize=ReleaseFast
+"$ZIG" build bench-vs -Doptimize=ReleaseFast
+```

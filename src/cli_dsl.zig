@@ -37,6 +37,9 @@ const rel = @import("relational.zig");
 const snap = @import("snapshot.zig");
 const slotted_mod = @import("slotted.zig");
 const treewidth_mod = @import("treewidth.zig");
+const optimal_mod = @import("optimal_extract.zig");
+const stream_mod = @import("stream_extract.zig");
+const dred_mod = @import("relational_dred.zig");
 
 /// Compact pure-value dynamic AST e-node compatible with `DefaultCodec` (`EGRPH01` snapshots),
 /// `FlatHashcons`, `CompiledProgram` E-Machine, and `TreeExtractor`/`DagExtractor`.
@@ -78,7 +81,7 @@ pub const DynNode = struct {
     }
 };
 
-pub const DslError = Allocator.Error || snap.SnapshotError || rel.StratificationError || extract_mod.ExtractError || extract_mod.ConstrainedExtractError || treewidth_mod.TreewidthError || error{
+pub const DslError = Allocator.Error || snap.SnapshotError || rel.StratificationError || extract_mod.ExtractError || extract_mod.ConstrainedExtractError || treewidth_mod.TreewidthError || stream_mod.StreamError || dred_mod.DRedError || error{
     SyntaxError,
     UnknownCommand,
     UnknownSymbol,
@@ -217,6 +220,19 @@ const CtorInfo = struct {
     arity: u8,
     cost: f64 = 1.0,
     resources: [4]f64 = .{ 0.0, 0.0, 0.0, 0.0 },
+    output_bytes: u64 = 0,
+    scratch_bytes: u64 = 0,
+    alias_input: ?u32 = null,
+};
+
+pub const DslTelemetry = struct {
+    commands_executed: usize = 0,
+    checks_passed: usize = 0,
+    dred_checks: usize = 0,
+    dred_overdeleted: usize = 0,
+    dred_rederived: usize = 0,
+    peak_extractions: usize = 0,
+    stream_extractions: usize = 0,
 };
 
 const StoredRewrite = struct {
@@ -297,6 +313,7 @@ pub const DslSession = struct {
     rel_rules: std.ArrayList(StoredRelRule) = .empty,
     mem_snapshots: std.StringHashMapUnmanaged([]u8) = .empty,
     file_hooks: ?FileHooks = null,
+    telemetry: DslTelemetry = .{},
 
     pub fn init(allocator: Allocator) DslSession {
         return .{
@@ -410,6 +427,7 @@ pub const DslSession = struct {
         }
         for (forms) |form| {
             try self.evalCommand(form, out_buf);
+            self.telemetry.commands_executed += 1;
         }
     }
 
@@ -459,6 +477,8 @@ pub const DslSession = struct {
             return self.cmdSetCost(list[1..]);
         } else if (std.mem.eql(u8, head, "set-resource")) {
             return self.cmdSetResource(list[1..]);
+        } else if (std.mem.eql(u8, head, "set-memory")) {
+            return self.cmdSetMemory(list[1..]);
         } else if (std.mem.eql(u8, head, "extract")) {
             if (list.len != 2) return error.ArityMismatch;
             return self.cmdExtract(list[1], out_buf);
@@ -466,6 +486,10 @@ pub const DslSession = struct {
             return self.cmdExtractTreewidth(list[1..], out_buf);
         } else if (std.mem.eql(u8, head, "extract-budget") or std.mem.eql(u8, head, "extract-multi-budget")) {
             return self.cmdExtractBudget(list[1..], out_buf);
+        } else if (std.mem.eql(u8, head, "peak-extract")) {
+            return self.cmdPeakExtract(list[1..], out_buf);
+        } else if (std.mem.eql(u8, head, "stream-extract")) {
+            return self.cmdStreamExtract(list[1..], out_buf);
         } else if (std.mem.eql(u8, head, "slotted-add")) {
             return self.cmdSlottedAdd(list[1..]);
         } else if (std.mem.eql(u8, head, "slotted-union")) {
@@ -477,7 +501,11 @@ pub const DslSession = struct {
             return self.cmdQuery(list[1], out_buf);
         } else if (std.mem.eql(u8, head, "check")) {
             if (list.len != 2) return error.ArityMismatch;
-            return self.cmdCheck(list[1]);
+            try self.cmdCheck(list[1]);
+            self.telemetry.checks_passed += 1;
+            return;
+        } else if (std.mem.eql(u8, head, "check-dred")) {
+            return self.cmdCheckDred(list[1..], out_buf);
         } else if (std.mem.eql(u8, head, "save-snapshot")) {
             if (list.len != 2 and list.len != 3) return error.ArityMismatch;
             const path = switch (list[1]) {
@@ -1378,6 +1406,303 @@ pub const DslSession = struct {
             4 => try self.runMultiBudgetDim(4, roots, caps[0..4], node_caps, out_buf),
             else => unreachable,
         }
+    }
+
+    fn cmdSetMemory(self: *DslSession, args: []const SExpr) DslError!void {
+        // `(set-memory Ctor output_bytes [scratch_bytes [alias_arg]])`
+        if (args.len < 2 or args.len > 4) return error.ArityMismatch;
+        const cname = switch (args[0]) {
+            .sym => |s| s,
+            else => return error.SyntaxError,
+        };
+        const ci = self.ctor_by_name.get(cname) orelse return error.UnknownSymbol;
+        const out_i = switch (args[1]) {
+            .int => |v| v,
+            else => return error.SyntaxError,
+        };
+        if (out_i < 0) return error.SyntaxError;
+        self.ctors.items[ci].output_bytes = @intCast(out_i);
+        if (args.len >= 3) {
+            const scr_i = switch (args[2]) {
+                .int => |v| v,
+                else => return error.SyntaxError,
+            };
+            if (scr_i < 0) return error.SyntaxError;
+            self.ctors.items[ci].scratch_bytes = @intCast(scr_i);
+        }
+        if (args.len == 4) {
+            const al_i = switch (args[3]) {
+                .int => |v| v,
+                else => return error.SyntaxError,
+            };
+            if (al_i < -1 or al_i >= 4) return error.SyntaxError;
+            self.ctors.items[ci].alias_input = if (al_i >= 0) @intCast(al_i) else null;
+        }
+    }
+
+    const DslPeakCostFn = struct {
+        pub const Cost = f64;
+        ctors: []const CtorInfo,
+        pub fn nodeCost(self: *const @This(), n: *const DynNode) f64 {
+            if (n.op < DynNode.op_ctor_base) return 0.0;
+            const ci: usize = n.op - DynNode.op_ctor_base;
+            return if (ci < self.ctors.len) self.ctors[ci].cost else 1.0;
+        }
+        pub fn outputBytes(self: *const @This(), n: *const DynNode) u64 {
+            if (n.op < DynNode.op_ctor_base) return 0;
+            const ci: usize = n.op - DynNode.op_ctor_base;
+            return if (ci < self.ctors.len) self.ctors[ci].output_bytes else 0;
+        }
+        pub fn scratchBytes(self: *const @This(), n: *const DynNode) u64 {
+            if (n.op < DynNode.op_ctor_base) return 0;
+            const ci: usize = n.op - DynNode.op_ctor_base;
+            return if (ci < self.ctors.len) self.ctors[ci].scratch_bytes else 0;
+        }
+        pub fn aliasInput(self: *const @This(), n: *const DynNode) ?u32 {
+            if (n.op < DynNode.op_ctor_base) return null;
+            const ci: usize = n.op - DynNode.op_ctor_base;
+            return if (ci < self.ctors.len) self.ctors[ci].alias_input else null;
+        }
+    };
+
+    fn cmdPeakExtract(self: *DslSession, args: []const SExpr, out_buf: *std.ArrayList(u8)) DslError!void {
+        // `(peak-extract expr budget_bytes [:no-alias])`
+        if (args.len < 2 or args.len > 3) return error.ArityMismatch;
+        const roots = try self.evalRoots(args[0]);
+        defer self.allocator.free(roots);
+        const budget_i = switch (args[1]) {
+            .int => |v| v,
+            else => return error.SyntaxError,
+        };
+        if (budget_i < 0) return error.SyntaxError;
+        var allow_alias = true;
+        if (args.len == 3) {
+            const flag = switch (args[2]) {
+                .sym => |s| s,
+                else => return error.SyntaxError,
+            };
+            if (!std.mem.eql(u8, flag, ":no-alias")) return error.SyntaxError;
+            allow_alias = false;
+        }
+        if (!self.egraph.clean) _ = try self.egraph.rebuild();
+        const cf = DslPeakCostFn{ .ctors = self.ctors.items };
+        var res = try optimal_mod.extractPeakMemoryOptimal(
+            DynNode,
+            NoAnalysis,
+            DslPeakCostFn,
+            self.allocator,
+            &self.egraph,
+            &cf,
+            roots,
+            .{ .memory_budget = @intCast(budget_i), .allow_in_place = allow_alias },
+        );
+        defer res.deinit(self.allocator);
+        self.telemetry.peak_extractions += 1;
+        var line_buf: [160]u8 = undefined;
+        const summary = std.fmt.bufPrint(&line_buf, "(peak-result cost {d:.3} peak {d} exact {s})\n", .{
+            res.cost,
+            res.peak_bytes,
+            if (res.is_exact) "true" else "false",
+        }) catch unreachable;
+        try out_buf.appendSlice(self.allocator, summary);
+        for (res.dag.roots.items) |root| {
+            try self.formatRecExpr(res.dag.nodes.items, root.index(), out_buf);
+            try out_buf.append(self.allocator, '\n');
+        }
+    }
+
+    fn cmdStreamExtract(self: *DslSession, args: []const SExpr, out_buf: *std.ArrayList(u8)) DslError!void {
+        // `(stream-extract expr budget_bytes num_streams [:no-alias])`
+        if (args.len < 3 or args.len > 4) return error.ArityMismatch;
+        const roots = try self.evalRoots(args[0]);
+        defer self.allocator.free(roots);
+        const budget_i = switch (args[1]) {
+            .int => |v| v,
+            else => return error.SyntaxError,
+        };
+        const streams_i = switch (args[2]) {
+            .int => |v| v,
+            else => return error.SyntaxError,
+        };
+        if (budget_i < 0 or streams_i < 1 or streams_i > 8) return error.SyntaxError;
+        var allow_alias = true;
+        if (args.len == 4) {
+            const flag = switch (args[3]) {
+                .sym => |s| s,
+                else => return error.SyntaxError,
+            };
+            if (!std.mem.eql(u8, flag, ":no-alias")) return error.SyntaxError;
+            allow_alias = false;
+        }
+        if (!self.egraph.clean) _ = try self.egraph.rebuild();
+        const cf = DslPeakCostFn{ .ctors = self.ctors.items };
+        var res = try stream_mod.extractConcurrentPeakMemoryOptimal(
+            DynNode,
+            NoAnalysis,
+            DslPeakCostFn,
+            self.allocator,
+            &self.egraph,
+            &cf,
+            roots,
+            .{
+                .memory_budget = @intCast(budget_i),
+                .num_streams = @intCast(streams_i),
+                .allow_in_place = allow_alias,
+            },
+        );
+        defer res.deinit(self.allocator);
+        self.telemetry.stream_extractions += 1;
+        var line_buf: [200]u8 = undefined;
+        const summary = std.fmt.bufPrint(&line_buf, "(stream-result makespan {d:.3} cost {d:.3} peak {d} streams {d} pareto {d} exact {s})\n", .{
+            res.makespan,
+            res.cost,
+            res.peak_bytes,
+            streams_i,
+            res.pareto.len,
+            if (res.is_exact) "true" else "false",
+        }) catch unreachable;
+        try out_buf.appendSlice(self.allocator, summary);
+        for (res.dag.roots.items) |root| {
+            try self.formatRecExpr(res.dag.nodes.items, root.index(), out_buf);
+            try out_buf.append(self.allocator, '\n');
+        }
+    }
+
+    fn cmdCheckDred(self: *DslSession, args: []const SExpr, out_buf: *std.ArrayList(u8)) DslError!void {
+        // `(check-dred [(facts Rel...)] (retract (Rel k...)) | (insert (Rel v...)) | (expect (Rel v...)) | (absent (Rel k...)) | (count Rel N) ...)`
+        if (args.len == 0) return error.ArityMismatch;
+        const rr_slice = try self.allocator.alloc(rel.RelationalRule, self.rel_rules.items.len);
+        defer self.allocator.free(rr_slice);
+        for (self.rel_rules.items, 0..) |*sr, i| rr_slice[i] = sr.asRule();
+
+        var fact_tables: std.ArrayList(rel.TableId) = .empty;
+        defer fact_tables.deinit(self.allocator);
+        var start_idx: usize = 0;
+
+        if (args[0] == .list and args[0].list.len > 0 and args[0].list[0] == .sym and std.mem.eql(u8, args[0].list[0].sym, "facts")) {
+            for (args[0].list[1..]) |item| {
+                const rname = switch (item) {
+                    .sym => |s| s,
+                    else => return error.SyntaxError,
+                };
+                const tid = self.rel_by_name.get(rname) orelse return error.UnknownRelation;
+                try fact_tables.append(self.allocator, tid);
+            }
+            start_idx = 1;
+        } else if (self.db.epoch != 0) {
+            // Infer pure base-fact tables (never targeted by a rule head) if db already materialized.
+            const is_target = try self.allocator.alloc(bool, self.db.tables.items.len);
+            defer self.allocator.free(is_target);
+            @memset(is_target, false);
+            for (rr_slice) |rule| {
+                for (rule.actions) |act| switch (act) {
+                    .insert => |ins| is_target[ins.table.index()] = true,
+                    else => {},
+                };
+            }
+            for (0..self.db.tables.items.len) |ti| {
+                if (!is_target[ti]) try fact_tables.append(self.allocator, rel.TableId.fromIndex(ti));
+            }
+        }
+
+        var dred = try self.db.beginDRedMaintenance(rr_slice, .{ .facts = .{ .fact_tables = fact_tables.items } });
+        defer dred.deinit();
+        const init_rep = try dred.run(256);
+        if (!init_rep.saturated) return error.CheckFailed;
+
+        var total_overdeleted: usize = 0;
+        var total_rederived: usize = 0;
+        var last_tuples: usize = init_rep.tuples;
+        var last_derivations: usize = init_rep.derivations;
+
+        for (args[start_idx..]) |clause| {
+            const cl = switch (clause) {
+                .list => |l| l,
+                else => return error.SyntaxError,
+            };
+            if (cl.len == 0) return error.SyntaxError;
+            const kind = switch (cl[0]) {
+                .sym => |s| s,
+                else => return error.SyntaxError,
+            };
+            if (std.mem.eql(u8, kind, "retract") or std.mem.eql(u8, kind, "insert")) {
+                if (cl.len != 2) return error.ArityMismatch;
+                const fl = switch (cl[1]) {
+                    .list => |l| l,
+                    else => return error.SyntaxError,
+                };
+                if (fl.len == 0) return error.SyntaxError;
+                const rname = switch (fl[0]) {
+                    .sym => |s| s,
+                    else => return error.SyntaxError,
+                };
+                const tid = self.rel_by_name.get(rname) orelse return error.UnknownRelation;
+                const t = self.db.getTable(tid);
+                var row_buf: [16]rel.Value = undefined;
+                if (std.mem.eql(u8, kind, "retract")) {
+                    if (fl.len - 1 != t.spec.n_keys) return error.ArityMismatch;
+                    for (fl[1..], 0..) |a, i| row_buf[i] = try self.internValue(a);
+                    _ = try dred.retractFact(tid, row_buf[0..t.spec.n_keys]);
+                } else {
+                    if (fl.len - 1 != t.spec.arity) return error.ArityMismatch;
+                    for (fl[1..], 0..) |a, i| row_buf[i] = try self.internValue(a);
+                    _ = try dred.insertFact(tid, row_buf[0..t.spec.arity]);
+                }
+                const rep = try dred.run(256);
+                if (!rep.saturated or rep.reference.reset_tables != 0) return error.CheckFailed;
+                total_overdeleted += rep.overdeleted;
+                total_rederived += rep.rederived;
+                last_tuples = rep.tuples;
+                last_derivations = rep.derivations;
+            } else if (std.mem.eql(u8, kind, "expect")) {
+                if (cl.len != 2) return error.ArityMismatch;
+                try self.cmdCheck(cl[1]);
+                self.telemetry.checks_passed += 1;
+            } else if (std.mem.eql(u8, kind, "absent")) {
+                if (cl.len != 2) return error.ArityMismatch;
+                const fl = switch (cl[1]) {
+                    .list => |l| l,
+                    else => return error.SyntaxError,
+                };
+                if (fl.len == 0) return error.SyntaxError;
+                const rname = switch (fl[0]) {
+                    .sym => |s| s,
+                    else => return error.SyntaxError,
+                };
+                const tid = self.rel_by_name.get(rname) orelse return error.UnknownRelation;
+                const t = self.db.getTable(tid);
+                if (fl.len - 1 != t.spec.n_keys) return error.ArityMismatch;
+                var row_buf: [16]rel.Value = undefined;
+                for (fl[1..], 0..) |a, i| row_buf[i] = try self.internValue(a);
+                if (self.db.lookup(tid, row_buf[0..t.spec.n_keys]) != null) return error.CheckFailed;
+                self.telemetry.checks_passed += 1;
+            } else if (std.mem.eql(u8, kind, "count")) {
+                if (cl.len != 3) return error.ArityMismatch;
+                const rname = switch (cl[1]) {
+                    .sym => |s| s,
+                    else => return error.SyntaxError,
+                };
+                const expected_i = switch (cl[2]) {
+                    .int => |v| v,
+                    else => return error.SyntaxError,
+                };
+                if (expected_i < 0) return error.SyntaxError;
+                const tid = self.rel_by_name.get(rname) orelse return error.UnknownRelation;
+                if (self.db.getTable(tid).activeRowCount() != @as(usize, @intCast(expected_i))) return error.CheckFailed;
+                self.telemetry.checks_passed += 1;
+            } else return error.SyntaxError;
+        }
+        self.telemetry.dred_checks += 1;
+        self.telemetry.dred_overdeleted += total_overdeleted;
+        self.telemetry.dred_rederived += total_rederived;
+        var line_buf: [192]u8 = undefined;
+        const summary = std.fmt.bufPrint(&line_buf, "(dred-ok overdeleted {d} rederived {d} tuples {d} derivations {d})\n", .{
+            total_overdeleted,
+            total_rederived,
+            last_tuples,
+            last_derivations,
+        }) catch unreachable;
+        try out_buf.appendSlice(self.allocator, summary);
     }
 
     fn cmdSlottedAdd(self: *DslSession, args: []const SExpr) DslError!void {

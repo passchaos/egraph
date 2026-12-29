@@ -1,0 +1,21 @@
+; G16 v1.0.0 CLI Showcase: incremental DRed retraction + in-place peak/stream extraction
+(relation Edge (i64 i64))
+(relation Path (i64 i64))
+(Edge 0 1) (Edge 1 2) (Edge 2 3) (Edge 0 2) (Edge 2 1)
+(rule ((Edge a b)) ((Path a b)))
+(rule ((Path a b) (Edge b c)) ((Path a c)))
+(check-dred
+  (retract (Edge 0 1))
+  (expect (Path 0 1))
+  (retract (Edge 0 2))
+  (absent (Path 0 1))
+  (count Path 6))
+
+(datatype Op (Input) (BranchA Op) (BranchB Op) (Join Op Op))
+(set-cost Input 0) (set-memory Input 64 0 -1)
+(set-cost BranchA 3) (set-memory BranchA 64 0 0)
+(set-cost BranchB 4) (set-memory BranchB 64 32 0)
+(set-cost Join 2) (set-memory Join 64 0 0)
+(let root (Join (BranchA (Input)) (BranchB (Input))))
+(peak-extract root 256)
+(stream-extract root 256 2)
