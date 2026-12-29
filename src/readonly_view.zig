@@ -180,6 +180,115 @@ pub const TableView = struct {
         }
         return true;
     }
+
+    /// Checks whether column `col` is monotonically non-decreasing across all `num_rows`
+    /// (enabling `O(log N)` zero-allocation binary-search probes in `ReadOnlyEquiJoin2/3`!).
+    pub fn isColMonotonic(self: *const TableView, col: usize) bool {
+        if (col >= self.arity or self.num_rows <= 1) return true;
+        const base = self.col_offs[col];
+        var prev = readU32(self.bytes, base);
+        var i: usize = 1;
+        while (i < self.num_rows) : (i += 1) {
+            const cur = readU32(self.bytes, base + i * 4);
+            if (cur < prev) return false;
+            prev = cur;
+        }
+        return true;
+    }
+
+    /// `O(log N)` zero-allocation lower bound on a monotonic column `col` directly over `bytes`.
+    pub inline fn lowerBoundCol(self: *const TableView, col: usize, needle: u32) u32 {
+        const base = self.col_offs[col];
+        var lo: usize = 0;
+        var hi: usize = self.num_rows;
+        while (lo < hi) {
+            const mid = lo + ((hi - lo) >> 1);
+            if (readU32(self.bytes, base + mid * 4) < needle) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return @intCast(lo);
+    }
+
+    /// Zero-allocation equality-filter cursor over column `col == needle` (NEON `@Vector(4, u32)`
+    /// accelerated when unsorted, `O(log N + matches)` binary-search accelerated when `is_sorted`).
+    pub const ColEqCursor = struct {
+        table: *const TableView,
+        col: usize,
+        needle: u32,
+        pos: u32,
+        sorted: bool,
+
+        pub fn next(self: *ColEqCursor) ?u32 {
+            const t = self.table;
+            if (self.col >= t.arity) return null;
+            const n = t.num_rows;
+            const base = t.col_offs[self.col];
+
+            if (self.sorted) {
+                while (self.pos < n) {
+                    const row = self.pos;
+                    const v = readU32(t.bytes, base + @as(usize, row) * 4);
+                    if (v != self.needle) {
+                        self.pos = n;
+                        return null;
+                    }
+                    self.pos = row + 1;
+                    if (t.isAlive(row)) return row;
+                }
+                return null;
+            }
+
+            const V = @Vector(4, u32);
+            const nvec: V = @splat(self.needle);
+            var i: usize = self.pos;
+            while (i + 4 <= n) : (i += 4) {
+                const v: V = .{
+                    readU32(t.bytes, base + i * 4),
+                    readU32(t.bytes, base + (i + 1) * 4),
+                    readU32(t.bytes, base + (i + 2) * 4),
+                    readU32(t.bytes, base + (i + 3) * 4),
+                };
+                const eq = v == nvec;
+                if (@reduce(.Or, eq)) {
+                    inline for (0..4) |lane| {
+                        if (eq[lane]) {
+                            const row: u32 = @intCast(i + lane);
+                            if (t.isAlive(row)) {
+                                self.pos = row + 1;
+                                return row;
+                            }
+                        }
+                    }
+                }
+            }
+            while (i < n) : (i += 1) {
+                if (readU32(t.bytes, base + i * 4) == self.needle) {
+                    const row: u32 = @intCast(i);
+                    if (t.isAlive(row)) {
+                        self.pos = row + 1;
+                        return row;
+                    }
+                }
+            }
+            self.pos = n;
+            return null;
+        }
+    };
+
+    /// Creates a zero-allocation cursor yielding every live row where `col == needle`.
+    pub fn scanEq(self: *const TableView, col: usize, needle: u32, col_is_sorted: bool) ColEqCursor {
+        const start: u32 = if (col_is_sorted and col < self.arity) self.lowerBoundCol(col, needle) else 0;
+        return .{
+            .table = self,
+            .col = col,
+            .needle = needle,
+            .pos = start,
+            .sorted = col_is_sorted,
+        };
+    }
 };
 
 /// Zero-copy slice-backed view over an `EGRPH01` E-Graph payload (standalone or embedded inside `EGRPH03`).
@@ -259,6 +368,103 @@ pub const EGraphSubView = struct {
             .children_buf = ch,
             .arity = arity,
         };
+    }
+
+    /// Zero-allocation pattern descriptor for direct AST pattern lookup over immutable
+    /// `EGRPH01` / `EGRPH03` snapshot byte buffers!
+    pub const DynPatternSpec = struct {
+        op: u16,
+        expected_arity: ?u8 = null,
+        expected_payload: ?i64 = null,
+        /// Optional required op-tag for each child position (`null` = wildcard variable `?x`).
+        child_ops: []const ?u16 = &.{},
+    };
+
+    pub const PatternHit = struct {
+        node_id: u32,
+        class_id: u32,
+        node: DynNode,
+    };
+
+    /// Zero-allocation streaming cursor scanning canonical `DynNode`s matching `spec`
+    /// directly over the read-only snapshot byte buffer (`0` heap allocations!).
+    pub const PatternCursor = struct {
+        view: *const EGraphSubView,
+        spec: DynPatternSpec,
+        pos: u32 = 0,
+
+        pub fn next(self: *PatternCursor) ?PatternHit {
+            const v = self.view;
+            if (!v.is_dyn_node_stride) return null;
+            while (self.pos < v.num_ids) {
+                const id = self.pos;
+                self.pos += 1;
+                const off = v.nodes_off + @as(usize, id) * dyn_node_wire_stride;
+                const op = readU16(v.bytes, off);
+                if (op != self.spec.op) continue;
+                const arity = v.bytes[off + 26];
+                if (arity > DynNode.max_arity) continue;
+                if (self.spec.expected_arity) |ea| if (arity != ea) continue;
+                const payload = readI64(v.bytes, off + 2);
+                if (self.spec.expected_payload) |ep| if (payload != ep) continue;
+                if (self.spec.child_ops.len > arity) continue;
+
+                var ch: [DynNode.max_arity]Id = undefined;
+                inline for (0..DynNode.max_arity) |ci| {
+                    ch[ci] = @enumFromInt(readU32(v.bytes, off + 10 + ci * 4));
+                }
+
+                // Verify optional child op constraints via canonical `lookupClass` + `lookupDynNode`!
+                var matched = true;
+                for (self.spec.child_ops, 0..) |opt_cop, ci| {
+                    if (opt_cop) |req_op| {
+                        const raw_cid = ch[ci].raw();
+                        const canon_cid = v.lookupClass(raw_cid) orelse {
+                            matched = false;
+                            break;
+                        };
+                        const raw_nd = v.lookupDynNode(raw_cid);
+                        const canon_nd = v.lookupDynNode(canon_cid);
+                        const ok_raw = if (raw_nd) |rnd| rnd.op == req_op else false;
+                        const ok_canon = if (canon_nd) |cnd| cnd.op == req_op else false;
+                        if (!ok_raw and !ok_canon) {
+                            matched = false;
+                            break;
+                        }
+                    }
+                }
+                if (!matched) continue;
+
+                const class_id = v.lookupClass(id) orelse id;
+                return .{
+                    .node_id = id,
+                    .class_id = class_id,
+                    .node = .{
+                        .op = op,
+                        .payload = payload,
+                        .children_buf = ch,
+                        .arity = arity,
+                    },
+                };
+            }
+            return null;
+        }
+
+        pub fn countAll(self: *PatternCursor) u64 {
+            var c: u64 = 0;
+            while (self.next() != null) c += 1;
+            return c;
+        }
+    };
+
+    /// Zero-allocation cursor matching all `DynNode`s with operator `op`.
+    pub fn scanByOp(self: *const EGraphSubView, op: u16) PatternCursor {
+        return .{ .view = self, .spec = .{ .op = op } };
+    }
+
+    /// Zero-allocation cursor matching all `DynNode`s satisfying `spec`.
+    pub fn matchPattern(self: *const EGraphSubView, spec: DynPatternSpec) PatternCursor {
+        return .{ .view = self, .spec = spec };
     }
 };
 
@@ -516,25 +722,291 @@ pub const ReadOnlyView = struct {
     }
 };
 
+pub const Join2Hit = struct {
+    left_row: u32,
+    right_row: u32,
+    join_key: u32,
+};
+
+/// Zero-allocation streaming 2-way equi-join cursor (`left[left_col] == right[right_col]`)
+/// executing directly over immutable `EGRPH03` `TableView` byte slices (`0` heap bytes!).
+/// Automatically uses `O(log |R|)` binary-search probing when `right[right_col]` is monotonic
+/// and ARM64 NEON `@Vector(4, u32)` block probing otherwise!
+pub const ReadOnlyEquiJoin2 = struct {
+    left: *const TableView,
+    left_col: usize,
+    right: *const TableView,
+    right_col: usize,
+    right_sorted: bool,
+    left_pos: u32 = 0,
+    active_left_row: u32 = 0,
+    active_key: u32 = 0,
+    right_cursor: TableView.ColEqCursor = undefined,
+    has_active: bool = false,
+
+    pub fn init(left: *const TableView, left_col: usize, right: *const TableView, right_col: usize) ReadOnlyEquiJoin2 {
+        return initWithSortHint(left, left_col, right, right_col, right.isColMonotonic(right_col));
+    }
+
+    pub fn initWithSortHint(
+        left: *const TableView,
+        left_col: usize,
+        right: *const TableView,
+        right_col: usize,
+        right_sorted: bool,
+    ) ReadOnlyEquiJoin2 {
+        return .{
+            .left = left,
+            .left_col = left_col,
+            .right = right,
+            .right_col = right_col,
+            .right_sorted = right_sorted,
+        };
+    }
+
+    pub fn next(self: *ReadOnlyEquiJoin2) ?Join2Hit {
+        if (self.left_col >= self.left.arity or self.right_col >= self.right.arity) return null;
+        while (true) {
+            if (self.has_active) {
+                if (self.right_cursor.next()) |rr| {
+                    return .{
+                        .left_row = self.active_left_row,
+                        .right_row = rr,
+                        .join_key = self.active_key,
+                    };
+                }
+                self.has_active = false;
+            }
+            while (self.left_pos < self.left.num_rows) {
+                const lr = self.left_pos;
+                self.left_pos += 1;
+                if (!self.left.isAlive(lr)) continue;
+                const key = readU32(self.left.bytes, self.left.col_offs[self.left_col] + @as(usize, lr) * 4);
+                self.active_left_row = lr;
+                self.active_key = key;
+                self.right_cursor = self.right.scanEq(self.right_col, key, self.right_sorted);
+                self.has_active = true;
+                break;
+            }
+            if (!self.has_active) return null;
+        }
+    }
+
+    pub fn countAll(self: *ReadOnlyEquiJoin2) u64 {
+        var c: u64 = 0;
+        while (self.next() != null) c += 1;
+        return c;
+    }
+};
+
+pub const Join3Hit = struct {
+    row0: u32,
+    row1: u32,
+    row2: u32,
+    key01: u32,
+    key12: u32,
+};
+
+/// Zero-allocation streaming 3-way equi-join cursor:
+///   `t0[c0] == t1[c1_left]  AND  t1[c1_right] == t2[c2]`
+/// executing directly over immutable `EGRPH03` `TableView` byte slices (`0` heap bytes!).
+pub const ReadOnlyEquiJoin3 = struct {
+    j01: ReadOnlyEquiJoin2,
+    t1: *const TableView,
+    c1_right: usize,
+    t2: *const TableView,
+    c2: usize,
+    t2_sorted: bool,
+    cur01: Join2Hit = undefined,
+    cur_k12: u32 = 0,
+    t2_cursor: TableView.ColEqCursor = undefined,
+    has_active: bool = false,
+
+    pub fn init(
+        t0: *const TableView,
+        c0: usize,
+        t1: *const TableView,
+        c1_left: usize,
+        c1_right: usize,
+        t2: *const TableView,
+        c2: usize,
+    ) ReadOnlyEquiJoin3 {
+        return .{
+            .j01 = ReadOnlyEquiJoin2.init(t0, c0, t1, c1_left),
+            .t1 = t1,
+            .c1_right = c1_right,
+            .t2 = t2,
+            .c2 = c2,
+            .t2_sorted = t2.isColMonotonic(c2),
+        };
+    }
+
+    pub fn next(self: *ReadOnlyEquiJoin3) ?Join3Hit {
+        if (self.c1_right >= self.t1.arity or self.c2 >= self.t2.arity) return null;
+        while (true) {
+            if (self.has_active) {
+                if (self.t2_cursor.next()) |r2| {
+                    return .{
+                        .row0 = self.cur01.left_row,
+                        .row1 = self.cur01.right_row,
+                        .row2 = r2,
+                        .key01 = self.cur01.join_key,
+                        .key12 = self.cur_k12,
+                    };
+                }
+                self.has_active = false;
+            }
+            const h01 = self.j01.next() orelse return null;
+            const k12 = readU32(self.t1.bytes, self.t1.col_offs[self.c1_right] + @as(usize, h01.right_row) * 4);
+            self.cur01 = h01;
+            self.cur_k12 = k12;
+            self.t2_cursor = self.t2.scanEq(self.c2, k12, self.t2_sorted);
+            self.has_active = true;
+        }
+    }
+
+    pub fn countAll(self: *ReadOnlyEquiJoin3) u64 {
+        var c: u64 = 0;
+        while (self.next() != null) c += 1;
+        return c;
+    }
+};
+
+/// Zero-copy slice index into a single base table's `EGRPH04` delta section!
+pub const TableDeltaView = struct {
+    arity: u8 = 0,
+    added_count: u32 = 0,
+    added_rows_off: usize = 0,
+    deleted_count: u32 = 0,
+    deleted_ids_off: usize = 0,
+    subsumed_count: u32 = 0,
+    subsumed_ids_off: usize = 0,
+    val_upd_count: u32 = 0,
+    val_upd_off: usize = 0,
+
+    /// `O(log deleted_count)` binary search checking whether base row `row` was deleted in `EGRPH04`.
+    pub fn isDeleted(self: *const TableDeltaView, delta_bytes: []const u8, row: u32) bool {
+        if (self.deleted_count == 0) return false;
+        var lo: usize = 0;
+        var hi: usize = self.deleted_count;
+        while (lo < hi) {
+            const mid = lo + ((hi - lo) >> 1);
+            const v = readU32(delta_bytes, self.deleted_ids_off + mid * 4);
+            if (v == row) return true;
+            if (v < row) lo = mid + 1 else hi = mid;
+        }
+        return false;
+    }
+
+    /// `O(log val_upd_count)` binary search for an updated semilattice cell value on base `row`, `col`.
+    pub fn lookupUpdatedCell(self: *const TableDeltaView, delta_bytes: []const u8, row: u32, col: usize) ?u32 {
+        if (self.val_upd_count == 0) return null;
+        var lo: usize = 0;
+        var hi: usize = self.val_upd_count;
+        while (lo < hi) {
+            const mid = lo + ((hi - lo) >> 1);
+            const off = self.val_upd_off + mid * 12;
+            const r = readU32(delta_bytes, off);
+            const c = readU32(delta_bytes, off + 4);
+            if (r == row and c == col) return readU32(delta_bytes, off + 8);
+            if (r < row or (r == row and c < col)) lo = mid + 1 else hi = mid;
+        }
+        return null;
+    }
+
+    /// `O(1)` read of cell `(added_idx, col)` from rows newly appended in `EGRPH04`.
+    pub inline fn getAddedCell(self: *const TableDeltaView, delta_bytes: []const u8, added_idx: u32, col: usize) ?u32 {
+        if (added_idx >= self.added_count or col >= self.arity) return null;
+        const elem_idx = @as(usize, added_idx) * @as(usize, self.arity) + col;
+        return readU32(delta_bytes, self.added_rows_off + elem_idx * 4);
+    }
+};
+
 /// Zero-Copy Chained Read-Only Overlay pairing an `EGRPH03` base `ReadOnlyView` with a
 /// verified `EGRPH04` delta-snapshot patch slice (verifying `base_sha256` chain integrity
-/// without deserializing the base database!).
+/// and indexing per-table delta sections with ZERO heap allocations!).
 pub const ReadOnlyDeltaOverlay = struct {
     base: ReadOnlyView,
     delta_bytes: []const u8,
     delta_header: snap.DeltaSnapshotHeader,
+    table_deltas: [max_inline_tables]TableDeltaView = [_]TableDeltaView{.{}} ** max_inline_tables,
+    indexed_tables: usize = 0,
 
-    pub fn open(base_bytes: []const u8, delta_bytes: []const u8, opts: OpenOptions) SnapshotError!ReadOnlyDeltaOverlay {
+    pub noinline fn open(base_bytes: []const u8, delta_bytes: []const u8, opts: OpenOptions) SnapshotError!ReadOnlyDeltaOverlay {
         const base = try ReadOnlyView.open(base_bytes, opts);
         const dhdr = try snap.verifyDatabaseDeltaSnapshot(delta_bytes);
         if (!std.crypto.timing_safe.eql([snap.checksum_size]u8, base.sha256, dhdr.base_sha256)) {
             return error.BaseChecksumMismatch;
         }
-        return .{
+
+        // Zero-allocation walk of Section A + Section B offsets inside `delta_bytes`!
+        const payload_end = delta_bytes.len - snap.checksum_size;
+        var pos: usize = 8 + (6 * 4) + snap.checksum_size; // EGRPH04 header = 64 bytes
+        if (pos + 16 > payload_end) return error.TruncatedSnapshot;
+        pos += 8; // epoch
+        pos += 4; // new_uf_len
+        const new_uf_merges = readU32(delta_bytes, pos);
+        pos += 4;
+        const uf_bytes = @as(usize, new_uf_merges) * 8;
+        if (pos + uf_bytes > payload_end) return error.TruncatedSnapshot;
+        pos += uf_bytes;
+
+        const nb: usize = @min(@as(usize, dhdr.num_base_tables), base.tableCount());
+        if (nb > max_inline_tables) return error.CorruptPayload;
+
+        var overlay = ReadOnlyDeltaOverlay{
             .base = base,
             .delta_bytes = delta_bytes,
             .delta_header = dhdr,
+            .indexed_tables = nb,
         };
+
+        for (0..nb) |ti| {
+            const tv = base.table(ti) orelse return error.CorruptPayload;
+            const arity = tv.arity;
+            if (pos + 4 > payload_end) return error.TruncatedSnapshot;
+            const added_cnt = readU32(delta_bytes, pos);
+            pos += 4;
+            const added_rows_off = pos;
+            const added_rows_bytes = @as(usize, added_cnt) * @as(usize, arity) * 4;
+            if (pos + added_rows_bytes + added_cnt > payload_end) return error.TruncatedSnapshot;
+            pos += added_rows_bytes + added_cnt;
+
+            if (pos + 4 > payload_end) return error.TruncatedSnapshot;
+            const del_cnt = readU32(delta_bytes, pos);
+            pos += 4;
+            const del_off = pos;
+            if (pos + @as(usize, del_cnt) * 4 > payload_end) return error.TruncatedSnapshot;
+            pos += @as(usize, del_cnt) * 4;
+
+            if (pos + 4 > payload_end) return error.TruncatedSnapshot;
+            const sub_cnt = readU32(delta_bytes, pos);
+            pos += 4;
+            const sub_off = pos;
+            if (pos + @as(usize, sub_cnt) * 4 > payload_end) return error.TruncatedSnapshot;
+            pos += @as(usize, sub_cnt) * 4;
+
+            if (pos + 4 > payload_end) return error.TruncatedSnapshot;
+            const upd_cnt = readU32(delta_bytes, pos);
+            pos += 4;
+            const upd_off = pos;
+            if (pos + @as(usize, upd_cnt) * 12 > payload_end) return error.TruncatedSnapshot;
+            pos += @as(usize, upd_cnt) * 12;
+
+            overlay.table_deltas[ti] = .{
+                .arity = arity,
+                .added_count = added_cnt,
+                .added_rows_off = added_rows_off,
+                .deleted_count = del_cnt,
+                .deleted_ids_off = del_off,
+                .subsumed_count = sub_cnt,
+                .subsumed_ids_off = sub_off,
+                .val_upd_count = upd_cnt,
+                .val_upd_off = upd_off,
+            };
+        }
+
+        return overlay;
     }
 
     pub inline fn baseTableCount(self: *const ReadOnlyDeltaOverlay) usize {
@@ -547,5 +1019,143 @@ pub const ReadOnlyDeltaOverlay = struct {
 
     pub inline fn deltaMutations(self: *const ReadOnlyDeltaOverlay) u32 {
         return self.delta_header.delta_mutations;
+    }
+
+    /// Returns the effective live row count of table `ti` (`base.live_rows - deleted + added`).
+    pub inline fn effectiveLiveRowCount(self: *const ReadOnlyDeltaOverlay, ti: usize) u32 {
+        const tv = self.base.table(ti) orelse return 0;
+        if (ti >= self.indexed_tables) return tv.live_rows;
+        const td = &self.table_deltas[ti];
+        return (tv.live_rows -| td.deleted_count) +| td.added_count;
+    }
+
+    /// Checks whether base row `row` of table `ti` is live after applying the `EGRPH04` overlay!
+    pub inline fn isBaseRowLive(self: *const ReadOnlyDeltaOverlay, ti: usize, row: u32) bool {
+        const tv = self.base.table(ti) orelse return false;
+        if (!tv.isAlive(row)) return false;
+        if (ti < self.indexed_tables and self.table_deltas[ti].isDeleted(self.delta_bytes, row)) return false;
+        return true;
+    }
+
+    /// Reads effective cell value for base row `row` (reflecting any `EGRPH04` semilattice merge update!).
+    pub fn getEffectiveBaseCell(self: *const ReadOnlyDeltaOverlay, ti: usize, col: usize, row: u32) ?u32 {
+        if (!self.isBaseRowLive(ti, row)) return null;
+        if (ti < self.indexed_tables) {
+            if (self.table_deltas[ti].lookupUpdatedCell(self.delta_bytes, row, col)) |nv| return nv;
+        }
+        const tv = self.base.table(ti) orelse return null;
+        return tv.getCell(col, row);
+    }
+
+    /// Zero-allocation live key lookup across BOTH `EGRPH03` base rows (skipping delta-deleted rows
+    /// and applying semilattice cell updates) AND newly appended `EGRPH04` delta rows!
+    pub fn lookupFirstKey(self: *const ReadOnlyDeltaOverlay, ti: usize, keys: []const u32, out_row: []u32) bool {
+        const tv = self.base.table(ti) orelse return false;
+        if (keys.len == 0 or keys.len > tv.arity or out_row.len < tv.arity) return false;
+
+        // 1. Check live base rows
+        var r: u32 = 0;
+        while (r < tv.num_rows) : (r += 1) {
+            if (!self.isBaseRowLive(ti, r)) continue;
+            var match = true;
+            for (keys, 0..) |kv, c| {
+                const cv = self.getEffectiveBaseCell(ti, c, r) orelse {
+                    match = false;
+                    break;
+                };
+                if (cv != kv) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) {
+                for (0..tv.arity) |c| {
+                    out_row[c] = self.getEffectiveBaseCell(ti, c, r).?;
+                }
+                return true;
+            }
+        }
+        // 2. Check newly added delta rows (including superseded functional-key updates!)
+        if (ti < self.indexed_tables) {
+            const td = &self.table_deltas[ti];
+            var ai: u32 = 0;
+            while (ai < td.added_count) : (ai += 1) {
+                var match = true;
+                for (keys, 0..) |kv, c| {
+                    if (td.getAddedCell(self.delta_bytes, ai, c) != kv) {
+                        match = false;
+                        break;
+                    }
+                }
+                if (match) {
+                    for (0..tv.arity) |c| {
+                        out_row[c] = td.getAddedCell(self.delta_bytes, ai, c).?;
+                    }
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /// Zero-allocation live 2-way equi-join count across BOTH `EGRPH03` base rows (minus delta deletes
+    /// & applying delta cell updates) AND newly appended `EGRPH04` delta rows!
+    pub fn join2Count(self: *const ReadOnlyDeltaOverlay, t_left: usize, col_l: usize, t_right: usize, col_r: usize) u64 {
+        const lv = self.base.table(t_left) orelse return 0;
+        const rv = self.base.table(t_right) orelse return 0;
+        if (col_l >= lv.arity or col_r >= rv.arity) return 0;
+
+        const r_has_upd = (t_right < self.indexed_tables and self.table_deltas[t_right].val_upd_count > 0);
+        const r_sorted = !r_has_upd and rv.isColMonotonic(col_r);
+        var hits: u64 = 0;
+
+        // Helper closure-style probe of a single left key against live right base + delta rows!
+        const probeRight = struct {
+            fn count(ov: *const ReadOnlyDeltaOverlay, r_idx: usize, r_tbl: *const TableView, cr: usize, key: u32, sorted: bool, has_upd: bool) u64 {
+                var c: u64 = 0;
+                if (!has_upd) {
+                    var cur = r_tbl.scanEq(cr, key, sorted);
+                    while (cur.next()) |rr| {
+                        if (r_idx >= ov.indexed_tables or !ov.table_deltas[r_idx].isDeleted(ov.delta_bytes, rr)) c += 1;
+                    }
+                } else {
+                    var rr: u32 = 0;
+                    while (rr < r_tbl.num_rows) : (rr += 1) {
+                        if (ov.getEffectiveBaseCell(r_idx, cr, rr)) |val| {
+                            if (val == key) c += 1;
+                        }
+                    }
+                }
+                if (r_idx < ov.indexed_tables) {
+                    const rtd = &ov.table_deltas[r_idx];
+                    var ai: u32 = 0;
+                    while (ai < rtd.added_count) : (ai += 1) {
+                        if (rtd.getAddedCell(ov.delta_bytes, ai, cr)) |val| {
+                            if (val == key) c += 1;
+                        }
+                    }
+                }
+                return c;
+            }
+        }.count;
+
+        // 1. Live base rows on left
+        var lr: u32 = 0;
+        while (lr < lv.num_rows) : (lr += 1) {
+            if (self.getEffectiveBaseCell(t_left, col_l, lr)) |key| {
+                hits += probeRight(self, t_right, rv, col_r, key, r_sorted, r_has_upd);
+            }
+        }
+        // 2. Newly added delta rows on left
+        if (t_left < self.indexed_tables) {
+            const ltd = &self.table_deltas[t_left];
+            var ai: u32 = 0;
+            while (ai < ltd.added_count) : (ai += 1) {
+                if (ltd.getAddedCell(self.delta_bytes, ai, col_l)) |key| {
+                    hits += probeRight(self, t_right, rv, col_r, key, r_sorted, r_has_upd);
+                }
+            }
+        }
+        return hits;
     }
 };

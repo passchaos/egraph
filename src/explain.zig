@@ -115,8 +115,24 @@ pub fn ExplanationForest(comptime Language: type) type {
             next: u32,
         };
 
+        const TreeUndoEntry = struct {
+            id: Id,
+            parent: Id,
+            size: u32,
+            justification: Justification,
+            reversed: bool,
+        };
+
+        const UndoFrame = struct {
+            node_len: usize,
+            adj_len: usize,
+            tree_undo_len: usize,
+        };
+
         nodes: std.ArrayList(ProofNode) = .empty,
         adj_edges: std.ArrayList(AdjEdge) = .empty,
+        undo_frames: std.ArrayList(UndoFrame) = .empty,
+        undo_tree_edits: std.ArrayList(TreeUndoEntry) = .empty,
 
         pub fn init() Self {
             return .{};
@@ -130,7 +146,69 @@ pub fn ExplanationForest(comptime Language: type) type {
             }
             self.nodes.deinit(allocator);
             self.adj_edges.deinit(allocator);
+            self.undo_frames.deinit(allocator);
+            self.undo_tree_edits.deinit(allocator);
             self.* = .{};
+        }
+
+        /// Pushes an O(delta) undo checkpoint frame on the explanation forest (0 overhead when unused).
+        pub fn pushCheckpoint(self: *Self, allocator: Allocator) Allocator.Error!void {
+            try self.undo_frames.append(allocator, .{
+                .node_len = self.nodes.items.len,
+                .adj_len = self.adj_edges.items.len,
+                .tree_undo_len = self.undo_tree_edits.items.len,
+            });
+        }
+
+        /// Commits (keeps) the top explanation checkpoint frame.
+        pub fn commitCheckpoint(self: *Self) void {
+            if (self.undo_frames.items.len == 0) return;
+            _ = self.undo_frames.pop();
+            if (self.undo_frames.items.len == 0) {
+                self.undo_tree_edits.clearRetainingCapacity();
+            }
+        }
+
+        /// Rolls back all nodes, shortcut adjacency edges, and proof-forest links recorded since
+        /// the top `pushCheckpoint` in O(delta) time (100% infallible — zero allocations).
+        pub fn rollbackCheckpoint(self: *Self, allocator: Allocator) void {
+            const frame = self.undo_frames.pop() orelse return;
+            // 1. Unwind paired adjacency edges in strict reverse order, restoring exact `adj_head`!
+            while (self.adj_edges.items.len > frame.adj_len) {
+                const e_ba = self.adj_edges.pop().?;
+                const e_ab = self.adj_edges.pop().?;
+                const a = e_ba.to;
+                const b = e_ab.to;
+                if (a.index() < self.nodes.items.len) self.nodes.items[a.index()].adj_head = e_ab.next;
+                if (b.index() < self.nodes.items.len) self.nodes.items[b.index()].adj_head = e_ba.next;
+            }
+            // 2. Restore proof spanning-forest pointers in strict reverse order!
+            while (self.undo_tree_edits.items.len > frame.tree_undo_len) {
+                const ed = self.undo_tree_edits.pop().?;
+                if (ed.id.index() < self.nodes.items.len) {
+                    const n = &self.nodes.items[ed.id.index()];
+                    n.parent = ed.parent;
+                    n.size = ed.size;
+                    n.justification = ed.justification;
+                    n.reversed = ed.reversed;
+                }
+            }
+            // 3. Pop added proof nodes back to `frame.node_len`.
+            while (self.nodes.items.len > frame.node_len) {
+                self.popLast(allocator);
+            }
+        }
+
+        inline fn saveTreeNodeAssumeCapacity(self: *Self, id: Id) void {
+            if (self.undo_frames.items.len == 0) return;
+            const n = self.nodes.items[id.index()];
+            self.undo_tree_edits.appendAssumeCapacity(.{
+                .id = id,
+                .parent = n.parent,
+                .size = n.size,
+                .justification = n.justification,
+                .reversed = n.reversed,
+            });
         }
 
         pub fn recordNode(self: *Self, allocator: Allocator, id: Id, enode: Language) Allocator.Error!void {
@@ -149,10 +227,26 @@ pub fn ExplanationForest(comptime Language: type) type {
             }
         }
 
-        /// Reserves space for two directed adjacency entries so `recordUnionAssumeCapacity`
-        /// is infallible during `EGraph.union_` commit.
+        /// Reserves space for two directed adjacency entries (and spanning-tree undo records
+        /// when a checkpoint is active) so `recordUnionAssumeCapacity` is infallible during commit.
         pub fn ensureEdgeCapacity(self: *Self, allocator: Allocator) Allocator.Error!void {
             try self.adj_edges.ensureUnusedCapacity(allocator, 2);
+            if (self.undo_frames.items.len > 0) {
+                try self.undo_tree_edits.ensureUnusedCapacity(allocator, 64);
+            }
+        }
+
+        /// Exact-depth capacity reservation for `recordUnionAssumeCapacity(a, b, ...)`
+        /// (guarantees OOM-safety even after arbitrary `reroot` chains!).
+        pub fn ensureEdgeCapacityFor(self: *Self, allocator: Allocator, a: Id, b: Id) Allocator.Error!void {
+            try self.adj_edges.ensureUnusedCapacity(allocator, 2);
+            if (self.undo_frames.items.len > 0 and
+                a.index() < self.nodes.items.len and
+                b.index() < self.nodes.items.len)
+            {
+                const need = self.depthOf(a) + self.depthOf(b) + 6;
+                try self.undo_tree_edits.ensureUnusedCapacity(allocator, need);
+            }
         }
 
         fn appendAdjAssumeCapacity(self: *Self, a: Id, b: Id, justification: Justification) void {
@@ -215,6 +309,7 @@ pub fn ExplanationForest(comptime Language: type) type {
             const total_size = self.nodes.items[old_root.index()].size;
 
             while (cur.isValid()) {
+                self.saveTreeNodeAssumeCapacity(cur);
                 const n = &self.nodes.items[cur.index()];
                 const next = n.parent;
                 const next_just = n.justification;
@@ -261,6 +356,8 @@ pub fn ExplanationForest(comptime Language: type) type {
 
             if (size_a <= size_b) {
                 self.reroot(a);
+                self.saveTreeNodeAssumeCapacity(a);
+                self.saveTreeNodeAssumeCapacity(rb);
                 const na = &self.nodes.items[a.index()];
                 na.parent = b;
                 na.justification = justification;
@@ -268,6 +365,8 @@ pub fn ExplanationForest(comptime Language: type) type {
                 self.nodes.items[rb.index()].size = size_a + size_b;
             } else {
                 self.reroot(b);
+                self.saveTreeNodeAssumeCapacity(b);
+                self.saveTreeNodeAssumeCapacity(ra);
                 const nb = &self.nodes.items[b.index()];
                 nb.parent = a;
                 nb.justification = justification;

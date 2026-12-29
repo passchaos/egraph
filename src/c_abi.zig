@@ -33,6 +33,7 @@ const hw_sched_mod = @import("extract_schedule.zig");
 const incr_mod = @import("extract_incremental.zig");
 const branch_cut_mod = @import("extract_branch_cut.zig");
 const ro_mod = @import("readonly_view.zig");
+const auto_mod = @import("extract_auto.zig");
 const free_join_mod = @import("free_join.zig");
 const optimal_mod = @import("optimal_extract.zig");
 const stream_mod = @import("stream_extract.zig");
@@ -3221,5 +3222,201 @@ pub export fn egraph_extract_branch_cut(
         .gomory_cuts_added = res.gomory_cuts_added,
         .is_exact = if (res.is_exact) 1 else 0,
     };
+    return EGRAPH_OK;
+}
+
+// ============================================================================
+// G25 (`v1.9.0`): Unified Auto-Portfolio, Dominator-Scoped E-Graph, Zero-Copy RO
+//                 Equi-Join Cursors & Parallel `EGRPH03` Snapshot Writer
+// ============================================================================
+
+pub const EGraphAutoExtractReport = extern struct {
+    cost: f64 = 0.0,
+    num_nodes: usize = 0,
+    treewidth_bound: usize = 0,
+    articulation_cuts: usize = 0,
+    profile_ns: u64 = 0,
+    solve_ns: u64 = 0,
+    chosen_solver: u8 = 0,
+    has_cycles: u8 = 0,
+    is_exact: u8 = 0,
+    _pad: u8 = 0,
+};
+
+pub export fn egraph_extract_exact_auto(
+    handle: ?*const EGraphHandle,
+    roots: ?[*]const u32,
+    num_roots: usize,
+    op_costs: ?[*]const f64,
+    num_ops: usize,
+    force_solver: c_int,
+    out_report: ?*EGraphAutoExtractReport,
+) callconv(.c) c_int {
+    const h = handle orelse return EGRAPH_ERR_INVALID_ARGS;
+    const rep = out_report orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (num_roots == 0 or roots == null or (num_ops > 0 and op_costs == null)) return EGRAPH_ERR_INVALID_ARGS;
+
+    const alloc = defaultAllocator();
+    const id_roots = alloc.alloc(Id, num_roots) catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    defer alloc.free(id_roots);
+    for (roots.?[0..num_roots], 0..) |r, i| {
+        if (r >= h.egraph.slab_len) return EGRAPH_ERR_INVALID_ARGS;
+        id_roots[i] = @enumFromInt(r);
+    }
+
+    const forced: ?auto_mod.SolverKind = if (force_solver < 0) null else switch (force_solver) {
+        0 => .treewidth,
+        1 => .branch_cut,
+        2 => .branch_and_bound,
+        else => return EGRAPH_ERR_INVALID_ARGS,
+    };
+
+    const cf = TableCost{ .costs = if (num_ops > 0) op_costs.?[0..num_ops] else &.{} };
+    var res = auto_mod.extractExactAuto(
+        DynNode,
+        NoAnalysis,
+        TableCost,
+        alloc,
+        &h.egraph,
+        &cf,
+        id_roots,
+        .{ .force_solver = forced },
+    ) catch |err| return switch (err) {
+        error.OutOfMemory => EGRAPH_ERR_OUT_OF_MEMORY,
+        error.EGraphNotClean, error.NoAcyclicExtraction, error.InvalidGraph => EGRAPH_ERR_INVALID_ARGS,
+        else => EGRAPH_ERR_INTERNAL,
+    };
+    defer res.deinit(alloc);
+
+    rep.* = .{
+        .cost = res.cost,
+        .num_nodes = res.dag.nodes.items.len,
+        .treewidth_bound = res.profile.treewidth_bound,
+        .articulation_cuts = res.profile.articulation_cuts,
+        .profile_ns = res.profile.profile_ns,
+        .solve_ns = res.solve_ns,
+        .chosen_solver = @intFromEnum(res.chosen_solver),
+        .has_cycles = if (res.profile.has_cycles) 1 else 0,
+        .is_exact = if (res.is_exact) 1 else 0,
+    };
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_scope_push(handle: ?*EGraphHandle, out_depth: ?*usize) callconv(.c) c_int {
+    const h = handle orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (!h.egraph.clean) _ = h.egraph.rebuild() catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    const tok = h.egraph.checkpoint() catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    if (out_depth) |od| od.* = tok.depth;
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_scope_assume_eq(
+    handle: ?*EGraphHandle,
+    a: u32,
+    b: u32,
+    out_merged: ?*c_int,
+) callconv(.c) c_int {
+    const h = handle orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (a >= h.egraph.slab_len or b >= h.egraph.slab_len) return EGRAPH_ERR_INVALID_ARGS;
+    const m = h.egraph.unionWithReason(@enumFromInt(a), @enumFromInt(b), "c_scope_eq") catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    _ = h.egraph.rebuild() catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    if (out_merged) |om| om.* = if (m) 1 else 0;
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_scope_pop(handle: ?*EGraphHandle) callconv(.c) c_int {
+    const h = handle orelse return EGRAPH_ERR_INVALID_ARGS;
+    const d = h.egraph.checkpointDepth();
+    if (d == 0) return EGRAPH_ERR_INVALID_ARGS;
+    h.egraph.rollback(.{ .depth = d }) catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_scope_depth(handle: ?*const EGraphHandle) callconv(.c) usize {
+    const h = handle orelse return 0;
+    return h.egraph.checkpointDepth();
+}
+
+pub export fn egraph_ro_scan_eq_count(
+    view: ?*const EGraphRoView,
+    table_idx: usize,
+    col: usize,
+    needle: u32,
+    out_hits: ?*u64,
+) callconv(.c) c_int {
+    const v = view orelse return EGRAPH_ERR_INVALID_ARGS;
+    const out = out_hits orelse return EGRAPH_ERR_INVALID_ARGS;
+    const tv = v.view.table(table_idx) orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (col >= tv.arity) return EGRAPH_ERR_INVALID_ARGS;
+    var cur = tv.scanEq(col, needle, tv.isColMonotonic(col));
+    var c: u64 = 0;
+    while (cur.next() != null) c += 1;
+    out.* = c;
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_ro_join2_count(
+    view: ?*const EGraphRoView,
+    left_table_idx: usize,
+    left_col: usize,
+    right_table_idx: usize,
+    right_col: usize,
+    out_hits: ?*u64,
+) callconv(.c) c_int {
+    const v = view orelse return EGRAPH_ERR_INVALID_ARGS;
+    const out = out_hits orelse return EGRAPH_ERR_INVALID_ARGS;
+    const lv = v.view.table(left_table_idx) orelse return EGRAPH_ERR_INVALID_ARGS;
+    const rv = v.view.table(right_table_idx) orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (left_col >= lv.arity or right_col >= rv.arity) return EGRAPH_ERR_INVALID_ARGS;
+    var j = ro_mod.ReadOnlyEquiJoin2.init(lv, left_col, rv, right_col);
+    out.* = j.countAll();
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_ro_join3_count(
+    view: ?*const EGraphRoView,
+    t0_idx: usize,
+    c0: usize,
+    t1_idx: usize,
+    c1_left: usize,
+    c1_right: usize,
+    t2_idx: usize,
+    c2: usize,
+    out_hits: ?*u64,
+) callconv(.c) c_int {
+    const v = view orelse return EGRAPH_ERR_INVALID_ARGS;
+    const out = out_hits orelse return EGRAPH_ERR_INVALID_ARGS;
+    const v0 = v.view.table(t0_idx) orelse return EGRAPH_ERR_INVALID_ARGS;
+    const v1 = v.view.table(t1_idx) orelse return EGRAPH_ERR_INVALID_ARGS;
+    const v2 = v.view.table(t2_idx) orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (c0 >= v0.arity or c1_left >= v1.arity or c1_right >= v1.arity or c2 >= v2.arity) return EGRAPH_ERR_INVALID_ARGS;
+    var j = ro_mod.ReadOnlyEquiJoin3.init(v0, c0, v1, c1_left, c1_right, v2, c2);
+    out.* = j.countAll();
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_rel_save_snapshot_parallel(
+    db: ?*const EGraphRelDb,
+    num_threads: usize,
+    out_bytes: ?*?[*]u8,
+    out_len: ?*usize,
+) callconv(.c) c_int {
+    const h = db orelse return EGRAPH_ERR_INVALID_ARGS;
+    const ob = out_bytes orelse return EGRAPH_ERR_INVALID_ARGS;
+    const ol = out_len orelse return EGRAPH_ERR_INVALID_ARGS;
+    const alloc = defaultAllocator();
+
+    var pool_opt: ?*parallel_mod.ParallelPool = null;
+    if (num_threads > 1) {
+        pool_opt = parallel_mod.ParallelPool.init(alloc, num_threads) catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    }
+    defer if (pool_opt) |p| p.deinit();
+
+    const bytes = snap.saveDatabaseSnapshotParallel(alloc, &h.db, pool_opt) catch |err| return switch (err) {
+        error.OutOfMemory => EGRAPH_ERR_OUT_OF_MEMORY,
+        else => EGRAPH_ERR_INVALID_SNAPSHOT,
+    };
+    ob.* = if (bytes.len > 0) bytes.ptr else null;
+    ol.* = bytes.len;
     return EGRAPH_OK;
 }

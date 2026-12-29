@@ -835,3 +835,57 @@ git diff --check
 "$ZIG" build bench -Doptimize=ReleaseFast
 "$ZIG" build bench-vs -Doptimize=ReleaseFast
 ```
+
+---
+
+## G25 (`v1.9.0`): Unified Exact Auto-Portfolio, CFG Dominator-Scoped E-Graph, and Zero-Copy RO Equi-Join / Parallel `EGRPH03`
+
+G25 bumps `egraph` to `v1.9.0` (zero external dependencies, 100% consumer API compatible, `src/proof_verifier.zig` untouched at **248 lines < 250**) with three compiler-grade capabilities:
+
+1. **Unified Exact Extractor Auto-Portfolio (`src/extract_auto.zig`):**
+   - `profileReachableGraph` measures `treewidth_bound` (Min-Fill over the moralized primal graph), iterative Tarjan SCC `cycle_density`, iterative Tarjan undirected `articulation_cut_ratio`, and `sharing_density` in `O(V + E)` microseconds.
+   - `extractExactAuto` automatically dispatches to `TreewidthDagExtractor` (low-treewidth acyclic pipelines), `BranchCutDagExtractor` (dense cyclic / high-treewidth meshes), or `OptimalDagExtractor` (narrow-cut graphs) with graceful exact fallback; `extractExactAutoHardware` and `extractExactAutoIncremental` dispatch to `HardwareScheduleExtractor` and `IncrementalDagExtractor`.
+   - Also tightened `IncrementalDagExtractor`'s 1-vertex articulation cut detector (`src/extract_incremental.zig`) with an exact `O(E)` mandatory-dominator check so unused optional leaves are never misclassified as mandatory cuts.
+   - Exposed in C99 (`egraph_extract_exact_auto`) and CLI `(extract-auto expr)`.
+2. **CFG Dominator-Tree Scoped / Context-Sensitive E-Graph (`src/scoped_egraph.zig`, `src/explain.zig`, `src/egraph.zig`):**
+   - Extended `ExplanationForest` and `EGraph.checkpoint()`/`rollback()` with exact `O(delta)` proof-safe undo (unwinding adjacency edges & union-by-size forest links without leaking sibling branch assumptions into proofs!).
+   - `ScopedEGraph` pushes typed CFG basic-block branch assumptions (`eq_classes`, `interval_tighten`, `alignment_mod` with divisor implication, custom `predicate`) down the dominator tree in `O(delta)` without cloning parent e-classes, runs pre-compiled upward-parent-cone semi-naive context-sensitive saturation (`ScopedRule`), exports independently verified `EGPRF02` proof certificates per basic block (audited by the untouched 248-line `src/proof_verifier.zig`), and pops cleanly to sibling branches.
+   - Exposed in C99 (`egraph_scope_push`, `egraph_scope_assume_eq`, `egraph_scope_pop`, `egraph_scope_depth`) and CLI `(scope-push/assume/pop)`.
+3. **Zero-Copy `ReadOnlyView` Pattern Matcher & 2/3-Way Equi-Join Cursors + Parallel `EGRPH03` Writer (`src/readonly_view.zig`, `src/snapshot.zig`):**
+   - Added zero-allocation `EGraphSubView.scanByOp` / `matchPattern`, NEON `@Vector(4, u32)` & `O(log N)` binary-search `TableView.scanEq`, streaming `ReadOnlyEquiJoin2` & `ReadOnlyEquiJoin3` cursors, and live `EGRPH04` `ReadOnlyDeltaOverlay` queries (`lookupFirstKey`, `effectiveLiveRowCount`, `join2Count`) directly over immutable `mmap`-ready byte slices.
+   - Added lock-free work-stealing `saveDatabaseSnapshotParallel`, `saveUnifiedSnapshotParallel`, and pre-mapped `saveDatabaseSnapshotParallelInto` producing 100% bit-for-bit identical bytes & SHA-256 across `1T == 4T == 8T`.
+   - Exposed in C99 (`egraph_ro_scan_eq_count`, `egraph_ro_join2_count`, `egraph_ro_join3_count`, `egraph_rel_save_snapshot_parallel`) and CLI `(ro-join ...)`.
+
+### 1. Paired Head-to-Head Results (3 Linux `wait4` Trials)
+
+Comparing standalone ReleaseFast Zig G25 (`bench/g25.zig` modes `g25a`, `g25b`, `g25c_join`, `g25c_par`) against unmodified Rust `egg 0.11.0` (`73975c98`, `--release`) and Rust `egglog 3.0.0` (`04249aea`, `--release`) via [`bench/egg_egglog_g25_scoped_rojoin.rs`](bench/egg_egglog_g25_scoped_rojoin.rs):
+
+| Workload (3 paired `wait4` trials) | **Zig `egraph v1.9.0` ReleaseFast** | Unmodified Rust `egg` / `egglog` / Baseline | Speedup & Exactness |
+| --- | ---: | ---: | --- |
+| **G25a. `extractExactAuto` 64L ML Diamond** | **331.4–332.9 µs** prof + **0.370–0.394 ms** solve (`treewidth`, `tw=3`, `cost=458.0`) | Auto-selected exact Treewidth DP | Bit-exact parity vs BnB & Branch-and-Cut |
+| **G25a. `extractExactAuto` Dense `6×4` Cyclic Mesh** | **133.0–145.0 µs** prof + **7.174–7.275 ms** solve (`branch_cut`, `tw=8`, `cost=69.0`, RSS **`7.32 MiB`**) | Auto-selected exact Branch-and-Cut | Brute-force oracle verified |
+| **G25b. `ScopedEGraph` 63-Blk DomTree (`4,997`n IR)** | **1.098–1.115 ms** (`cost_sum=70.0`, `base_restored=true`, RSS **`7.16–7.17 MiB`**) | Rust `egg 0.11.0` clone-per-block: **156.140–161.769 ms** (`cost_sum=70`, RSS `11.94–12.02 MiB`) | **`140×–147×` faster & `40%` less RSS** |
+| **G25c. `ReadOnlyView` 2/3-Way Join (`101k` rows, 0-alloc)** | **163.2–168.4 µs** (`j2=1000, j3=1000`, `0` allocs, RSS **`13.75–13.76 MiB`**) | Zig full load+FJ: **6,135–7,322 µs**; Rust `egglog 3.0.0`: **796.1–800.8 ms** (RSS `207.72 MiB`) | **`37.6×–43.5×` vs full load · `4,727×–4,907×` & `15.1×` less RSS vs `egglog`** |
+| **G25c. Parallel `EGRPH03` (`2M` rows, `23.1 MiB`)** | **mmap-enc: `1.18 / 0.41–0.47 / 0.26 ms` (1T/4T/8T)** · full SHA-256: **`21.76–22.26 ms`** (`det=true`) | Serial `saveDatabaseSnapshot`: **22.85–23.10 ms** (serial SHA-256 is ~`19 ms`) | **`4.46×–4.61×` 8T SoA encode**, bit-identical `1T==4T==8T` |
+
+### 2. Final G25 (`v1.9.0`) Validation & Reproducible Commands
+
+- **Debug & ReleaseSafe full suite:** **194/194 passed** (0 leaks), including brute-force enumerator oracle parity, per-block `EGPRF02` zero-trust proofs, and exhaustive `checkAllAllocationFailures` OOM across `extractExactAuto`, `ScopedEGraph` + `ExplanationForest` rollback, and parallel `EGRPH03` serialization.
+- **Standalone `ProofVerifier` size:** **248 lines** (`< 250` lines, completely untouched).
+- **ReleaseSafe build:** **8/8 steps** (`zig-out/bin/egraph` v1.9.0, `libegraph.a`, `libegraph.so`, `include/egraph.h`).
+- **Strict C99 dynamic link:** `cc -std=c99 -O2 -Wall -Wextra -Werror` passes all **11/11** suites: `bench/c99_g14.c` through `bench/c99_g25.c` (`C99_G25_AUTO_SCOPED_ROJOIN_OK`).
+- **CLI v1.9.0 checks:** `--version` (`1.9.0`), **15/15** `bench/dsl/*.eg` scripts (incl. `g25_v19_showcase.eg`), `--format json` positive & negative error JSON (`SnapshotIoError`, exit `1`).
+
+```bash
+cd /home/passchaos/project-z/egraph
+ZIG=/nav_env/tmp/opencode/zig-aarch64-linux-0.16.0/zig
+wc -l src/proof_verifier.zig
+"$ZIG" fmt --check src/ bench/ build.zig build.zig.zon
+/nav_env/.cargo/bin/rustfmt --check bench/*.rs
+git diff --check
+"$ZIG" build test --summary all
+"$ZIG" build test -Doptimize=ReleaseSafe --summary all
+"$ZIG" build -Doptimize=ReleaseSafe --summary all
+"$ZIG" build bench -Doptimize=ReleaseFast
+"$ZIG" build bench-vs -Doptimize=ReleaseFast
+```

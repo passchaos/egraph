@@ -294,6 +294,7 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
             saved_pending: []Id = &.{},
             saved_analysis_pending: []Id = &.{},
             saved_dirty_classes: []Id = &.{},
+            had_explanations: bool = false,
             saved_classes: std.AutoHashMapUnmanaged(Id, SavedClass) = .empty,
             uf_merges: std.ArrayList(Id) = .empty,
             hashcons_edits: std.ArrayList(HashconsUndo) = .empty,
@@ -595,6 +596,7 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
                 .saved_pending = saved_pending,
                 .saved_analysis_pending = saved_ap,
                 .saved_dirty_classes = saved_dc,
+                .had_explanations = self.explanations != null,
             };
             var created_state = false;
             const st: *UndoState = if (self.undo_hooks) |uh|
@@ -618,6 +620,10 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
             };
             errdefer if (created_state) self.allocator.destroy(st);
 
+            if (self.explanations) |ex| {
+                try ex.pushCheckpoint(self.allocator);
+            }
+            errdefer if (self.explanations) |ex| ex.commitCheckpoint();
             try st.stack.append(self.allocator, frame);
             st.hooks.depth = st.stack.items.len;
             self.undo_hooks = &st.hooks;
@@ -852,6 +858,13 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
                         self.epoch_starts.shrinkRetainingCapacity(cp.epoch_starts_len);
                     }
                     self.delta_nodes.reset();
+                }
+                if (cp.had_explanations) {
+                    if (self.explanations) |ex| ex.rollbackCheckpoint(self.allocator);
+                } else if (self.explanations) |ex| {
+                    ex.deinit(self.allocator);
+                    self.allocator.destroy(ex);
+                    self.explanations = null;
                 }
 
                 if (st.stack.items.len == 0) {
@@ -1974,7 +1987,7 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
                 try self.modified_log.ensureUnusedCapacity(self.allocator, 1);
             }
             if (self.explanations) |ex| {
-                try ex.ensureEdgeCapacity(self.allocator);
+                try ex.ensureEdgeCapacityFor(self.allocator, id1, id2);
             }
 
             if (self.undo_hooks != null) {

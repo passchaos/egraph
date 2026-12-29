@@ -46,6 +46,7 @@ const proof_verifier_mod = @import("proof_verifier.zig");
 const branch_cut_mod = @import("extract_branch_cut.zig");
 const adaptive_mod = @import("adaptive_runner.zig");
 const ro_mod = @import("readonly_view.zig");
+const auto_mod = @import("extract_auto.zig");
 
 /// Compact pure-value dynamic AST e-node compatible with `DefaultCodec` (`EGRPH01` snapshots),
 /// `FlatHashcons`, `CompiledProgram` E-Machine, and `TreeExtractor`/`DagExtractor`.
@@ -87,7 +88,7 @@ pub const DynNode = struct {
     }
 };
 
-pub const DslError = Allocator.Error || snap.SnapshotError || rel.StratificationError || extract_mod.ExtractError || extract_mod.ConstrainedExtractError || treewidth_mod.TreewidthError || stream_mod.StreamError || dred_mod.DRedError || proof_verifier_mod.VerifyError || branch_cut_mod.BranchCutError || error{
+pub const DslError = Allocator.Error || snap.SnapshotError || rel.StratificationError || extract_mod.ExtractError || extract_mod.ConstrainedExtractError || treewidth_mod.TreewidthError || stream_mod.StreamError || dred_mod.DRedError || proof_verifier_mod.VerifyError || branch_cut_mod.BranchCutError || auto_mod.AutoExtractError || error{
     SyntaxError,
     UnknownCommand,
     UnknownSymbol,
@@ -514,6 +515,25 @@ pub const DslSession = struct {
                 else => return error.SyntaxError,
             };
             return self.cmdRoInspect(path, out_buf);
+        } else if (std.mem.eql(u8, head, "extract-auto")) {
+            return self.cmdExtractAuto(list[1..], out_buf);
+        } else if (std.mem.eql(u8, head, "scope-push")) {
+            if (list.len != 2) return error.ArityMismatch;
+            const label = switch (list[1]) {
+                .str => |s| s,
+                .sym => |s| s,
+                else => return error.SyntaxError,
+            };
+            return self.cmdScopePush(label, out_buf);
+        } else if (std.mem.eql(u8, head, "scope-assume")) {
+            if (list.len != 3) return error.ArityMismatch;
+            return self.cmdScopeAssume(list[1], list[2], out_buf);
+        } else if (std.mem.eql(u8, head, "scope-pop")) {
+            if (list.len != 1) return error.ArityMismatch;
+            return self.cmdScopePop(out_buf);
+        } else if (std.mem.eql(u8, head, "ro-join")) {
+            if (list.len != 6) return error.ArityMismatch;
+            return self.cmdRoJoin(list[1..], out_buf);
         } else if (std.mem.eql(u8, head, "extract-budget") or std.mem.eql(u8, head, "extract-multi-budget")) {
             return self.cmdExtractBudget(list[1..], out_buf);
         } else if (std.mem.eql(u8, head, "peak-extract")) {
@@ -1468,6 +1488,90 @@ pub const DslSession = struct {
         try out_buf.print(self.allocator, "ok ro tables={d} rows={d} nodes={d} classes={d}\n", .{
             view.tableCount(), view.totalRows(), view.nodeCount(), view.classCount(),
         });
+    }
+
+    noinline fn cmdExtractAuto(self: *DslSession, args: []const SExpr, out_buf: *std.ArrayList(u8)) DslError!void {
+        if (args.len != 1) return error.ArityMismatch;
+        const roots = try self.evalRoots(args[0]);
+        defer self.allocator.free(roots);
+        if (!self.egraph.clean) _ = try self.egraph.rebuild();
+        const cf = DslCostFn{ .ctors = self.ctors.items };
+        var res = try auto_mod.extractExactAuto(
+            DynNode,
+            NoAnalysis,
+            DslCostFn,
+            self.allocator,
+            &self.egraph,
+            &cf,
+            roots,
+            .{},
+        );
+        defer res.deinit(self.allocator);
+        try out_buf.print(self.allocator, "auto solver={s} cost={d:.3} tw={d} cuts={d} cyclic={s} exact={s} nodes={d}\n", .{
+            @tagName(res.chosen_solver),
+            res.cost,
+            res.profile.treewidth_bound,
+            res.profile.articulation_cuts,
+            if (res.profile.has_cycles) "true" else "false",
+            if (res.is_exact) "true" else "false",
+            res.dag.nodes.items.len,
+        });
+    }
+
+    noinline fn cmdScopePush(self: *DslSession, label: []const u8, out_buf: *std.ArrayList(u8)) DslError!void {
+        if (!self.egraph.clean) _ = try self.egraph.rebuild();
+        const tok = try self.egraph.checkpoint();
+        try out_buf.print(self.allocator, "ok scope-push label={s} depth={d}\n", .{ label, tok.depth });
+    }
+
+    noinline fn cmdScopeAssume(self: *DslSession, lhs_expr: SExpr, rhs_expr: SExpr, out_buf: *std.ArrayList(u8)) DslError!void {
+        const a = try self.evalExpr(lhs_expr);
+        const b = try self.evalExpr(rhs_expr);
+        _ = try self.egraph.unionWithReason(a, b, "scope_assume");
+        _ = try self.egraph.rebuild();
+        try out_buf.print(self.allocator, "ok scope-assume depth={d}\n", .{self.egraph.checkpointDepth()});
+    }
+
+    noinline fn cmdScopePop(self: *DslSession, out_buf: *std.ArrayList(u8)) DslError!void {
+        const d = self.egraph.checkpointDepth();
+        if (d == 0) return error.InvalidArguments;
+        try self.egraph.rollback(.{ .depth = d });
+        try out_buf.print(self.allocator, "ok scope-pop depth={d}\n", .{self.egraph.checkpointDepth()});
+    }
+
+    noinline fn cmdRoJoin(self: *DslSession, args: []const SExpr, out_buf: *std.ArrayList(u8)) DslError!void {
+        const path = switch (args[0]) {
+            .str => |s| s,
+            else => return error.SyntaxError,
+        };
+        const t1_name = switch (args[1]) {
+            .sym => |s| s,
+            .str => |s| s,
+            else => return error.SyntaxError,
+        };
+        const c1: usize = switch (args[2]) {
+            .int => |v| if (v >= 0) @intCast(v) else return error.SyntaxError,
+            else => return error.SyntaxError,
+        };
+        const t2_name = switch (args[3]) {
+            .sym => |s| s,
+            .str => |s| s,
+            else => return error.SyntaxError,
+        };
+        const c2: usize = switch (args[4]) {
+            .int => |v| if (v >= 0) @intCast(v) else return error.SyntaxError,
+            else => return error.SyntaxError,
+        };
+        var owned: ?[]u8 = null;
+        defer if (owned) |b| self.allocator.free(b);
+        const bytes = try self.readSnapBytes(path, &owned);
+        var view = try ro_mod.ReadOnlyView.openWithAllocator(self.allocator, bytes, .{ .verify_sha256 = true });
+        defer view.deinit();
+        const f1 = view.findTable(t1_name) orelse return error.UnknownSymbol;
+        const f2 = view.findTable(t2_name) orelse return error.UnknownSymbol;
+        var join = ro_mod.ReadOnlyEquiJoin2.init(f1.view, c1, f2.view, c2);
+        const hits = join.countAll();
+        try out_buf.print(self.allocator, "ok ro-join hits={d}\n", .{hits});
     }
 
     noinline fn cmdExtractTreewidth(self: *DslSession, args: []const SExpr, out_buf: *std.ArrayList(u8)) DslError!void {

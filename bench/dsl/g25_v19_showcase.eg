@@ -1,0 +1,40 @@
+; G25 v1.9.0 Showcase: Auto-Portfolio Extractor, CFG Dominator Scoping, & Zero-Copy RO Equi-Join
+(datatype IR (Sym i64) (Zero) (Add IR IR) (Mul IR IR))
+(set-cost Zero 1)
+(set-cost Add 2)
+(set-cost Mul 3)
+(rewrite (Add (Zero) ?x) ?x)
+(rewrite (Add ?x (Zero)) ?x)
+(rewrite (Mul (Zero) ?x) (Zero))
+
+(let x (Sym 1))
+(let y (Sym 2))
+(let z (Sym 3))
+(let expr (Add x (Mul y z)))
+
+; Entry block B0 auto-extraction (low-treewidth -> treewidth exact solver)
+(extract-auto expr)
+
+; Branch B1: if (x == 0) -> simplifies expr to (Mul y z)
+(scope-push "B1_x_eq_0")
+(scope-assume x (Zero))
+(run 2)
+(check (= expr (Mul y z)))
+(extract-auto expr)
+(scope-pop)
+
+; Sibling Branch B2: if (y == 0) -> isolated from B1, simplifies expr to x!
+(scope-push "B2_y_eq_0")
+(scope-assume y (Zero))
+(run 2)
+(check (= expr x))
+(extract-auto expr)
+(scope-pop)
+
+; Zero-copy EGRPH03 2-way equi-join directly over immutable snapshot buffer!
+(relation Edge (i64 i64))
+(relation Weight (i64 i64))
+(Edge 1 10) (Edge 2 20) (Edge 3 30)
+(Weight 10 5) (Weight 20 8) (Weight 99 1)
+(save-db "/tmp/egraph_g25_cli_showcase.egdb")
+(ro-join "/tmp/egraph_g25_cli_showcase.egdb" Edge 1 Weight 0)

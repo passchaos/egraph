@@ -558,11 +558,39 @@ pub fn IncrementalDagExtractor(comptime L: type, comptime A: type, comptime CF: 
                     if (min_ch[i - 1] < running_min) running_min = min_ch[i - 1];
                     suff_min_ch[i - 1] = running_min;
                 }
+                const can_ext = try aa.alloc(bool, n);
                 for (0..n - 1) |c| {
                     const left_ok = (c == 0) or (pref_max_pa[c - 1] <= c);
                     const right_ok = suff_min_ch[c + 1] >= c;
                     if (left_ok and right_ok) {
-                        try cuts.append(aa, @intCast(c));
+                        // Verify vertex `c` is strictly MANDATORY for extracting `root = n - 1`:
+                        // removing `c` MUST leave `n - 1` unextractable (rejects optional unused leaves!).
+                        for (0..n) |u| {
+                            if (u == c) {
+                                can_ext[u] = false;
+                                continue;
+                            }
+                            const cls = g.getClass(self.class_ids[u]);
+                            var ok_u = false;
+                            for (cls.nodes.items) |*nd| {
+                                var all_ch = true;
+                                for (nd.children()) |ch_id| {
+                                    const ch_u = self.class_to_local.get(g.find(ch_id)).?;
+                                    if (!can_ext[ch_u]) {
+                                        all_ch = false;
+                                        break;
+                                    }
+                                }
+                                if (all_ch) {
+                                    ok_u = true;
+                                    break;
+                                }
+                            }
+                            can_ext[u] = ok_u;
+                        }
+                        if (!can_ext[n - 1]) {
+                            try cuts.append(aa, @intCast(c));
+                        }
                     }
                 }
             }

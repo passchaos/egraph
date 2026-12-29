@@ -802,6 +802,72 @@ int egraph_extract_branch_cut(
     size_t max_bb_nodes,
     EGraphBranchCutReport *out_report);
 
+/* G25: Unified Exact Auto-Portfolio, Dominator-Scoped E-Graph, Zero-Copy RO Equi-Join, & Parallel EGRPH03 Writer */
+#define EGRAPH_SOLVER_TREEWIDTH 0
+#define EGRAPH_SOLVER_BRANCH_CUT 1
+#define EGRAPH_SOLVER_BNB 2
+#define EGRAPH_SOLVER_INCREMENTAL 3
+#define EGRAPH_SOLVER_HW_SCHEDULE 4
+
+typedef struct {
+    double cost;
+    size_t num_nodes;
+    size_t treewidth_bound;
+    size_t articulation_cuts;
+    uint64_t profile_ns;
+    uint64_t solve_ns;
+    uint8_t chosen_solver;
+    uint8_t has_cycles;
+    uint8_t is_exact;
+    uint8_t _pad;
+} EGraphAutoExtractReport;
+
+int egraph_extract_exact_auto(
+    const EGraphHandle *handle,
+    const EGraphId *roots,
+    size_t num_roots,
+    const double *op_costs,
+    size_t num_ops,
+    int force_solver, /* -1 => auto-select, else EGRAPH_SOLVER_* */
+    EGraphAutoExtractReport *out_report);
+
+int egraph_scope_push(EGraphHandle *handle, size_t *out_depth);
+int egraph_scope_assume_eq(EGraphHandle *handle, EGraphId a, EGraphId b, int *out_merged);
+int egraph_scope_pop(EGraphHandle *handle);
+size_t egraph_scope_depth(const EGraphHandle *handle);
+
+int egraph_ro_scan_eq_count(
+    const EGraphRoView *view,
+    size_t table_idx,
+    size_t col,
+    uint32_t needle,
+    uint64_t *out_hits);
+
+int egraph_ro_join2_count(
+    const EGraphRoView *view,
+    size_t left_table_idx,
+    size_t left_col,
+    size_t right_table_idx,
+    size_t right_col,
+    uint64_t *out_hits);
+
+int egraph_ro_join3_count(
+    const EGraphRoView *view,
+    size_t t0_idx,
+    size_t c0,
+    size_t t1_idx,
+    size_t c1_left,
+    size_t c1_right,
+    size_t t2_idx,
+    size_t c2,
+    uint64_t *out_hits);
+
+int egraph_rel_save_snapshot_parallel(
+    const EGraphRelDb *db,
+    size_t num_threads,
+    uint8_t **out_bytes,
+    size_t *out_len);
+
 /* Standalone S-Expression DSL Evaluator (returns 0 on success, non-zero on error) */
 int egraph_dsl_eval(
     const char *src,

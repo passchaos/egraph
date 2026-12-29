@@ -24,6 +24,7 @@ const egraph_mod = @import("egraph.zig");
 const builtin = @import("builtin");
 const slotted_mod = @import("slotted.zig");
 const rel_mod = @import("relational.zig");
+const ParallelPool = @import("parallel.zig").ParallelPool;
 
 pub const Id = id_mod.Id;
 
@@ -1016,6 +1017,254 @@ pub fn saveUnifiedSnapshot(
     try buf.ensureTotalCapacityPrecise(allocator, exact_size);
     try streamDatabaseSnapshot(db, eg_bytes, ArrayListSink{ .allocator = allocator, .buf = &buf });
     return buf.toOwnedSlice(allocator);
+}
+
+inline fn writeIntAt(out: []u8, pos: *usize, comptime T: type, val: T) void {
+    const sz = @sizeOf(T);
+    std.mem.writeInt(T, out[pos.*..][0..sz], val, .little);
+    pos.* += sz;
+}
+
+inline fn writeSliceU32At(out: []u8, off: usize, src: []const u32) void {
+    if (src.len == 0) return;
+    if (comptime builtin.cpu.arch.endian() == .little) {
+        @memcpy(out[off .. off + src.len * 4], std.mem.sliceAsBytes(src));
+    } else {
+        var p = off;
+        for (src) |v| {
+            std.mem.writeInt(u32, out[p..][0..4], v, .little);
+            p += 4;
+        }
+    }
+}
+
+inline fn writeSliceU64At(out: []u8, off: usize, src: []const u64) void {
+    if (src.len == 0) return;
+    if (comptime builtin.cpu.arch.endian() == .little) {
+        @memcpy(out[off .. off + src.len * 8], std.mem.sliceAsBytes(src));
+    } else {
+        var p = off;
+        for (src) |v| {
+            std.mem.writeInt(u64, out[p..][0..8], v, .little);
+            p += 8;
+        }
+    }
+}
+
+/// Returns the exact byte size required to encode `db` into an `EGRPH03` snapshot buffer
+/// (for pre-allocating or `mmap`-sizing target buffers before `saveDatabaseSnapshotParallelInto`).
+pub fn databaseSnapshotByteSize(db: *const rel_mod.Database) SnapshotError!usize {
+    return dbEncodedByteSize(db, 0);
+}
+
+/// Encodes `db` directly into a caller-supplied pre-allocated / `mmap` buffer `out`
+/// across `pool` in parallel with zero buffer allocation/page-fault churn!
+pub noinline fn saveDatabaseSnapshotParallelInto(
+    allocator: Allocator,
+    db: *const rel_mod.Database,
+    out: []u8,
+    pool: ?*ParallelPool,
+    compute_sha256: bool,
+) SnapshotError!usize {
+    return encodeDatabaseIntoSliceParallel(allocator, db, null, out, pool, compute_sha256);
+}
+
+fn encodeDatabaseIntoBufferParallel(
+    allocator: Allocator,
+    db: *const rel_mod.Database,
+    eg_bytes: ?[]const u8,
+    pool: ?*ParallelPool,
+) SnapshotError![]u8 {
+    const eg_slice = eg_bytes orelse &[_]u8{};
+    const exact_size = try dbEncodedByteSize(db, eg_slice.len);
+    const out = try allocator.alloc(u8, exact_size);
+    errdefer allocator.free(out);
+    _ = try encodeDatabaseIntoSliceParallel(allocator, db, eg_bytes, out, pool, true);
+    return out;
+}
+
+fn encodeDatabaseIntoSliceParallel(
+    allocator: Allocator,
+    db: *const rel_mod.Database,
+    eg_bytes: ?[]const u8,
+    out: []u8,
+    pool: ?*ParallelPool,
+    compute_sha256: bool,
+) SnapshotError!usize {
+    var total_rows: u64 = 0;
+    for (db.tables.items) |*tbl| {
+        _ = try encodeMergePolicy(tbl.spec.merge);
+        total_rows += tbl.live_rows;
+    }
+    const eg_slice = eg_bytes orelse &[_]u8{};
+    const exact_size = try dbEncodedByteSize(db, eg_slice.len);
+    if (out.len < exact_size) return error.TruncatedSnapshot;
+
+    const CopyTask = union(enum) {
+        u32_chunk: struct { dst_off: usize, src: []const u32 },
+        u64_chunk: struct { dst_off: usize, src: []const u64 },
+        byte_chunk: struct { dst_off: usize, src: []const u8 },
+    };
+
+    var tasks: std.ArrayList(CopyTask) = .empty;
+    defer tasks.deinit(allocator);
+
+    const flags: u32 = flag_unified_has_db | (if (eg_bytes != null) flag_unified_has_egraph else 0);
+    var pos: usize = 0;
+    @memcpy(out[0..8], &unified_magic_bytes);
+    pos = 8;
+    writeIntAt(out, &pos, u32, unified_format_version);
+    writeIntAt(out, &pos, u32, flags);
+    writeIntAt(out, &pos, u32, @intCast(db.tables.items.len));
+    writeIntAt(out, &pos, u32, @intCast(@min(total_rows, std.math.maxInt(u32))));
+    writeIntAt(out, &pos, u32, @intCast(db.uf.parents.items.len));
+    writeIntAt(out, &pos, u32, @intCast(eg_slice.len));
+
+    // Database payload: epoch + UF + bulk columnar SoA tables.
+    writeIntAt(out, &pos, u64, @intCast(db.epoch));
+    writeIntAt(out, &pos, u32, @intCast(db.uf.parents.items.len));
+    writeIntAt(out, &pos, u32, @intCast(db.uf.displaced.items.len));
+
+    const chunk_u32: usize = 65_536; // 256 KiB per parallel work-stealing chunk
+    const chunk_u64: usize = 32_768; // 256 KiB per chunk
+
+    const pushU32 = struct {
+        fn go(alloc: Allocator, list: *std.ArrayList(CopyTask), base_off: *usize, slice: []const u32) Allocator.Error!void {
+            var i: usize = 0;
+            while (i < slice.len) {
+                const end = @min(i + chunk_u32, slice.len);
+                try list.append(alloc, .{ .u32_chunk = .{ .dst_off = base_off.*, .src = slice[i..end] } });
+                base_off.* += (end - i) * 4;
+                i = end;
+            }
+        }
+    }.go;
+
+    const pushU64 = struct {
+        fn go(alloc: Allocator, list: *std.ArrayList(CopyTask), base_off: *usize, slice: []const u64) Allocator.Error!void {
+            var i: usize = 0;
+            while (i < slice.len) {
+                const end = @min(i + chunk_u64, slice.len);
+                try list.append(alloc, .{ .u64_chunk = .{ .dst_off = base_off.*, .src = slice[i..end] } });
+                base_off.* += (end - i) * 8;
+                i = end;
+            }
+        }
+    }.go;
+
+    try pushU32(allocator, &tasks, &pos, db.uf.parents.items);
+    try pushU32(allocator, &tasks, &pos, db.uf.displaced.items);
+
+    for (db.tables.items) |*tbl| {
+        const merge_tag = try encodeMergePolicy(tbl.spec.merge);
+        writeIntAt(out, &pos, u32, @intCast(tbl.spec.name.len));
+        @memcpy(out[pos .. pos + tbl.spec.name.len], tbl.spec.name);
+        pos += tbl.spec.name.len;
+        writeIntAt(out, &pos, u8, tbl.spec.arity);
+        writeIntAt(out, &pos, u8, tbl.spec.n_keys);
+        writeIntAt(out, &pos, u16, tbl.spec.eq_sort_mask);
+        writeIntAt(out, &pos, u8, merge_tag);
+        @memset(out[pos .. pos + 3], 0);
+        pos += 3;
+
+        writeIntAt(out, &pos, u32, tbl.num_rows);
+        writeIntAt(out, &pos, u32, tbl.live_rows);
+        writeIntAt(out, &pos, u32, tbl.subsumed_rows);
+        writeIntAt(out, &pos, u32, @intCast(@min(tbl.rebuild_cursor, std.math.maxInt(u32))));
+
+        const alive_words: usize = (tbl.num_rows + 63) >> 6;
+        const sub_words: usize = if (tbl.subsumed_rows > 0) @min(tbl.subsumed_bits.items.len, alive_words) else 0;
+        writeIntAt(out, &pos, u32, @intCast(tbl.epoch_offsets.items.len));
+        writeIntAt(out, &pos, u32, @intCast(alive_words));
+        writeIntAt(out, &pos, u32, @intCast(sub_words));
+
+        try pushU32(allocator, &tasks, &pos, tbl.epoch_offsets.items);
+        if (alive_words > 0) try pushU64(allocator, &tasks, &pos, tbl.alive_bits.items[0..alive_words]);
+        if (sub_words > 0) try pushU64(allocator, &tasks, &pos, tbl.subsumed_bits.items[0..sub_words]);
+        for (0..tbl.spec.arity) |c| {
+            try pushU32(allocator, &tasks, &pos, tbl.cols[c].items[0..tbl.num_rows]);
+        }
+    }
+
+    if (eg_slice.len > 0) {
+        try tasks.append(allocator, .{ .byte_chunk = .{ .dst_off = pos, .src = eg_slice } });
+        pos += eg_slice.len;
+    }
+
+    const payload_end = exact_size - checksum_size;
+    std.debug.assert(pos == payload_end);
+
+    if (pool != null and pool.?.num_workers > 1 and tasks.items.len > 1) {
+        const Ctx = struct {
+            out: []u8,
+            tasks: []const CopyTask,
+            next: std.atomic.Value(usize),
+        };
+        var ctx = Ctx{
+            .out = out,
+            .tasks = tasks.items,
+            .next = std.atomic.Value(usize).init(0),
+        };
+        const worker = struct {
+            fn run(raw: *anyopaque, _: usize, _: usize) void {
+                const c: *Ctx = @ptrCast(@alignCast(raw));
+                while (true) {
+                    const idx = c.next.fetchAdd(1, .monotonic);
+                    if (idx >= c.tasks.len) break;
+                    switch (c.tasks[idx]) {
+                        .u32_chunk => |ch| writeSliceU32At(c.out, ch.dst_off, ch.src),
+                        .u64_chunk => |ch| writeSliceU64At(c.out, ch.dst_off, ch.src),
+                        .byte_chunk => |ch| @memcpy(c.out[ch.dst_off .. ch.dst_off + ch.src.len], ch.src),
+                    }
+                }
+            }
+        }.run;
+        pool.?.dispatch(@ptrCast(&ctx), worker);
+    } else {
+        for (tasks.items) |t| {
+            switch (t) {
+                .u32_chunk => |ch| writeSliceU32At(out, ch.dst_off, ch.src),
+                .u64_chunk => |ch| writeSliceU64At(out, ch.dst_off, ch.src),
+                .byte_chunk => |ch| @memcpy(out[ch.dst_off .. ch.dst_off + ch.src.len], ch.src),
+            }
+        }
+    }
+
+    if (compute_sha256) {
+        var digest: [checksum_size]u8 = undefined;
+        Sha256.hash(out[0..payload_end], &digest, .{});
+        @memcpy(out[payload_end..exact_size], &digest);
+    } else {
+        @memset(out[payload_end..exact_size], 0);
+    }
+    return exact_size;
+}
+
+/// Multi-threaded parallel `EGRPH03` snapshot writer dispatching columnar SoA encoding
+/// across `pool` into pre-computed non-overlapping slices of a single contiguous output
+/// buffer. Produces **100% bit-for-bit identical bytes & SHA-256** to `saveDatabaseSnapshot`
+/// across all thread counts (`1T == 4T == 8T`)!
+pub noinline fn saveDatabaseSnapshotParallel(
+    allocator: Allocator,
+    db: *const rel_mod.Database,
+    pool: ?*ParallelPool,
+) SnapshotError![]u8 {
+    return encodeDatabaseIntoBufferParallel(allocator, db, null, pool);
+}
+
+/// Multi-threaded parallel unified `EGRPH03` (`EGraph` + `Database`) snapshot writer,
+/// bit-for-bit identical to `saveUnifiedSnapshot` across all thread counts!
+pub noinline fn saveUnifiedSnapshotParallel(
+    comptime Language: type,
+    comptime Analysis: type,
+    allocator: Allocator,
+    eg: *const egraph_mod.EGraph(Language, Analysis),
+    db: *const rel_mod.Database,
+    pool: ?*ParallelPool,
+) SnapshotError![]u8 {
+    const eg_bytes = try saveSnapshot(Language, Analysis, allocator, eg);
+    defer allocator.free(eg_bytes);
+    return encodeDatabaseIntoBufferParallel(allocator, db, eg_bytes, pool);
 }
 
 /// Verifies an `EGRPH03` snapshot's magic, version, and trailing SHA-256 digest
