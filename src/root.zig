@@ -97,6 +97,7 @@ pub const ProofStep = explain.ProofStep;
 pub const Explanation = explain.Explanation;
 pub const ExplanationForest = explain.ExplanationForest;
 pub const CompiledProgram = machine.CompiledProgram;
+pub const CompactMatchBuf = machine.CompactMatchBuf;
 
 pub const Id = id.Id;
 pub const UnionFind = id.UnionFind;
@@ -220,4 +221,5 @@ test {
     _ = @import("tests_g16.zig");
     _ = @import("tests_g17.zig");
     _ = @import("tests_g18.zig");
+    _ = @import("tests_g19.zig");
 }

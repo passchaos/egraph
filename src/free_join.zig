@@ -1429,6 +1429,9 @@ pub fn runRulesBatchCompiled(
                                 .max_vars => |vs| @max(bindings[vs[0]], bindings[vs[1]]),
                                 .bit_or_vars => |vs| bindings[vs[0]] | bindings[vs[1]],
                                 .bit_and_vars => |vs| bindings[vs[0]] & bindings[vs[1]],
+                                .interval_join_vars => |vs| rel.intervalJoin(bindings[vs[0]], bindings[vs[1]]),
+                                .interval_meet_vars => |vs| rel.intervalMeet(bindings[vs[0]], bindings[vs[1]]),
+                                .interval_add_vars => |vs| rel.intervalAdd(bindings[vs[0]], bindings[vs[1]]),
                                 .fresh_id => try self.db.makeId(),
                             };
                         }

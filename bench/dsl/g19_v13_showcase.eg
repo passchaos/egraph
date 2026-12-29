@@ -1,0 +1,34 @@
+; G19 v1.3.0 Showcase: Algebraic Semilattice Merges (:merge bit-or, :merge interval-join) + Proof Verification
+(enable-explanations)
+(datatype Expr (Leaf i64) (Add Expr Expr))
+(let a (Leaf 1))
+(let b (Leaf 2))
+(let s1 (Add a b))
+(let s2 (Add b a))
+(union a b)
+(run 1)
+(check (= s1 s2))
+(save-proof s1 s2 "g19_v13.egprf")
+(verify-proof "g19_v13.egprf")
+
+; Reaching-Definitions Bitset Semilattice (:merge bit-or) over a cyclic CFG
+(relation CfgEdge (i64 i64))
+(function Reach (i64) i64 :merge bit-or)
+(CfgEdge 0 1) (CfgEdge 1 2) (CfgEdge 2 1) (CfgEdge 2 3)
+(set (Reach 0) 1)
+(set (Reach 1) 2)
+(set (Reach 2) 4)
+(rule ((Reach u m) (CfgEdge u v)) ((set (Reach v) m)))
+(run 16)
+(check (Reach 0 1))
+(check (Reach 1 7))
+(check (Reach 2 7))
+(check (Reach 3 7))
+
+; Interval Join Semilattice (:merge interval-join)
+(function Bounds (i64) i64 :merge interval-join)
+; packInterval(1, 3) = (1<<16)|3 = 65539 ; packInterval(10, 20) = (10<<16)|20 = 655380
+; intervalJoin([1,3], [10,20]) = [1, 20] = (1<<16)|20 = 65556
+(set (Bounds 0) 65539)
+(set (Bounds 0) 655380)
+(check (Bounds 0 65556))

@@ -538,3 +538,62 @@ git diff --check
 "$ZIG" build bench -Doptimize=ReleaseFast
 "$ZIG" build bench-vs -Doptimize=ReleaseFast
 ```
+
+---
+
+## G19 (`v1.3.0`): Low-RSS Multi-Core Saturation, Algebraic Semilattice `DRed`, and C99 Relational `FreeJoin` ABI
+
+G19 bumps `egraph` to `v1.3.0` (zero external dependencies, 100% consumer API compatible, `src/proof_verifier.zig` unchanged at **234 lines < 250**) with three major upgrades:
+
+1. **Low-RSS Arena-Reusing Multi-Core Saturation (`src/machine.zig`, `src/egraph.zig`, `src/runner.zig`):**
+   - Replaces heap-heavy per-match `Match`/`Subst` allocation (`96 B/match`) on compiled E-Machine rules with flat `CompactMatchBuf` streams (`[root_id, var_0, ...]`, `8–16 B/match`), read-only monotone no-op elision during parallel search, bounded worker-arena reuse (`256 KiB/worker` cap released before `rebuildWithPool`), and bounded rebuild scratch compaction.
+   - Cuts 8-thread 588k-node Peak RSS from G18's `173.5–175.4 MiB` down to **`107.04–107.73 MiB`** — **28% below single-threaded Rust `egg 0.11.0` (`148.96 MiB`)** — while simultaneously accelerating wall time to **`317.9–341.2 ms`** (`1.58×–1.77×` vs Rust `egg`, `1T == 4T == 8T` exact).
+2. **Algebraic Semilattice Merges in Relational `Database` & Compact `DRed` (`src/relational.zig`, `src/relational_dred.zig`, `src/cli_dsl.zig`):**
+   - Adds native zero-box 32-bit packed `[i16, i16]` interval helpers (`packInterval`, `intervalMeet`, `intervalJoin`, `intervalAdd`), `MergePolicy.{interval_meet, interval_join, custom}` (`is_semilattice`), and `ActionTerm.{interval_join_vars, interval_meet_vars, interval_add_vars}` in both `Database` and CLI (`:merge bit-or`, `:merge interval-join`, `:merge interval-meet`).
+   - Upgrades compact `DRedMaintenance` with order-theoretic semilattice group folding (`FLAG_SYNTH` in the existing 28-byte `Tuple` header — zero extra bytes!) that preserves monotone upgrades on cycles and wipes cyclic self-supporting ghosts completely on retraction.
+3. **Zero-Dependency C99 Relational `FreeJoin` + Lattice ABI (`include/egraph.h`, `src/c_abi.zig`, `bench/c99_g19.c`):**
+   - Exposes `egraph_rel_*` (`egraph_rel_new`, `egraph_rel_add_table` with custom C merge callback, `egraph_rel_insert`, `egraph_rel_lookup`, `egraph_rel_delete_key`, `egraph_rel_subsume_key`, `egraph_rel_union`, `egraph_rel_rebuild`, `egraph_rel_query_free_join`, `egraph_rel_run_rules`, and inline `egraph_pack_interval`), verified under strict `cc -std=c99 -O2 -Wall -Wextra -Werror` (`C99_G19_REL_FREEJOIN_OK`).
+
+### 1. Paired Head-to-Head Results: G19a Low-RSS Multi-Core Saturation vs Rust `egg 0.11.0`
+
+Three paired Linux `wait4` trials comparing Zig G19a (`bench/g18.zig --parallel-only`, `1T == 4T == 8T` bit-exact) vs unmodified Rust `egg 0.11.0` (`73975c9819efb4af2f3c6c1b44fa53f8c5742574`, `bench/egg_g18_scale.rs`) at 100% identical final e-node and e-class counts:
+
+| Workload (3 paired trials) | **Zig `egraph v1.3.0` ReleaseFast** | Unmodified Rust `egg 0.11.0` (1T) | Speedup & RSS Delta |
+| --- | ---: | ---: | --- |
+| **G19a. Scale 72k→104k Sat (`104,002` nodes, `32,002` cls)** | **45.07–49.20 ms (1T)** · **33.95–35.93 ms (4T)** · **31.08–34.14 ms (8T)** | 90.371–96.876 ms | **2.84×–3.03× faster (8T)** (`1T==4T==8T`) |
+| **G19a. Deep 12-Rule 36k→588k Sat (`588,030` nodes, `180,025` cls)** | **454.24–460.22 ms (1T)** · **334.23–352.81 ms (4T)** · **317.93–341.17 ms (8T)** | 533.677–590.091 ms | **1.58×–1.77× faster (8T)** (`1T==4T==8T`) |
+| **G19a. Harness Peak RSS (`wait4 ru_maxrss`, 1T+4T+8T)** | **107.04–107.73 MiB** (`109,604–110,312 KiB`) | **148.96 MiB** (`152,532–152,536 KiB`) | **28% LOWER Peak RSS than Rust `egg`!** |
+
+### 2. Paired Head-to-Head Results: G19b Semilattice Dataflow & `DRed` vs Rust `egglog 3.0.0` + G19c C99 ABI
+
+Three paired Linux `wait4` trials comparing Zig G19b/c (`bench/g19.zig`) vs unmodified Rust `egglog 3.0.0` (`04249aea16fe81575301e8e8efa48d879d757d1d`, `bench/egglog_g19_lattice.rs`, parse/setup excluded) with verified bit-exact row counts (`2,000`) and value checksums (`Reach = 383,500`, `Cost = 83,000`):
+
+| Workload (3 paired trials) | **Zig `egraph v1.3.0` ReleaseFast** | Unmodified Rust `egglog 3.0.0` | Speedup & Notes |
+| --- | ---: | ---: | --- |
+| **G19b. CFG Bitset Dataflow (`:merge bit_or`, 2k blks)** | **1.402–1.411 ms** sat · **116.9–126.7 µs** `DRed` back-edge ret | **3.806–3.829 ms** sat (exact `sum=383,500`) | **2.70×–2.73× sat** · **30.1×–32.8× `DRed`** |
+| **G19b. Cost Lattice Fixpoint (`:merge min`, 2k nodes)** | **0.666–0.692 ms** sat · **14.3–14.7 µs** `DRed` shortcut ret | **0.905–0.930 ms** sat (exact `sum=83,000`) | **1.31×–1.40× sat** · **61.6×–64.0× `DRed`** |
+| **G19b. Interval Range Lattice (`:merge interval_join`, 1k)** | **0.392–0.423 ms** sat · **7.0–7.1 µs** `DRed` ret | N/A (unboxed 32-bit packed `[i16, i16]`) | Native semilattice + cyclic ghost-free `DRed` |
+| **G19c. C99 `egraph_rel_query_free_join` (5-way 70k→64)** | **0.066–0.067 ms** (via `libegraph.so`) | Rust `egglog` 5-way: **15.50–15.98 ms** | **~235× faster** directly over C99 ABI |
+| **G19b/c Child Peak RSS (`wait4 ru_maxrss`)** | **10.50 MiB** (`10,752 KiB`) | **10.86–10.95 MiB** (`11,120–11,212 KiB`) | Lower RSS including 70k C99 DB + `DRed` |
+
+### 3. Final G19 (`v1.3.0`) Validation & Reproducible Commands
+
+- **Debug & ReleaseSafe full suite:** **151/151 passed**, 0 leaks, exhaustive `checkAllAllocationFailures` OOM across `CompactMatchBuf`, cyclic semilattice `DRed`, and C99 `egraph_rel_*`.
+- **Standalone `ProofVerifier` size:** **234 lines** (`< 250` lines, zero `EGraph`/`AcEGraph`/`SlottedEGraph`/`UnionFind` imports).
+- **ReleaseSafe build:** **8/8 steps** (`zig-out/bin/egraph` v1.3.0, `libegraph.a`, `libegraph.so`, `include/egraph.h`).
+- **Strict C99 dynamic link:** `cc -std=c99 -O2 -Wall -Wextra -Werror` passes `bench/c99_g14.c`, `bench/c99_g15.c`, `bench/c99_g17.c`, `bench/c99_g18.c`, and `bench/c99_g19.c` (`C99_G19_REL_FREEJOIN_OK`).
+- **CLI v1.3.0 checks:** `--version` (`1.3.0`), **9/9** `bench/dsl/*.eg` scripts (incl. `g19_v13_showcase.eg`), `--format json` positive & negative error JSON.
+
+```bash
+cd /home/passchaos/project-z/egraph
+ZIG=/nav_env/tmp/opencode/zig-aarch64-linux-0.16.0/zig
+wc -l src/proof_verifier.zig
+"$ZIG" fmt --check src/ bench/ build.zig build.zig.zon
+rustfmt --check bench/*.rs
+git diff --check
+"$ZIG" build test --summary all
+"$ZIG" build test -Doptimize=ReleaseSafe --summary all
+"$ZIG" build -Doptimize=ReleaseSafe --summary all
+"$ZIG" build bench -Doptimize=ReleaseFast
+"$ZIG" build bench-vs -Doptimize=ReleaseFast
+```

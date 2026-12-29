@@ -1693,7 +1693,17 @@ pub fn EGraph(comptime Language: type, comptime Analysis: type) type {
                         }
                     }
                 }
-                self.dirty_classes.clearRetainingCapacity();
+                if (self.dirty_classes.capacity > 32768) {
+                    self.dirty_classes.clearAndFree(self.allocator);
+                } else {
+                    self.dirty_classes.clearRetainingCapacity();
+                }
+            }
+            if (self.scratch_worklist.capacity > 32768) {
+                self.scratch_worklist.clearAndFree(self.allocator);
+            }
+            if (self.scratch_repaired.capacity > 32768) {
+                self.scratch_repaired.clearAndFree(self.allocator);
             }
 
             self.clean = true;

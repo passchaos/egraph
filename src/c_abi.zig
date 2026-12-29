@@ -25,6 +25,7 @@ const schedule_mod = @import("schedule.zig");
 const slotted_mod = @import("slotted.zig");
 const ac_mod = @import("ac.zig");
 const proof_verifier_mod = @import("proof_verifier.zig");
+const rel_mod = @import("relational.zig");
 const optimal_mod = @import("optimal_extract.zig");
 const stream_mod = @import("stream_extract.zig");
 const parallel_mod = @import("parallel.zig");
@@ -1510,5 +1511,513 @@ pub export fn egraph_verify_proof_cert(
         else => EGRAPH_ERR_INVALID_PROOF,
     };
     if (out_report) |r| r.* = rep;
+    return EGRAPH_OK;
+}
+
+// ============================================================================
+// G19: Zero-Dependency C99 Relational Database, Adaptive FreeJoin & Lattice ABI
+// ============================================================================
+
+pub const EGRAPH_REL_MERGE_OVERWRITE: u8 = 0;
+pub const EGRAPH_REL_MERGE_KEEP_OLD: u8 = 1;
+pub const EGRAPH_REL_MERGE_MIN: u8 = 2;
+pub const EGRAPH_REL_MERGE_MAX: u8 = 3;
+pub const EGRAPH_REL_MERGE_SUM_SAT: u8 = 4;
+pub const EGRAPH_REL_MERGE_BIT_OR: u8 = 5;
+pub const EGRAPH_REL_MERGE_BIT_AND: u8 = 6;
+pub const EGRAPH_REL_MERGE_UNION_VAL: u8 = 7;
+pub const EGRAPH_REL_MERGE_INTERVAL_MEET: u8 = 8;
+pub const EGRAPH_REL_MERGE_INTERVAL_JOIN: u8 = 9;
+pub const EGRAPH_REL_MERGE_CUSTOM: u8 = 10;
+
+pub const EGraphRelMergeFn = ?*const fn (user_ctx: ?*anyopaque, old_val: u32, new_val: u32) callconv(.c) u32;
+pub const EGraphRelRowCallback = ?*const fn (user_ctx: ?*anyopaque, bindings: [*]const u32, num_vars: usize) callconv(.c) void;
+
+pub const EGraphRelTerm = extern struct {
+    is_const: u8 = 0,
+    var_idx: u8 = 0,
+    _pad: u16 = 0,
+    const_val: u32 = 0,
+};
+
+pub const EGraphRelAtom = extern struct {
+    table_id: u32 = 0,
+    num_terms: u32 = 0,
+    terms: ?[*]const EGraphRelTerm = null,
+};
+
+pub const EGraphRelFilter = extern struct {
+    op: u8 = 0,
+    lhs_var: u8 = 0,
+    rhs_var: u8 = 0,
+    _pad: u8 = 0,
+};
+
+pub const EGraphRelActionTerm = extern struct {
+    kind: u8 = 0,
+    v0: u8 = 0,
+    v1: u8 = 0,
+    _pad: u8 = 0,
+    const_val: u32 = 0,
+};
+
+pub const EGraphRelRule = extern struct {
+    num_atoms: u32 = 0,
+    atoms: ?[*]const EGraphRelAtom = null,
+    num_filters: u32 = 0,
+    filters: ?[*]const EGraphRelFilter = null,
+    num_not_in: u32 = 0,
+    not_in: ?[*]const EGraphRelAtom = null,
+    target_table: u32 = 0,
+    num_args: u32 = 0,
+    args: ?[*]const EGraphRelActionTerm = null,
+};
+
+const CustomMergeBox = struct {
+    func: *const fn (user_ctx: ?*anyopaque, old_val: u32, new_val: u32) callconv(.c) u32,
+    user_ctx: ?*anyopaque,
+
+    fn trampoline(raw: ?*anyopaque, old_v: rel_mod.Value, new_v: rel_mod.Value, _: *rel_mod.RelUnionFind) rel_mod.Value {
+        const box: *const @This() = @ptrCast(@alignCast(raw.?));
+        return box.func(box.user_ctx, old_v, new_v);
+    }
+};
+
+pub const EGraphRelDb = struct {
+    allocator: Allocator,
+    db: rel_mod.Database,
+    owned_names: std.ArrayList([]u8) = .empty,
+    custom_boxes: std.ArrayList(*CustomMergeBox) = .empty,
+};
+
+pub fn createRelDb(allocator: Allocator) Allocator.Error!*EGraphRelDb {
+    const h = try allocator.create(EGraphRelDb);
+    h.* = .{
+        .allocator = allocator,
+        .db = rel_mod.Database.init(allocator),
+    };
+    return h;
+}
+
+pub fn destroyRelDb(h: *EGraphRelDb) void {
+    const alloc = h.allocator;
+    h.db.deinit();
+    for (h.owned_names.items) |nm| alloc.free(nm);
+    h.owned_names.deinit(alloc);
+    for (h.custom_boxes.items) |bx| alloc.destroy(bx);
+    h.custom_boxes.deinit(alloc);
+    alloc.destroy(h);
+}
+
+pub fn relAddTableWithAllocator(
+    h: *EGraphRelDb,
+    name: []const u8,
+    arity: u8,
+    n_keys: u8,
+    eq_sort_mask: u16,
+    merge_policy: u8,
+    custom_merge: EGraphRelMergeFn,
+    custom_ctx: ?*anyopaque,
+) !u32 {
+    if (arity == 0 or arity > rel_mod.max_arity or n_keys == 0 or n_keys > arity) return error.InvalidArgs;
+    const alloc = h.allocator;
+    const name_copy = try alloc.dupe(u8, name);
+    errdefer alloc.free(name_copy);
+
+    var owned_box: ?*CustomMergeBox = null;
+    errdefer if (owned_box) |bx| alloc.destroy(bx);
+
+    const policy: rel_mod.MergePolicy = switch (merge_policy) {
+        EGRAPH_REL_MERGE_OVERWRITE => .overwrite,
+        EGRAPH_REL_MERGE_KEEP_OLD => .keep_old,
+        EGRAPH_REL_MERGE_MIN => .min,
+        EGRAPH_REL_MERGE_MAX => .max,
+        EGRAPH_REL_MERGE_SUM_SAT => .sum_sat,
+        EGRAPH_REL_MERGE_BIT_OR => .bit_or,
+        EGRAPH_REL_MERGE_BIT_AND => .bit_and,
+        EGRAPH_REL_MERGE_UNION_VAL => .union_val,
+        EGRAPH_REL_MERGE_INTERVAL_MEET => .interval_meet,
+        EGRAPH_REL_MERGE_INTERVAL_JOIN => .interval_join,
+        EGRAPH_REL_MERGE_CUSTOM => blk: {
+            const cfn = custom_merge orelse return error.InvalidArgs;
+            const bx = try alloc.create(CustomMergeBox);
+            bx.* = .{ .func = cfn, .user_ctx = custom_ctx };
+            owned_box = bx;
+            break :blk .{ .custom = .{ .ctx = bx, .func = CustomMergeBox.trampoline, .is_semilattice = true } };
+        },
+        else => return error.InvalidArgs,
+    };
+
+    try h.owned_names.ensureUnusedCapacity(alloc, 1);
+    if (owned_box != null) try h.custom_boxes.ensureUnusedCapacity(alloc, 1);
+    const tid = try h.db.addTable(.{
+        .name = name_copy,
+        .arity = arity,
+        .n_keys = n_keys,
+        .eq_sort_mask = eq_sort_mask,
+        .merge = policy,
+    });
+    h.owned_names.appendAssumeCapacity(name_copy);
+    if (owned_box) |bx| h.custom_boxes.appendAssumeCapacity(bx);
+    return @intFromEnum(tid);
+}
+
+fn decodeRelAtoms(
+    db: *const rel_mod.Database,
+    arena: Allocator,
+    c_atoms: []const EGraphRelAtom,
+) ![]rel_mod.Atom {
+    const out = try arena.alloc(rel_mod.Atom, c_atoms.len);
+    for (c_atoms, 0..) |ca, i| {
+        if (ca.table_id >= db.tables.items.len) return error.InvalidArgs;
+        const rel_tbl = db.getTable(@enumFromInt(ca.table_id));
+        if (ca.num_terms != rel_tbl.spec.arity or (ca.num_terms > 0 and ca.terms == null)) return error.InvalidArgs;
+        const terms = try arena.alloc(rel_mod.QueryTerm, ca.num_terms);
+        const raw_terms = ca.terms.?[0..ca.num_terms];
+        for (raw_terms, 0..) |rt, ti| {
+            if (rt.is_const != 0) {
+                terms[ti] = .{ .constant = rt.const_val };
+            } else {
+                if (rt.var_idx >= rel_mod.max_vars) return error.InvalidArgs;
+                terms[ti] = .{ .variable = rt.var_idx };
+            }
+        }
+        out[i] = .{ .table = @enumFromInt(ca.table_id), .terms = terms };
+    }
+    return out;
+}
+
+fn decodeRelNegAtoms(
+    db: *const rel_mod.Database,
+    arena: Allocator,
+    c_atoms: []const EGraphRelAtom,
+) ![]rel_mod.NegatedAtom {
+    const out = try arena.alloc(rel_mod.NegatedAtom, c_atoms.len);
+    for (c_atoms, 0..) |ca, i| {
+        if (ca.table_id >= db.tables.items.len) return error.InvalidArgs;
+        const rel_tbl = db.getTable(@enumFromInt(ca.table_id));
+        if (ca.num_terms != rel_tbl.spec.arity or (ca.num_terms > 0 and ca.terms == null)) return error.InvalidArgs;
+        const terms = try arena.alloc(rel_mod.QueryTerm, ca.num_terms);
+        for (ca.terms.?[0..ca.num_terms], 0..) |rt, ti| {
+            if (rt.is_const != 0) {
+                terms[ti] = .{ .constant = rt.const_val };
+            } else {
+                if (rt.var_idx >= rel_mod.max_vars) return error.InvalidArgs;
+                terms[ti] = .{ .variable = rt.var_idx };
+            }
+        }
+        out[i] = .{ .table = @enumFromInt(ca.table_id), .terms = terms };
+    }
+    return out;
+}
+
+fn decodeRelFilters(arena: Allocator, c_filters: []const EGraphRelFilter) ![]rel_mod.Filter {
+    const out = try arena.alloc(rel_mod.Filter, c_filters.len);
+    for (c_filters, 0..) |cf, i| {
+        if (cf.lhs_var >= rel_mod.max_vars or cf.rhs_var >= rel_mod.max_vars) return error.InvalidArgs;
+        const op: rel_mod.FilterOp = switch (cf.op) {
+            0 => .eq,
+            1 => .neq,
+            2 => .lt,
+            3 => .le,
+            else => return error.InvalidArgs,
+        };
+        out[i] = .{ .op = op, .lhs_var = cf.lhs_var, .rhs_var = cf.rhs_var };
+    }
+    return out;
+}
+
+pub fn relQueryFreeJoinWithAllocator(
+    h: *EGraphRelDb,
+    atoms: []const EGraphRelAtom,
+    filters: []const EGraphRelFilter,
+    not_in: []const EGraphRelAtom,
+    callback: EGraphRelRowCallback,
+    user_ctx: ?*anyopaque,
+) !usize {
+    if (atoms.len == 0) return error.InvalidArgs;
+    var arena = std.heap.ArenaAllocator.init(h.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const z_atoms = try decodeRelAtoms(&h.db, aa, atoms);
+    const z_filters = try decodeRelFilters(aa, filters);
+    const z_not_in = try decodeRelNegAtoms(&h.db, aa, not_in);
+
+    const Ctx = struct {
+        cb: EGraphRelRowCallback,
+        u: ?*anyopaque,
+        count: usize = 0,
+        fn on(self: *@This(), bindings: []const rel_mod.Value) Allocator.Error!void {
+            self.count += 1;
+            if (self.cb) |f| f(self.u, bindings.ptr, bindings.len);
+        }
+    };
+    var ctx = Ctx{ .cb = callback, .u = user_ctx };
+    try h.db.queryFreeJoin(.{ .atoms = z_atoms, .filters = z_filters, .not_in = z_not_in }, &ctx, Ctx.on);
+    return ctx.count;
+}
+
+pub fn relRunRulesWithAllocator(
+    h: *EGraphRelDb,
+    c_rules: []const EGraphRelRule,
+    max_iters: usize,
+) !struct { saturated: bool, iterations: usize } {
+    var arena = std.heap.ArenaAllocator.init(h.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const z_rules = try aa.alloc(rel_mod.RelationalRule, c_rules.len);
+    for (c_rules, 0..) |cr, ri| {
+        if (cr.num_atoms == 0 or cr.atoms == null) return error.InvalidArgs;
+        if (cr.num_filters > 0 and cr.filters == null) return error.InvalidArgs;
+        if (cr.num_not_in > 0 and cr.not_in == null) return error.InvalidArgs;
+        if (cr.target_table >= h.db.tables.items.len) return error.InvalidArgs;
+        const target = h.db.getTable(@enumFromInt(cr.target_table));
+        if (cr.num_args != target.spec.arity or (cr.num_args > 0 and cr.args == null)) return error.InvalidArgs;
+
+        const z_atoms = try decodeRelAtoms(&h.db, aa, cr.atoms.?[0..cr.num_atoms]);
+        const z_filters = if (cr.num_filters > 0) try decodeRelFilters(aa, cr.filters.?[0..cr.num_filters]) else &[_]rel_mod.Filter{};
+        const z_not_in = if (cr.num_not_in > 0) try decodeRelNegAtoms(&h.db, aa, cr.not_in.?[0..cr.num_not_in]) else &[_]rel_mod.NegatedAtom{};
+
+        const z_args = try aa.alloc(rel_mod.ActionTerm, cr.num_args);
+        for (cr.args.?[0..cr.num_args], 0..) |ca, ai| {
+            z_args[ai] = switch (ca.kind) {
+                0 => blk: {
+                    if (ca.v0 >= rel_mod.max_vars) return error.InvalidArgs;
+                    break :blk .{ .variable = ca.v0 };
+                },
+                1 => .{ .constant = ca.const_val },
+                2 => blk: {
+                    if (ca.v0 >= rel_mod.max_vars or ca.v1 >= rel_mod.max_vars) return error.InvalidArgs;
+                    break :blk .{ .add_vars = .{ ca.v0, ca.v1 } };
+                },
+                3 => blk: {
+                    if (ca.v0 >= rel_mod.max_vars) return error.InvalidArgs;
+                    break :blk .{ .add_var_const = .{ .variable = ca.v0, .delta = ca.const_val } };
+                },
+                4 => blk: {
+                    if (ca.v0 >= rel_mod.max_vars or ca.v1 >= rel_mod.max_vars) return error.InvalidArgs;
+                    break :blk .{ .min_vars = .{ ca.v0, ca.v1 } };
+                },
+                5 => blk: {
+                    if (ca.v0 >= rel_mod.max_vars or ca.v1 >= rel_mod.max_vars) return error.InvalidArgs;
+                    break :blk .{ .max_vars = .{ ca.v0, ca.v1 } };
+                },
+                6 => blk: {
+                    if (ca.v0 >= rel_mod.max_vars or ca.v1 >= rel_mod.max_vars) return error.InvalidArgs;
+                    break :blk .{ .bit_or_vars = .{ ca.v0, ca.v1 } };
+                },
+                7 => blk: {
+                    if (ca.v0 >= rel_mod.max_vars or ca.v1 >= rel_mod.max_vars) return error.InvalidArgs;
+                    break :blk .{ .bit_and_vars = .{ ca.v0, ca.v1 } };
+                },
+                8 => blk: {
+                    if (ca.v0 >= rel_mod.max_vars or ca.v1 >= rel_mod.max_vars) return error.InvalidArgs;
+                    break :blk .{ .interval_join_vars = .{ ca.v0, ca.v1 } };
+                },
+                9 => blk: {
+                    if (ca.v0 >= rel_mod.max_vars or ca.v1 >= rel_mod.max_vars) return error.InvalidArgs;
+                    break :blk .{ .interval_meet_vars = .{ ca.v0, ca.v1 } };
+                },
+                10 => blk: {
+                    if (ca.v0 >= rel_mod.max_vars or ca.v1 >= rel_mod.max_vars) return error.InvalidArgs;
+                    break :blk .{ .interval_add_vars = .{ ca.v0, ca.v1 } };
+                },
+                else => return error.InvalidArgs,
+            };
+        }
+        const acts = try aa.alloc(rel_mod.RuleAction, 1);
+        acts[0] = .{ .insert = .{ .table = @enumFromInt(cr.target_table), .args = z_args } };
+        z_rules[ri] = .{
+            .name = "c_rule",
+            .query = .{ .atoms = z_atoms, .filters = z_filters, .not_in = z_not_in },
+            .actions = acts,
+        };
+    }
+
+    const rep = try h.db.runRules(z_rules, max_iters);
+    return .{ .saturated = rep.saturated, .iterations = rep.iterations };
+}
+
+pub export fn egraph_rel_new() callconv(.c) ?*EGraphRelDb {
+    return createRelDb(defaultAllocator()) catch null;
+}
+
+pub export fn egraph_rel_free(db: ?*EGraphRelDb) callconv(.c) void {
+    const h = db orelse return;
+    destroyRelDb(h);
+}
+
+pub export fn egraph_rel_add_table(
+    db: ?*EGraphRelDb,
+    name: ?[*:0]const u8,
+    arity: u8,
+    n_keys: u8,
+    eq_sort_mask: u16,
+    merge_policy: u8,
+    custom_merge: EGraphRelMergeFn,
+    custom_ctx: ?*anyopaque,
+    out_table_id: ?*u32,
+) callconv(.c) c_int {
+    const h = db orelse return EGRAPH_ERR_INVALID_ARGS;
+    const nm = if (name) |s| std.mem.span(s) else return EGRAPH_ERR_INVALID_ARGS;
+    const tid = relAddTableWithAllocator(h, nm, arity, n_keys, eq_sort_mask, merge_policy, custom_merge, custom_ctx) catch |err| return switch (err) {
+        error.InvalidArgs => EGRAPH_ERR_INVALID_ARGS,
+        error.OutOfMemory => EGRAPH_ERR_OUT_OF_MEMORY,
+    };
+    if (out_table_id) |o| o.* = tid;
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_rel_insert(
+    db: ?*EGraphRelDb,
+    table_id: u32,
+    row: ?[*]const u32,
+    arity: usize,
+    out_changed: ?*c_int,
+) callconv(.c) c_int {
+    const h = db orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (table_id >= h.db.tables.items.len or row == null) return EGRAPH_ERR_INVALID_ARGS;
+    if (arity != h.db.getTable(@enumFromInt(table_id)).spec.arity) return EGRAPH_ERR_INVALID_ARGS;
+    const changed = h.db.insert(@enumFromInt(table_id), row.?[0..arity]) catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    if (out_changed) |o| o.* = if (changed) 1 else 0;
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_rel_lookup(
+    db: ?*const EGraphRelDb,
+    table_id: u32,
+    keys: ?[*]const u32,
+    n_keys: usize,
+    out_row: ?[*]u32,
+    arity: usize,
+    out_found: ?*c_int,
+) callconv(.c) c_int {
+    const h = db orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (table_id >= h.db.tables.items.len or keys == null) return EGRAPH_ERR_INVALID_ARGS;
+    const tbl = h.db.getTable(@enumFromInt(table_id));
+    if (n_keys != tbl.spec.n_keys) return EGRAPH_ERR_INVALID_ARGS;
+    if (out_row != null and arity < tbl.spec.arity) return EGRAPH_ERR_INVALID_ARGS;
+    if (h.db.lookup(@enumFromInt(table_id), keys.?[0..n_keys])) |rid| {
+        if (out_row) |dst| tbl.getRow(rid, dst[0..tbl.spec.arity]);
+        if (out_found) |f| f.* = 1;
+    } else {
+        if (out_found) |f| f.* = 0;
+    }
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_rel_delete_key(
+    db: ?*EGraphRelDb,
+    table_id: u32,
+    keys: ?[*]const u32,
+    n_keys: usize,
+    out_deleted: ?*c_int,
+) callconv(.c) c_int {
+    const h = db orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (table_id >= h.db.tables.items.len or keys == null) return EGRAPH_ERR_INVALID_ARGS;
+    if (n_keys != h.db.getTable(@enumFromInt(table_id)).spec.n_keys) return EGRAPH_ERR_INVALID_ARGS;
+    const del = h.db.deleteKey(@enumFromInt(table_id), keys.?[0..n_keys]);
+    if (out_deleted) |o| o.* = if (del) 1 else 0;
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_rel_subsume_key(
+    db: ?*EGraphRelDb,
+    table_id: u32,
+    keys: ?[*]const u32,
+    n_keys: usize,
+    out_subsumed: ?*c_int,
+) callconv(.c) c_int {
+    const h = db orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (table_id >= h.db.tables.items.len or keys == null) return EGRAPH_ERR_INVALID_ARGS;
+    if (n_keys != h.db.getTable(@enumFromInt(table_id)).spec.n_keys) return EGRAPH_ERR_INVALID_ARGS;
+    const sub = h.db.subsumeKey(@enumFromInt(table_id), keys.?[0..n_keys]) catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    if (out_subsumed) |o| o.* = if (sub) 1 else 0;
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_rel_row_count(db: ?*const EGraphRelDb, table_id: u32) callconv(.c) usize {
+    const h = db orelse return 0;
+    if (table_id >= h.db.tables.items.len) return 0;
+    return h.db.getTable(@enumFromInt(table_id)).activeRowCount();
+}
+
+pub export fn egraph_rel_make_id(db: ?*EGraphRelDb) callconv(.c) u32 {
+    const h = db orelse return EGRAPH_INVALID_ID;
+    return h.db.makeId() catch EGRAPH_INVALID_ID;
+}
+
+pub export fn egraph_rel_union(db: ?*EGraphRelDb, a: u32, b: u32, out_merged: ?*c_int) callconv(.c) c_int {
+    const h = db orelse return EGRAPH_ERR_INVALID_ARGS;
+    const m = h.db.union_(a, b) catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    if (out_merged) |o| o.* = if (m) 1 else 0;
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_rel_find(db: ?*const EGraphRelDb, id: u32) callconv(.c) u32 {
+    const h = db orelse return EGRAPH_INVALID_ID;
+    return h.db.find(id);
+}
+
+pub export fn egraph_rel_rebuild(db: ?*EGraphRelDb, out_changed: ?*c_int) callconv(.c) c_int {
+    const h = db orelse return EGRAPH_ERR_INVALID_ARGS;
+    const ch = h.db.rebuild() catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    if (out_changed) |o| o.* = if (ch) 1 else 0;
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_rel_query_free_join(
+    db: ?*EGraphRelDb,
+    atoms: ?[*]const EGraphRelAtom,
+    num_atoms: usize,
+    filters: ?[*]const EGraphRelFilter,
+    num_filters: usize,
+    not_in: ?[*]const EGraphRelAtom,
+    num_not_in: usize,
+    callback: EGraphRelRowCallback,
+    user_ctx: ?*anyopaque,
+    out_match_count: ?*usize,
+) callconv(.c) c_int {
+    const h = db orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (atoms == null or num_atoms == 0) return EGRAPH_ERR_INVALID_ARGS;
+    if (num_filters > 0 and filters == null) return EGRAPH_ERR_INVALID_ARGS;
+    if (num_not_in > 0 and not_in == null) return EGRAPH_ERR_INVALID_ARGS;
+    const cnt = relQueryFreeJoinWithAllocator(
+        h,
+        atoms.?[0..num_atoms],
+        if (num_filters > 0) filters.?[0..num_filters] else &.{},
+        if (num_not_in > 0) not_in.?[0..num_not_in] else &.{},
+        callback,
+        user_ctx,
+    ) catch |err| return switch (err) {
+        error.InvalidArgs => EGRAPH_ERR_INVALID_ARGS,
+        error.OutOfMemory => EGRAPH_ERR_OUT_OF_MEMORY,
+    };
+    if (out_match_count) |o| o.* = cnt;
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_rel_run_rules(
+    db: ?*EGraphRelDb,
+    rules: ?[*]const EGraphRelRule,
+    num_rules: usize,
+    max_iters: usize,
+    out_saturated: ?*c_int,
+    out_iters: ?*usize,
+) callconv(.c) c_int {
+    const h = db orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (num_rules > 0 and rules == null) return EGRAPH_ERR_INVALID_ARGS;
+    const rep = relRunRulesWithAllocator(
+        h,
+        if (num_rules > 0) rules.?[0..num_rules] else &.{},
+        max_iters,
+    ) catch |err| return switch (err) {
+        error.InvalidArgs => EGRAPH_ERR_INVALID_ARGS,
+        error.OutOfMemory => EGRAPH_ERR_OUT_OF_MEMORY,
+    };
+    if (out_saturated) |s| s.* = if (rep.saturated) 1 else 0;
+    if (out_iters) |it| it.* = rep.iterations;
     return EGRAPH_OK;
 }

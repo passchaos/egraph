@@ -363,6 +363,153 @@ int egraph_verify_proof_cert(
     size_t len,
     EGraphProofVerifyReport *out_report);
 
+/* Relational Database, Adaptive FreeJoin & Semilattice C99 ABI (G19) */
+typedef struct EGraphRelDb EGraphRelDb;
+
+#define EGRAPH_REL_MERGE_OVERWRITE 0u
+#define EGRAPH_REL_MERGE_KEEP_OLD 1u
+#define EGRAPH_REL_MERGE_MIN 2u
+#define EGRAPH_REL_MERGE_MAX 3u
+#define EGRAPH_REL_MERGE_SUM_SAT 4u
+#define EGRAPH_REL_MERGE_BIT_OR 5u
+#define EGRAPH_REL_MERGE_BIT_AND 6u
+#define EGRAPH_REL_MERGE_UNION_VAL 7u
+#define EGRAPH_REL_MERGE_INTERVAL_MEET 8u
+#define EGRAPH_REL_MERGE_INTERVAL_JOIN 9u
+#define EGRAPH_REL_MERGE_CUSTOM 10u
+
+#define EGRAPH_REL_FILTER_EQ 0u
+#define EGRAPH_REL_FILTER_NEQ 1u
+#define EGRAPH_REL_FILTER_LT 2u
+#define EGRAPH_REL_FILTER_LE 3u
+
+#define EGRAPH_REL_ATERM_VAR 0u
+#define EGRAPH_REL_ATERM_CONST 1u
+#define EGRAPH_REL_ATERM_ADD_VARS 2u
+#define EGRAPH_REL_ATERM_ADD_VAR_CONST 3u
+#define EGRAPH_REL_ATERM_MIN_VARS 4u
+#define EGRAPH_REL_ATERM_MAX_VARS 5u
+#define EGRAPH_REL_ATERM_BIT_OR_VARS 6u
+#define EGRAPH_REL_ATERM_BIT_AND_VARS 7u
+#define EGRAPH_REL_ATERM_INTERVAL_JOIN_VARS 8u
+#define EGRAPH_REL_ATERM_INTERVAL_MEET_VARS 9u
+#define EGRAPH_REL_ATERM_INTERVAL_ADD_VARS 10u
+
+typedef uint32_t (*EGraphRelMergeFn)(void *user_ctx, uint32_t old_val, uint32_t new_val);
+typedef void (*EGraphRelRowCallback)(void *user_ctx, const uint32_t *bindings, size_t num_vars);
+
+typedef struct EGraphRelTerm {
+    uint8_t is_const;
+    uint8_t var_idx;
+    uint16_t _pad;
+    uint32_t const_val;
+} EGraphRelTerm;
+
+typedef struct EGraphRelAtom {
+    uint32_t table_id;
+    uint32_t num_terms;
+    const EGraphRelTerm *terms;
+} EGraphRelAtom;
+
+typedef struct EGraphRelFilter {
+    uint8_t op;
+    uint8_t lhs_var;
+    uint8_t rhs_var;
+    uint8_t _pad;
+} EGraphRelFilter;
+
+typedef struct EGraphRelActionTerm {
+    uint8_t kind;
+    uint8_t v0;
+    uint8_t v1;
+    uint8_t _pad;
+    uint32_t const_val;
+} EGraphRelActionTerm;
+
+typedef struct EGraphRelRule {
+    uint32_t num_atoms;
+    const EGraphRelAtom *atoms;
+    uint32_t num_filters;
+    const EGraphRelFilter *filters;
+    uint32_t num_not_in;
+    const EGraphRelAtom *not_in;
+    uint32_t target_table;
+    uint32_t num_args;
+    const EGraphRelActionTerm *args;
+} EGraphRelRule;
+
+static inline uint32_t egraph_pack_interval(int16_t lo, int16_t hi) {
+    return (((uint32_t)(uint16_t)lo) << 16) | (uint32_t)(uint16_t)hi;
+}
+static inline int16_t egraph_unpack_interval_lo(uint32_t v) {
+    return (int16_t)(uint16_t)(v >> 16);
+}
+static inline int16_t egraph_unpack_interval_hi(uint32_t v) {
+    return (int16_t)(uint16_t)(v & 0xFFFFu);
+}
+
+EGraphRelDb *egraph_rel_new(void);
+void egraph_rel_free(EGraphRelDb *db);
+int egraph_rel_add_table(
+    EGraphRelDb *db,
+    const char *name,
+    uint8_t arity,
+    uint8_t n_keys,
+    uint16_t eq_sort_mask,
+    uint8_t merge_policy,
+    EGraphRelMergeFn custom_merge,
+    void *custom_ctx,
+    uint32_t *out_table_id);
+int egraph_rel_insert(
+    EGraphRelDb *db,
+    uint32_t table_id,
+    const uint32_t *row,
+    size_t arity,
+    int *out_changed);
+int egraph_rel_lookup(
+    const EGraphRelDb *db,
+    uint32_t table_id,
+    const uint32_t *keys,
+    size_t n_keys,
+    uint32_t *out_row,
+    size_t arity,
+    int *out_found);
+int egraph_rel_delete_key(
+    EGraphRelDb *db,
+    uint32_t table_id,
+    const uint32_t *keys,
+    size_t n_keys,
+    int *out_deleted);
+int egraph_rel_subsume_key(
+    EGraphRelDb *db,
+    uint32_t table_id,
+    const uint32_t *keys,
+    size_t n_keys,
+    int *out_subsumed);
+size_t egraph_rel_row_count(const EGraphRelDb *db, uint32_t table_id);
+uint32_t egraph_rel_make_id(EGraphRelDb *db);
+int egraph_rel_union(EGraphRelDb *db, uint32_t a, uint32_t b, int *out_merged);
+uint32_t egraph_rel_find(const EGraphRelDb *db, uint32_t id);
+int egraph_rel_rebuild(EGraphRelDb *db, int *out_changed);
+int egraph_rel_query_free_join(
+    EGraphRelDb *db,
+    const EGraphRelAtom *atoms,
+    size_t num_atoms,
+    const EGraphRelFilter *filters,
+    size_t num_filters,
+    const EGraphRelAtom *not_in,
+    size_t num_not_in,
+    EGraphRelRowCallback callback,
+    void *user_ctx,
+    size_t *out_match_count);
+int egraph_rel_run_rules(
+    EGraphRelDb *db,
+    const EGraphRelRule *rules,
+    size_t num_rules,
+    size_t max_iters,
+    int *out_saturated,
+    size_t *out_iters);
+
 /* Standalone S-Expression DSL Evaluator (returns 0 on success, non-zero on error) */
 int egraph_dsl_eval(
     const char *src,

@@ -1,6 +1,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const id_mod = @import("id.zig");
+const lang_mod = @import("language.zig");
 const egraph_mod = @import("egraph.zig");
 const pattern_mod = @import("pattern.zig");
 const machine_mod = @import("machine.zig");
@@ -210,14 +211,17 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
                 for (rule_states) |*rs| rs.last_complete_epoch = delta_ep;
             }
 
+            const CompactMatchBuf = machine_mod.CompactMatchBuf;
             const RuleBatch = struct {
                 rule_idx: usize,
                 matches: std.ArrayList(Match) = .empty,
+                compact: CompactMatchBuf = .{},
                 hit_limit: bool = false,
 
                 fn deinit(b: *@This(), gpa: Allocator) void {
                     for (b.matches.items) |*m| m.deinit(gpa);
                     b.matches.deinit(gpa);
+                    b.compact.deinit(gpa);
                 }
             };
 
@@ -267,6 +271,7 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
                 classes: ?[]const Id,
                 limit: ?usize,
                 matches: std.ArrayList(Match) = .empty,
+                compact: CompactMatchBuf = .{},
                 err: ?Allocator.Error = null,
             };
             var search_tasks: std.ArrayList(SearchTask) = .empty;
@@ -354,8 +359,7 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
                 if (pool != null and pool.?.num_workers > 1 and rules.len > 0) {
                     used_parallel_search = true;
                     const p = pool.?;
-                    // Reset thread-local arenas retaining capacity (0 frees, 0 mallocs after warmup!).
-                    for (worker_arenas) |*wa| _ = wa.reset(.retain_capacity);
+                    // Worker arenas were already bounded-reset after the previous apply phase.
                     search_tasks.clearRetainingCapacity();
                     delta_pool.clearRetainingCapacity();
                     task_delta_spans.clearRetainingCapacity();
@@ -505,7 +509,12 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
                                     if (tid >= sc.tasks.len) break;
                                     const task = &sc.tasks[tid];
                                     if (sc.compiled[task.rule_idx]) |*prog| {
-                                        prog.runOnClasses(local_alloc, sc.eg, task.classes.?, &task.matches, task.limit) catch |e| {
+                                        const rule = &sc.rules[task.rule_idx];
+                                        const opt_rhs: ?pattern_mod.Pattern(Language) = if (sc.eg.explanations == null and rule.condition == null) switch (rule.applier) {
+                                            .pattern => |rp| rp,
+                                            .custom => null,
+                                        } else null;
+                                        prog.runOnClassesCompact(local_alloc, sc.eg, task.classes.?, &task.compact, task.limit, opt_rhs) catch |e| {
                                             task.err = e;
                                         };
                                     } else {
@@ -542,7 +551,7 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
                         const r_idx = sp.rule_idx;
                         var rule_match_total: usize = 0;
                         for (search_tasks.items[sp.task_start..sp.task_end]) |*t| {
-                            rule_match_total += t.matches.items.len;
+                            rule_match_total += if (compiled[r_idx] != null) t.compact.raw_matches else t.matches.items.len;
                         }
 
                         var truncated = false;
@@ -586,22 +595,27 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
                         var batch = &batches[batch_count];
                         for (batch.matches.items) |*m| m.deinit(allocator);
                         batch.matches.clearRetainingCapacity();
+                        batch.compact.clearRetainingCapacity();
                         batch.rule_idx = r_idx;
                         batch.hit_limit = false;
 
                         if (compiled[r_idx]) |*prog| {
+                            const opt_rhs: ?pattern_mod.Pattern(Language) = if (egraph.explanations == null and rule.condition == null) switch (rule.applier) {
+                                .pattern => |rp| rp,
+                                .custom => null,
+                            } else null;
+                            const op_slice: []const Id = if (prog.root_op_tag) |tag|
+                                egraph.classesForOp(tag) orelse egraph.classIds()
+                            else
+                                egraph.classIds();
                             if (self.config.semi_naive and rule_states[r_idx].last_complete_epoch != null) {
                                 const last_ep = rule_states[r_idx].last_complete_epoch.?;
                                 const raw_mod = egraph.modifiedSinceEpoch(last_ep);
                                 if (raw_mod.len > 0) {
-                                    const op_slice: []const Id = if (prog.root_op_tag) |tag|
-                                        egraph.classesForOp(tag) orelse egraph.classIds()
-                                    else
-                                        egraph.classIds();
                                     const hops: u16 = if (rule.condition != null) prog.total_depth else prog.non_var_depth;
 
                                     if (op_slice.len <= 32) {
-                                        try prog.runOnClasses(allocator, egraph, op_slice, &batch.matches, search_limit);
+                                        try prog.runOnClassesCompact(allocator, egraph, op_slice, &batch.compact, search_limit, opt_rhs);
                                     } else if (hops == 0 and rule.condition == null and prog.root_op_tag != null) {
                                         const use_op_delta = try egraph.delta_nodes.collectDeltaClassesForOp(
                                             allocator,
@@ -615,10 +629,10 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
                                         );
                                         if (use_op_delta) {
                                             if (delta_candidates.items.len > 0) {
-                                                try prog.runOnClasses(allocator, egraph, delta_candidates.items, &batch.matches, search_limit);
+                                                try prog.runOnClassesCompact(allocator, egraph, delta_candidates.items, &batch.compact, search_limit, opt_rhs);
                                             }
                                         } else {
-                                            try prog.runOnClasses(allocator, egraph, op_slice, &batch.matches, search_limit);
+                                            try prog.runOnClassesCompact(allocator, egraph, op_slice, &batch.compact, search_limit, opt_rhs);
                                         }
                                     } else {
                                         const fallback_threshold = op_slice.len / 2;
@@ -637,25 +651,26 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
                                         );
 
                                         if (use_delta) {
-                                            try prog.runOnClasses(allocator, egraph, delta_candidates.items, &batch.matches, search_limit);
+                                            try prog.runOnClassesCompact(allocator, egraph, delta_candidates.items, &batch.compact, search_limit, opt_rhs);
                                         } else {
-                                            try prog.runOnClasses(allocator, egraph, op_slice, &batch.matches, search_limit);
+                                            try prog.runOnClassesCompact(allocator, egraph, op_slice, &batch.compact, search_limit, opt_rhs);
                                         }
                                     }
                                 }
                             } else {
-                                try prog.runAll(allocator, egraph, &batch.matches, search_limit);
+                                try prog.runOnClassesCompact(allocator, egraph, op_slice, &batch.compact, search_limit, opt_rhs);
                             }
                         } else {
                             try rule.search(allocator, egraph, &batch.matches, search_limit);
                         }
 
+                        const raw_found = if (compiled[r_idx] != null) batch.compact.raw_matches else batch.matches.items.len;
                         var truncated = false;
                         switch (self.config.scheduler) {
                             .simple => {},
                             .backoff => |cfg| {
                                 const lim = rule_states[r_idx].effectiveMatchLimit(cfg);
-                                if (batch.matches.items.len > lim) {
+                                if (raw_found > lim) {
                                     batch.hit_limit = true;
                                     truncated = true;
                                     const ban_len = rule_states[r_idx].nextBanLength(cfg);
@@ -663,6 +678,7 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
                                     rule_states[r_idx].times_banned +|= 1;
                                     for (batch.matches.items) |*m| m.deinit(allocator);
                                     batch.matches.clearRetainingCapacity();
+                                    batch.compact.clearRetainingCapacity();
                                 }
                             },
                         }
@@ -673,45 +689,145 @@ pub fn Runner(comptime Language: type, comptime Analysis: type) type {
                             rule_states[r_idx].last_complete_epoch = null;
                         }
 
-                        iter_matches += batch.matches.items.len;
+                        iter_matches += if (truncated) 0 else raw_found;
                         batch_count += 1;
                     }
                 }
 
-                // Phase 2: Deterministic single-threaded canonical Apply (zero copy on parallel path!).
+                // Phase 2: Deterministic single-threaded canonical Apply from compact match streams!
                 var iter_merges: usize = 0;
                 var hit_node_limit = false;
+                const CompactApply = struct {
+                    fn applyBuf(
+                        alloc: Allocator,
+                        eg: *EG,
+                        rule: *const RW,
+                        prog: *const Program,
+                        buf: *const CompactMatchBuf,
+                        node_limit: usize,
+                        merges_out: *usize,
+                        hit_limit_out: *bool,
+                    ) Allocator.Error!void {
+                        const stride: usize = buf.stride;
+                        if (stride == 0 or buf.ids.items.len == 0) return;
+                        const vregs = prog.var_regs;
+                        const fast_pat = (rule.condition == null and eg.explanations == null and vregs.len <= 16 and rule.applier == .pattern);
+
+                        if (fast_pat) {
+                            const rhs = rule.applier.pattern;
+                            var var_to_pos: [16]u8 = [_]u8{255} ** 16;
+                            var all_inline = (rhs.nodes.len <= 32);
+                            for (vregs, 0..) |vr, vi| {
+                                if (vr.variable.index() < 16) {
+                                    var_to_pos[vr.variable.index()] = @intCast(vi);
+                                } else {
+                                    all_inline = false;
+                                }
+                            }
+                            if (all_inline) {
+                                var off: usize = 0;
+                                while (off + stride <= buf.ids.items.len) : (off += stride) {
+                                    if (eg.nodeCount() >= node_limit) {
+                                        hit_limit_out.* = true;
+                                        return;
+                                    }
+                                    const row = buf.ids.items[off .. off + stride];
+                                    const root = eg.findMut(row[0]);
+                                    if (rhs.nodes.len == 1 and rhs.nodes[0] == .variable) {
+                                        const pos = var_to_pos[rhs.nodes[0].variable.index()];
+                                        const rhs_id = eg.findMut(row[1 + pos]);
+                                        if (try eg.union_(root, rhs_id)) merges_out.* += 1;
+                                        continue;
+                                    }
+                                    var ids: [32]Id = undefined;
+                                    for (rhs.nodes, 0..) |pnode, ni| {
+                                        switch (pnode) {
+                                            .variable => |v| {
+                                                ids[ni] = eg.findMut(row[1 + var_to_pos[v.index()]]);
+                                            },
+                                            .enode => |raw| {
+                                                if (comptime !lang_mod.hasCustomDeinit(Language)) {
+                                                    var copy = raw;
+                                                    for (copy.childrenMut()) |*c| c.* = ids[c.index()];
+                                                    ids[ni] = try eg.add(copy);
+                                                } else {
+                                                    var copy = try lang_mod.cloneNode(Language, raw, eg.allocator);
+                                                    defer lang_mod.deinitNode(Language, &copy, eg.allocator);
+                                                    for (copy.childrenMut()) |*c| c.* = ids[c.index()];
+                                                    ids[ni] = try eg.add(copy);
+                                                }
+                                            },
+                                        }
+                                    }
+                                    const rhs_id = ids[rhs.nodes.len - 1];
+                                    if (try eg.union_(root, rhs_id)) merges_out.* += 1;
+                                }
+                                return;
+                            }
+                        }
+
+                        var off: usize = 0;
+                        while (off + stride <= buf.ids.items.len) : (off += stride) {
+                            if (eg.nodeCount() >= node_limit) {
+                                hit_limit_out.* = true;
+                                return;
+                            }
+                            const row = buf.ids.items[off .. off + stride];
+                            var m = Match{ .root_id = row[0], .subst = .{} };
+                            defer m.deinit(alloc);
+                            for (vregs, 0..) |vr, vi| {
+                                try m.subst.put(alloc, vr.variable, row[1 + vi]);
+                            }
+                            if (try rule.applyMatch(eg, &m)) merges_out.* += 1;
+                        }
+                    }
+                };
+
                 if (used_parallel_search) {
                     for (par_spans[0..batch_count]) |sp| {
                         if (sp.skipped) continue;
                         const rule = &rules[sp.rule_idx];
                         for (search_tasks.items[sp.task_start..sp.task_end]) |*t| {
-                            for (t.matches.items) |*m| {
-                                if (egraph.nodeCount() >= self.config.node_limit) {
-                                    hit_node_limit = true;
-                                    break;
-                                }
-                                if (try rule.applyMatch(egraph, m)) {
-                                    iter_merges += 1;
+                            if (compiled[sp.rule_idx]) |*prog| {
+                                try CompactApply.applyBuf(allocator, egraph, rule, prog, &t.compact, self.config.node_limit, &iter_merges, &hit_node_limit);
+                            } else {
+                                for (t.matches.items) |*m| {
+                                    if (egraph.nodeCount() >= self.config.node_limit) {
+                                        hit_node_limit = true;
+                                        break;
+                                    }
+                                    if (try rule.applyMatch(egraph, m)) iter_merges += 1;
                                 }
                             }
                             if (hit_node_limit) break;
                         }
                         if (hit_node_limit) break;
                     }
+                    // Release excess search match memory BEFORE rebuild allocates parallel canonicalization scratch!
+                    for (worker_arenas) |*wa| _ = wa.reset(.{ .retain_with_limit = 256 * 1024 });
+                    search_tasks.clearRetainingCapacity();
                 } else {
                     for (batches[0..batch_count]) |*batch| {
                         const rule = &rules[batch.rule_idx];
-                        for (batch.matches.items) |*m| {
-                            if (egraph.nodeCount() >= self.config.node_limit) {
-                                hit_node_limit = true;
-                                break;
-                            }
-                            if (try rule.applyMatch(egraph, m)) {
-                                iter_merges += 1;
+                        if (compiled[batch.rule_idx]) |*prog| {
+                            try CompactApply.applyBuf(allocator, egraph, rule, prog, &batch.compact, self.config.node_limit, &iter_merges, &hit_node_limit);
+                        } else {
+                            for (batch.matches.items) |*m| {
+                                if (egraph.nodeCount() >= self.config.node_limit) {
+                                    hit_node_limit = true;
+                                    break;
+                                }
+                                if (try rule.applyMatch(egraph, m)) iter_merges += 1;
                             }
                         }
                         if (hit_node_limit) break;
+                    }
+                    for (batches[0..batch_count]) |*batch| {
+                        if (batch.compact.ids.capacity > 16384) {
+                            batch.compact.clearAndFree(allocator);
+                        } else {
+                            batch.compact.clearRetainingCapacity();
+                        }
                     }
                 }
 

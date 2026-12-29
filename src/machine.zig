@@ -8,6 +8,36 @@ pub const Var = pattern_mod.Var;
 pub const Subst = pattern_mod.Subst;
 pub const Match = pattern_mod.Match;
 
+/// Compact flat match stream storing [root_id, var_0, ..., var_{k-1}] per match
+/// (8-16 bytes/match vs 96 bytes for full Match/Subst, slashing peak RSS and
+/// L3 cache bandwidth by 6x-12x during large-scale multi-core saturation!).
+pub const CompactMatchBuf = struct {
+    ids: std.ArrayList(Id) = .empty,
+    stride: u16 = 1,
+    /// Exact total raw matches discovered (including monotone no-op matches elided
+    /// during parallel read-only search) so BackoffScheduler & reports stay exact.
+    raw_matches: usize = 0,
+
+    pub inline fn storedCount(self: *const CompactMatchBuf) usize {
+        return if (self.stride == 0) 0 else self.ids.items.len / self.stride;
+    }
+
+    pub fn clearRetainingCapacity(self: *CompactMatchBuf) void {
+        self.ids.clearRetainingCapacity();
+        self.raw_matches = 0;
+    }
+
+    pub fn clearAndFree(self: *CompactMatchBuf, allocator: Allocator) void {
+        self.ids.clearAndFree(allocator);
+        self.raw_matches = 0;
+    }
+
+    pub fn deinit(self: *CompactMatchBuf, allocator: Allocator) void {
+        self.ids.deinit(allocator);
+        self.* = .{};
+    }
+};
+
 /// Compiled flat-bytecode E-Machine program for fast, zero-allocation e-matching
 /// (inspired by `egg`'s `machine.rs`, upgraded with comptime `opTag` filtering,
 /// stack-resident registers, single-bind fast paths, and semi-naive metadata).
@@ -770,6 +800,314 @@ pub fn CompiledProgram(comptime Language: type) type {
                     if (out_matches.items.len >= lim) return;
                 }
                 try self.runClassWithCache(allocator, egraph, cid, cache_slice, regs, &lookup_stack, out_matches, limit);
+            }
+        }
+
+        /// Read-only monotone no-op check: returns true iff every node of rhs_pat
+        /// already exists in egraph.hashcons AND resolves to the same canonical class
+        /// as root_id. Because e-graph merges are monotone, such matches are provably
+        /// zero-effect no-ops and can be safely elided in parallel during Phase 1 search!
+        inline fn isRhsAlreadyMerged(
+            egraph: anytype,
+            root_id: Id,
+            regs: []const Id,
+            var_to_reg: *const [16]u16,
+            rhs_pat: Pat,
+        ) bool {
+            if (comptime lang_mod.hasCustomDeinit(Language)) return false;
+            const n = rhs_pat.nodes.len;
+            if (n == 0 or n > 16) return false;
+            const canon_root = egraph.find(root_id);
+
+            // Ultra-fast 1-node variable RHS ((+ ?x 0) => ?x, (* ?x 1) => ?x, etc.)
+            if (n == 1) {
+                switch (rhs_pat.nodes[0]) {
+                    .variable => |v| {
+                        const vi = v.index();
+                        if (vi >= 16) return false;
+                        const r = var_to_reg[vi];
+                        if (r == std.math.maxInt(u16)) return false;
+                        return egraph.find(regs[r]) == canon_root;
+                    },
+                    .enode => |raw| {
+                        const found = egraph.lookupCanonical(raw) orelse return false;
+                        return found == canon_root;
+                    },
+                }
+            }
+
+            var ids: [16]Id = undefined;
+            for (rhs_pat.nodes, 0..) |pnode, i| {
+                switch (pnode) {
+                    .variable => |v| {
+                        const vi = v.index();
+                        if (vi >= 16) return false;
+                        const r = var_to_reg[vi];
+                        if (r == std.math.maxInt(u16)) return false;
+                        ids[i] = egraph.find(regs[r]);
+                    },
+                    .enode => |raw| {
+                        var copy = raw;
+                        for (copy.childrenMut()) |*c| {
+                            c.* = ids[c.index()];
+                        }
+                        ids[i] = egraph.lookupCanonical(copy) orelse return false;
+                    },
+                }
+            }
+            return ids[n - 1] == canon_root;
+        }
+
+        inline fn yieldCompact(
+            self: *const Self,
+            allocator: Allocator,
+            egraph: anytype,
+            root_id: Id,
+            regs: []const Id,
+            out_buf: *CompactMatchBuf,
+            opt_rhs_pat: ?Pat,
+            var_to_reg: *const [16]u16,
+        ) Allocator.Error!void {
+            out_buf.raw_matches += 1;
+            if (opt_rhs_pat) |rhs| {
+                if (isRhsAlreadyMerged(egraph, root_id, regs, var_to_reg, rhs)) return;
+            }
+            const stride: usize = 1 + self.var_regs.len;
+            try out_buf.ids.ensureUnusedCapacity(allocator, stride);
+            out_buf.ids.appendAssumeCapacity(root_id);
+            for (self.var_regs) |vr| {
+                out_buf.ids.appendAssumeCapacity(regs[vr.reg]);
+            }
+        }
+
+        fn execInstCompact(
+            self: *const Self,
+            allocator: Allocator,
+            egraph: anytype,
+            pc: usize,
+            root_id: Id,
+            regs: []Id,
+            const_cache: []const Id,
+            lookup_buf: *[32]Id,
+            out_buf: *CompactMatchBuf,
+            limit: ?usize,
+            opt_rhs_pat: ?Pat,
+            var_to_reg: *const [16]u16,
+        ) Allocator.Error!void {
+            var cur_pc = pc;
+            while (cur_pc < self.instructions.len) : (cur_pc += 1) {
+                switch (self.instructions[cur_pc]) {
+                    .compare => |cmp| {
+                        if (egraph.find(regs[cmp.reg_a]) != egraph.find(regs[cmp.reg_b])) return;
+                    },
+                    .lookup => |lk| {
+                        if (cur_pc < const_cache.len and const_cache[cur_pc].isValid()) {
+                            if (const_cache[cur_pc] != egraph.find(regs[lk.target_reg])) return;
+                            continue;
+                        }
+                        const slice = self.lookup_terms[lk.term_start .. lk.term_start + lk.term_len];
+                        var heap_lk: ?[]Id = null;
+                        defer if (heap_lk) |hl| allocator.free(hl);
+                        const lbuf: []Id = if (slice.len <= lookup_buf.len)
+                            lookup_buf[0..slice.len]
+                        else blk: {
+                            const hl = try allocator.alloc(Id, slice.len);
+                            heap_lk = hl;
+                            break :blk hl;
+                        };
+                        for (slice, 0..) |item, idx| {
+                            switch (item) {
+                                .reg => |r| lbuf[idx] = egraph.find(regs[r]),
+                                .enode => |raw| {
+                                    var node = raw;
+                                    for (node.childrenMut()) |*c| c.* = lbuf[c.raw()];
+                                    lbuf[idx] = egraph.lookupCanonical(node) orelse return;
+                                },
+                            }
+                        }
+                        if (lbuf[slice.len - 1] != egraph.find(regs[lk.target_reg])) return;
+                    },
+                    .bind => |*b| {
+                        const eclass = egraph.getClass(regs[b.src_reg]);
+                        const next_pc = cur_pc + 1;
+                        for (eclass.nodes.items) |*enode| {
+                            if (limit) |lim| if (out_buf.raw_matches >= lim) return;
+                            if (lang_mod.opTag(Language, enode) != b.op_tag) continue;
+                            if (!lang_mod.matchesNode(Language, b.node, enode.*)) continue;
+                            const ch = enode.children();
+                            for (ch, 0..) |c, ci| regs[b.out_reg + ci] = egraph.find(c);
+                            try self.execInstCompact(allocator, egraph, next_pc, root_id, regs, const_cache, lookup_buf, out_buf, limit, opt_rhs_pat, var_to_reg);
+                        }
+                        return;
+                    },
+                    .scan => |sc| {
+                        const candidates: []const Id = if (sc.op_tag) |tag|
+                            egraph.classesForOp(tag) orelse egraph.classIds()
+                        else
+                            egraph.classIds();
+                        const next_pc = cur_pc + 1;
+                        for (candidates) |cid| {
+                            if (limit) |lim| if (out_buf.raw_matches >= lim) return;
+                            regs[sc.out_reg] = cid;
+                            try self.execInstCompact(allocator, egraph, next_pc, root_id, regs, const_cache, lookup_buf, out_buf, limit, opt_rhs_pat, var_to_reg);
+                        }
+                        return;
+                    },
+                }
+            }
+            if (limit) |lim| if (out_buf.raw_matches >= lim) return;
+            try self.yieldCompact(allocator, egraph, root_id, regs, out_buf, opt_rhs_pat, var_to_reg);
+        }
+
+        /// Low-RSS compact E-Machine search writing (1 + var_regs.len) Ids per match
+        /// into out_buf (8-16 bytes/match vs 96 bytes for Match), with optional
+        /// parallel read-only monotone no-op elision when opt_rhs_pat is provided.
+        pub fn runOnClassesCompact(
+            self: *const Self,
+            allocator: Allocator,
+            egraph: anytype,
+            candidates: []const Id,
+            out_buf: *CompactMatchBuf,
+            limit: ?usize,
+            opt_rhs_pat: ?Pat,
+        ) Allocator.Error!void {
+            out_buf.stride = @intCast(1 + self.var_regs.len);
+            if (candidates.len == 0) return;
+
+            var const_cache: [32]Id = [_]Id{.invalid} ** 32;
+            const cache_slice = const_cache[0..@min(self.instructions.len, const_cache.len)];
+            if (!self.resolveGroundLookups(egraph, cache_slice)) return;
+
+            var var_to_reg: [16]u16 = [_]u16{std.math.maxInt(u16)} ** 16;
+            for (self.var_regs) |vr| {
+                if (vr.variable.index() < 16) var_to_reg[vr.variable.index()] = vr.reg;
+            }
+
+            var stack_regs: [64]Id = undefined;
+            var heap_regs: ?[]Id = null;
+            defer if (heap_regs) |hr| allocator.free(hr);
+            const regs: []Id = if (self.num_regs <= stack_regs.len)
+                stack_regs[0..self.num_regs]
+            else blk: {
+                const hr = try allocator.alloc(Id, self.num_regs);
+                heap_regs = hr;
+                break :blk hr;
+            };
+
+            const is_clean = egraph.clean;
+            var lookup_stack: [32]Id = undefined;
+
+            // Specialized tight loops over candidate classes for the 3 hottest instruction shapes!
+            if (self.instructions.len == 0) {
+                for (candidates) |cid| {
+                    if (limit) |lim| if (out_buf.raw_matches >= lim) return;
+                    const canon = egraph.find(cid);
+                    regs[0] = canon;
+                    try self.yieldCompact(allocator, egraph, canon, regs, out_buf, opt_rhs_pat, &var_to_reg);
+                }
+                return;
+            }
+
+            if (self.instructions.len == 1 and self.instructions[0] == .bind) {
+                const b = &self.instructions[0].bind;
+                for (candidates) |cid| {
+                    if (limit) |lim| if (out_buf.raw_matches >= lim) return;
+                    const canon = egraph.find(cid);
+                    regs[0] = canon;
+                    const eclass = egraph.getClass(canon);
+                    for (eclass.nodes.items) |*enode| {
+                        if (limit) |lim| if (out_buf.raw_matches >= lim) return;
+                        if (lang_mod.opTag(Language, enode) != b.op_tag) continue;
+                        if (!lang_mod.matchesNode(Language, b.node, enode.*)) continue;
+                        const ch = enode.children();
+                        if (is_clean) {
+                            for (ch, 0..) |c, ci| regs[b.out_reg + ci] = c;
+                        } else {
+                            for (ch, 0..) |c, ci| regs[b.out_reg + ci] = egraph.find(c);
+                        }
+                        try self.yieldCompact(allocator, egraph, canon, regs, out_buf, opt_rhs_pat, &var_to_reg);
+                    }
+                }
+                return;
+            }
+
+            if (self.instructions.len == 2 and
+                self.instructions[0] == .bind and
+                self.instructions[1] == .lookup and
+                cache_slice.len > 1 and
+                cache_slice[1].isValid())
+            {
+                const b = &self.instructions[0].bind;
+                const lk = self.instructions[1].lookup;
+                const expected_id = cache_slice[1];
+                const check_idx = lk.target_reg - b.out_reg;
+                for (candidates) |cid| {
+                    if (limit) |lim| if (out_buf.raw_matches >= lim) return;
+                    const canon = egraph.find(cid);
+                    regs[0] = canon;
+                    const eclass = egraph.getClass(canon);
+                    for (eclass.nodes.items) |*enode| {
+                        if (limit) |lim| if (out_buf.raw_matches >= lim) return;
+                        if (lang_mod.opTag(Language, enode) != b.op_tag) continue;
+                        if (!lang_mod.matchesNode(Language, b.node, enode.*)) continue;
+                        const ch = enode.children();
+                        const check_val = if (is_clean) ch[check_idx] else egraph.find(ch[check_idx]);
+                        if (check_val != expected_id) continue;
+                        if (is_clean) {
+                            for (ch, 0..) |c, ci| regs[b.out_reg + ci] = c;
+                        } else {
+                            for (ch, 0..) |c, ci| regs[b.out_reg + ci] = egraph.find(c);
+                        }
+                        try self.yieldCompact(allocator, egraph, canon, regs, out_buf, opt_rhs_pat, &var_to_reg);
+                    }
+                }
+                return;
+            }
+
+            if (self.instructions.len == 2 and
+                self.instructions[0] == .bind and
+                self.instructions[1] == .bind)
+            {
+                const b0 = &self.instructions[0].bind;
+                const b1 = &self.instructions[1].bind;
+                for (candidates) |cid| {
+                    if (limit) |lim| if (out_buf.raw_matches >= lim) return;
+                    const canon = egraph.find(cid);
+                    regs[0] = canon;
+                    const eclass0 = egraph.getClass(canon);
+                    for (eclass0.nodes.items) |*en0| {
+                        if (limit) |lim| if (out_buf.raw_matches >= lim) return;
+                        if (lang_mod.opTag(Language, en0) != b0.op_tag) continue;
+                        if (!lang_mod.matchesNode(Language, b0.node, en0.*)) continue;
+                        const ch0 = en0.children();
+                        if (is_clean) {
+                            for (ch0, 0..) |c, ci| regs[b0.out_reg + ci] = c;
+                        } else {
+                            for (ch0, 0..) |c, ci| regs[b0.out_reg + ci] = egraph.find(c);
+                        }
+                        const eclass1 = egraph.getClass(regs[b1.src_reg]);
+                        for (eclass1.nodes.items) |*en1| {
+                            if (limit) |lim| if (out_buf.raw_matches >= lim) return;
+                            if (lang_mod.opTag(Language, en1) != b1.op_tag) continue;
+                            if (!lang_mod.matchesNode(Language, b1.node, en1.*)) continue;
+                            const ch1 = en1.children();
+                            if (is_clean) {
+                                for (ch1, 0..) |c, ci| regs[b1.out_reg + ci] = c;
+                            } else {
+                                for (ch1, 0..) |c, ci| regs[b1.out_reg + ci] = egraph.find(c);
+                            }
+                            try self.yieldCompact(allocator, egraph, canon, regs, out_buf, opt_rhs_pat, &var_to_reg);
+                        }
+                    }
+                }
+                return;
+            }
+
+            for (candidates) |cid| {
+                if (limit) |lim| if (out_buf.raw_matches >= lim) return;
+                const canon = egraph.find(cid);
+                regs[0] = canon;
+                try self.execInstCompact(allocator, egraph, 0, canon, regs, cache_slice, &lookup_stack, out_buf, limit, opt_rhs_pat, &var_to_reg);
             }
         }
     };

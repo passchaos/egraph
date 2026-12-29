@@ -624,8 +624,10 @@ pub const DslSession = struct {
         if (std.mem.eql(u8, name, "min")) return .min;
         if (std.mem.eql(u8, name, "max")) return .max;
         if (std.mem.eql(u8, name, "sum_sat")) return .sum_sat;
-        if (std.mem.eql(u8, name, "bit_or")) return .bit_or;
-        if (std.mem.eql(u8, name, "bit_and")) return .bit_and;
+        if (std.mem.eql(u8, name, "bit_or") or std.mem.eql(u8, name, "bit-or")) return .bit_or;
+        if (std.mem.eql(u8, name, "bit_and") or std.mem.eql(u8, name, "bit-and")) return .bit_and;
+        if (std.mem.eql(u8, name, "interval_meet") or std.mem.eql(u8, name, "interval-meet")) return .interval_meet;
+        if (std.mem.eql(u8, name, "interval_join") or std.mem.eql(u8, name, "interval-join")) return .interval_join;
         if (std.mem.eql(u8, name, "overwrite")) return .overwrite;
         if (std.mem.eql(u8, name, "keep_old")) return .keep_old;
         return error.SyntaxError;

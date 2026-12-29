@@ -291,7 +291,7 @@ pub const Maintenance = struct {
                         .fresh_id => return error.UnsupportedMaintenance,
                         .variable => |v| if (!Check.boundVar(v, &bound)) return error.InvalidRule,
                         .add_var_const => |x| if (!Check.boundVar(x.variable, &bound)) return error.InvalidRule,
-                        .add_vars, .min_vars, .max_vars, .bit_or_vars, .bit_and_vars => |vs| {
+                        .add_vars, .min_vars, .max_vars, .bit_or_vars, .bit_and_vars, .interval_join_vars, .interval_meet_vars, .interval_add_vars => |vs| {
                             if (!Check.boundVar(vs[0], &bound) or !Check.boundVar(vs[1], &bound)) return error.InvalidRule;
                         },
                     }
@@ -311,7 +311,8 @@ pub const Maintenance = struct {
         for (db.tables.items, 0..) |*table, ti| {
             if (table.spec.n_keys < table.spec.arity and !self.aggregate_targets.items[ti]) {
                 switch (table.spec.merge) {
-                    .union_val, .custom => return error.UnsupportedMaintenance,
+                    .union_val => return error.UnsupportedMaintenance,
+                    .custom => |cb| if (!cb.is_semilattice) return error.UnsupportedMaintenance,
                     .sum_sat, .overwrite => if (self.producers.items[ti]) return error.UnsupportedMaintenance,
                     else => {},
                 }

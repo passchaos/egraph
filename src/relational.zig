@@ -115,6 +115,53 @@ pub const RelUnionFind = struct {
     }
 };
 
+/// Packed signed 16-bit closed interval `[lo, hi]` encoded inside a single unboxed `Value` (`u32`).
+/// Any encoding with `lo > hi` represents the empty bottom interval (`interval_empty`).
+pub const PackedInterval = struct {
+    lo: i16,
+    hi: i16,
+};
+
+pub inline fn packInterval(lo: i16, hi: i16) Value {
+    return (@as(Value, @as(u16, @bitCast(lo))) << 16) | @as(Value, @as(u16, @bitCast(hi)));
+}
+
+pub inline fn unpackInterval(v: Value) PackedInterval {
+    return .{
+        .lo = @bitCast(@as(u16, @truncate(v >> 16))),
+        .hi = @bitCast(@as(u16, @truncate(v))),
+    };
+}
+
+pub const interval_empty: Value = packInterval(1, 0);
+
+/// Interval intersection (meet): `[l1, h1] ∩ [l2, h2] = [@max(l1, l2), @min(h1, h2)]`.
+pub inline fn intervalMeet(a: Value, b: Value) Value {
+    const ia = unpackInterval(a);
+    const ib = unpackInterval(b);
+    if (ia.lo > ia.hi or ib.lo > ib.hi) return interval_empty;
+    const lo = @max(ia.lo, ib.lo);
+    const hi = @min(ia.hi, ib.hi);
+    return if (lo > hi) interval_empty else packInterval(lo, hi);
+}
+
+/// Interval hull (join): `[l1, h1] ⊔ [l2, h2] = [@min(l1, l2), @max(h1, h2)]`.
+pub inline fn intervalJoin(a: Value, b: Value) Value {
+    const ia = unpackInterval(a);
+    const ib = unpackInterval(b);
+    if (ia.lo > ia.hi) return b;
+    if (ib.lo > ib.hi) return a;
+    return packInterval(@min(ia.lo, ib.lo), @max(ia.hi, ib.hi));
+}
+
+/// Saturating interval addition: `[l1, h1] + [l2, h2] = [l1 +| l2, h1 +| h2]`.
+pub inline fn intervalAdd(a: Value, b: Value) Value {
+    const ia = unpackInterval(a);
+    const ib = unpackInterval(b);
+    if (ia.lo > ia.hi or ib.lo > ib.hi) return interval_empty;
+    return packInterval(ia.lo +| ib.lo, ia.hi +| ib.hi);
+}
+
 /// Conflict-resolution / lattice merge policy for functional tables (`n_keys < arity`).
 pub const MergePolicy = union(enum) {
     /// Last write overwrites existing value.
@@ -131,14 +178,37 @@ pub const MergePolicy = union(enum) {
     bit_or,
     /// Bitwise-AND monotone bitset meet (`old & new`).
     bit_and,
+    /// Packed i16 interval intersection meet (`[@max(l1, l2), @min(h1, h2)]`).
+    interval_meet,
+    /// Packed i16 interval hull join (`[@min(l1, l2), @max(h1, h2)]`).
+    interval_join,
     /// Congruence closure: unions `old` and `new` in `RelUnionFind` and keeps canonical root.
     union_val,
-    /// Arbitrary user-defined lattice merge function.
+    /// Arbitrary user-defined lattice merge function. Set `is_semilattice = true` for
+    /// associative/commutative/idempotent operators so `DRedMaintenance` can incrementally refold groups.
     custom: struct {
         ctx: ?*anyopaque = null,
         func: *const fn (ctx: ?*anyopaque, old: Value, new: Value, uf: *RelUnionFind) Value,
+        is_semilattice: bool = false,
     },
 };
+
+/// Evaluates any non-UF semilattice merge policy deterministically on two values.
+pub inline fn applySemilatticeMerge(policy: MergePolicy, old_v: Value, new_v: Value, uf: *RelUnionFind) Value {
+    return switch (policy) {
+        .overwrite => new_v,
+        .keep_old => old_v,
+        .min => @min(old_v, new_v),
+        .max => @max(old_v, new_v),
+        .sum_sat => old_v +| new_v,
+        .bit_or => old_v | new_v,
+        .bit_and => old_v & new_v,
+        .interval_meet => intervalMeet(old_v, new_v),
+        .interval_join => intervalJoin(old_v, new_v),
+        .union_val => unreachable,
+        .custom => |cb| cb.func(cb.ctx, old_v, new_v, uf),
+    };
+}
 
 pub const RelationSpec = struct {
     name: []const u8,
@@ -474,18 +544,11 @@ pub const Relation = struct {
                     const old_v = self.cols[c].items[slot];
                     const new_v = row[c];
                     const merged_v: Value = switch (self.spec.merge) {
-                        .overwrite => new_v,
-                        .keep_old => old_v,
-                        .min => @min(old_v, new_v),
-                        .max => @max(old_v, new_v),
-                        .sum_sat => old_v +| new_v,
-                        .bit_or => old_v | new_v,
-                        .bit_and => old_v & new_v,
                         .union_val => blk: {
                             _ = try uf.union_(allocator, old_v, new_v);
                             break :blk uf.findMut(old_v);
                         },
-                        .custom => |cb| cb.func(cb.ctx, old_v, new_v, uf),
+                        else => applySemilatticeMerge(self.spec.merge, old_v, new_v, uf),
                     };
                     new_vals[c] = merged_v;
                     if (merged_v != old_v) any_changed = true;
@@ -1207,6 +1270,12 @@ pub const ActionTerm = union(enum) {
     bit_or_vars: [2]u8,
     /// Bitwise AND of two bound variables (`bindings[v0] & bindings[v1]`).
     bit_and_vars: [2]u8,
+    /// Packed interval hull join (`intervalJoin(bindings[v0], bindings[v1])`).
+    interval_join_vars: [2]u8,
+    /// Packed interval intersection meet (`intervalMeet(bindings[v0], bindings[v1])`).
+    interval_meet_vars: [2]u8,
+    /// Packed interval saturating addition (`intervalAdd(bindings[v0], bindings[v1])`).
+    interval_add_vars: [2]u8,
 };
 
 pub const RuleAction = union(enum) {
@@ -2392,6 +2461,9 @@ pub const Database = struct {
             .max_vars => |pair| @max(bindings[pair[0]], bindings[pair[1]]),
             .bit_or_vars => |pair| bindings[pair[0]] | bindings[pair[1]],
             .bit_and_vars => |pair| bindings[pair[0]] & bindings[pair[1]],
+            .interval_join_vars => |pair| intervalJoin(bindings[pair[0]], bindings[pair[1]]),
+            .interval_meet_vars => |pair| intervalMeet(bindings[pair[0]], bindings[pair[1]]),
+            .interval_add_vars => |pair| intervalAdd(bindings[pair[0]], bindings[pair[1]]),
         };
     }
 

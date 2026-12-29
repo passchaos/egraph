@@ -41,6 +41,7 @@ pub const DRedStats = struct {
 const FLAG_BASE: u8 = 1 << 0;
 const FLAG_AVAILABLE: u8 = 1 << 1;
 const FLAG_ACTIVE: u8 = 1 << 2;
+const FLAG_SYNTH: u8 = 1 << 3;
 
 /// 28-byte compact tuple header; values live in flat `value_pool` and adjacency
 /// edges live in flat `edge_pool` (with `incoming` linked intrusively via `Derivation`).
@@ -70,8 +71,14 @@ const Tuple = struct {
     inline fn setAvailable(self: *Tuple, v: bool) void {
         if (v) self.flags |= FLAG_AVAILABLE else self.flags &= ~FLAG_AVAILABLE;
     }
+    inline fn isSynth(self: Tuple) bool {
+        return (self.flags & FLAG_SYNTH) != 0;
+    }
     inline fn setActiveFlag(self: *Tuple, v: bool) void {
         if (v) self.flags |= FLAG_ACTIVE else self.flags &= ~FLAG_ACTIVE;
+    }
+    inline fn setSynth(self: *Tuple, v: bool) void {
+        if (v) self.flags |= FLAG_SYNTH else self.flags &= ~FLAG_SYNTH;
     }
 };
 
@@ -264,14 +271,17 @@ pub const DRedMaintenance = struct {
             return error.UnsupportedMaintenance;
         }
         var has_functional = false;
-        // Set truth and min/max candidates have unambiguous ground provenance.
-        // Non-idempotent/custom/UF merges require the explicit reference path.
+        // Set truth and algebraic semilattice policies (min/max/bit_or/bit_and/interval_meet/
+        // interval_join/semilattice custom) have exact incremental DRed provenance & group folding.
         for (db.tables.items) |table| {
             if (table.spec.eq_sort_mask != 0) return error.UnsupportedMaintenance;
             if (table.spec.n_keys < table.spec.arity) {
                 if (table.spec.arity != table.spec.n_keys + 1) return error.UnsupportedMaintenance;
                 switch (table.spec.merge) {
-                    .min, .max => has_functional = true,
+                    .min, .max, .bit_or, .bit_and, .interval_meet, .interval_join => has_functional = true,
+                    .custom => |cb| if (cb.is_semilattice) {
+                        has_functional = true;
+                    } else return error.UnsupportedMaintenance,
                     else => return error.UnsupportedMaintenance,
                 }
             }
@@ -624,9 +634,15 @@ pub const DRedMaintenance = struct {
             const tuple = self.tuples.items[premise];
             const table = self.core.db.tables.items[tuple.table];
             const self_lattice = table.spec.n_keys < table.spec.arity and tuple.table == head_table and self.core.rules[d.rule].query.atoms[ai].table.index() == tuple.table;
-            // A recursive lattice derivation can depend on an earlier subsumed
-            // value. Its retained proof remains valid until its raw support dies.
-            if (!(if (self_lattice) tuple.isAvailable() else tuple.isActive())) return false;
+            const is_selective_order = (table.spec.merge == .min or table.spec.merge == .max);
+            // Same-table recursive lattice proofs retain subsumed monotone intermediate
+            // values (either raw available candidates or monotonically subsumed folded
+            // aggregates), while cross-table joins fire strictly on the active winner.
+            const premise_ok = if (self_lattice)
+                (if (is_selective_order) tuple.isAvailable() else (tuple.isActive() or tuple.isAvailable() or tuple.isSynth()))
+            else
+                tuple.isActive();
+            if (!premise_ok) return false;
         }
         const blockers = self.blocker_pool.items[d.blocker_start .. d.blocker_start + d.blocker_len];
         for (blockers) |blocker| if (self.tuples.items[blocker].isActive()) return false;
@@ -649,7 +665,7 @@ pub const DRedMaintenance = struct {
         }
     }
 
-    fn setActive(self: *DRedMaintenance, id: u32, active: bool, stats: *DRedStats) DRedError!void {
+    fn setActive(self: *DRedMaintenance, id: u32, active: bool, keep_self_recursive: bool, stats: *DRedStats) DRedError!void {
         if (self.tuples.items[id].isActive() == active) return;
         const a = self.allocator();
         try self.enqueueRefresh(id);
@@ -663,8 +679,7 @@ pub const DRedMaintenance = struct {
                 const node = self.edge_pool.items[cur];
                 const head = self.derivations.items[node.item].head;
                 cur = node.next;
-                // Same-table recursive min/max proofs retain a subsumed raw value.
-                if (spec.n_keys < spec.arity and self.tuples.items[head].table == t_table) continue;
+                if (keep_self_recursive and spec.n_keys < spec.arity and self.tuples.items[head].table == t_table) continue;
                 try self.deletions.append(a, head);
             }
         }
@@ -688,9 +703,9 @@ pub const DRedMaintenance = struct {
                 table.spec.merge = .overwrite;
                 defer table.spec.merge = policy;
                 _ = try self.core.db.insert(@enumFromInt(t.table), vals);
-                try self.setActive(id, true, stats);
+                try self.setActive(id, true, false, stats);
             } else {
-                try self.setActive(id, false, stats);
+                try self.setActive(id, false, false, stats);
                 _ = self.core.db.deleteKey(@enumFromInt(t.table), vals);
             }
             return;
@@ -703,38 +718,74 @@ pub const DRedMaintenance = struct {
     fn selectGroup(self: *DRedMaintenance, table_idx: u16, keys: []const Value, stats: *DRedStats) DRedError!void {
         const head = self.lookupGroup(table_idx, keys) orelse return;
         const spec = self.core.db.tables.items[table_idx].spec;
+        const is_selective_order = (spec.merge == .min or spec.merge == .max);
         var previous: ?u32 = null;
         var winner: ?u32 = null;
+        var folded_val: Value = 0;
+        var folded_depth: u32 = 0;
+        var has_cand = false;
         var cur = head;
         while (cur != invalid) : (cur = self.group_next.items[cur]) {
             const tuple = self.tuples.items[cur];
             if (tuple.isActive()) previous = cur;
             if (!tuple.isAvailable()) continue;
-            if (winner == null) {
-                winner = cur;
-            } else if (spec.n_keys < spec.arity) {
-                const old = self.value_pool.items[self.tuples.items[winner.?].val_start + spec.n_keys];
-                const value = self.value_pool.items[tuple.val_start + spec.n_keys];
-                const better = switch (spec.merge) {
-                    .min => value < old,
-                    .max => value > old,
-                    else => unreachable,
-                };
-                if (better) winner = cur;
+            const value = self.value_pool.items[tuple.val_start + spec.n_keys];
+            if (is_selective_order) {
+                if (winner == null) {
+                    winner = cur;
+                } else {
+                    const old = self.value_pool.items[self.tuples.items[winner.?].val_start + spec.n_keys];
+                    const better = if (spec.merge == .min) value < old else value > old;
+                    if (better) winner = cur;
+                }
+            } else {
+                if (!has_cand) {
+                    folded_val = value;
+                    folded_depth = tuple.depth;
+                    has_cand = true;
+                    winner = cur;
+                } else {
+                    folded_val = rel.applySemilatticeMerge(spec.merge, folded_val, value, &self.core.db.uf);
+                    if (tuple.depth != invalid) folded_depth = @max(folded_depth, tuple.depth);
+                }
+            }
+        }
+        if (!is_selective_order and has_cand) {
+            const cur_w_val = self.value_pool.items[self.tuples.items[winner.?].val_start + spec.n_keys];
+            if (cur_w_val != folded_val) {
+                var fvals: [max_arity]Value = undefined;
+                @memcpy(fvals[0..spec.n_keys], keys[0..spec.n_keys]);
+                fvals[spec.n_keys] = folded_val;
+                const synth = try self.getTuple(table_idx, fvals[0..spec.arity]);
+                if (!self.tuples.items[synth].isAvailable()) {
+                    self.tuples.items[synth].setSynth(true);
+                    self.tuples.items[synth].depth = folded_depth;
+                }
+                winner = synth;
             }
         }
         if (previous == winner) return;
-        if (previous) |pid| try self.setActive(pid, false, stats);
+        if (previous) |pid| {
+            const monotone_upgrade = blk: {
+                if (is_selective_order) break :blk true;
+                const wid = winner orelse break :blk false;
+                const pv = self.value_pool.items[self.tuples.items[pid].val_start + spec.n_keys];
+                const wv = self.value_pool.items[self.tuples.items[wid].val_start + spec.n_keys];
+                break :blk rel.applySemilatticeMerge(spec.merge, pv, wv, &self.core.db.uf) == wv;
+            };
+            if (!monotone_upgrade) self.tuples.items[pid].setSynth(false);
+            try self.setActive(pid, false, monotone_upgrade, stats);
+        }
         if (winner) |wid| {
             const wt = self.tuples.items[wid];
             const vals = self.value_pool.items[wt.val_start .. wt.val_start + wt.arity];
-            // Exact selected replacement, not another irreversible lattice join.
+            // Exact selected/folded replacement, not another irreversible lattice join.
             const table = self.core.db.getTableMut(@enumFromInt(wt.table));
             const policy = table.spec.merge;
             table.spec.merge = .overwrite;
             defer table.spec.merge = policy;
             _ = try self.core.db.insert(@enumFromInt(wt.table), vals);
-            try self.setActive(wid, true, stats);
+            try self.setActive(wid, true, false, stats);
         } else {
             _ = self.core.db.deleteKey(@enumFromInt(table_idx), keys);
         }
@@ -842,6 +893,9 @@ pub const DRedMaintenance = struct {
             .max_vars => |vs| @max(bindings[vs[0]], bindings[vs[1]]),
             .bit_or_vars => |vs| bindings[vs[0]] | bindings[vs[1]],
             .bit_and_vars => |vs| bindings[vs[0]] & bindings[vs[1]],
+            .interval_join_vars => |vs| rel.intervalJoin(bindings[vs[0]], bindings[vs[1]]),
+            .interval_meet_vars => |vs| rel.intervalMeet(bindings[vs[0]], bindings[vs[1]]),
+            .interval_add_vars => |vs| rel.intervalAdd(bindings[vs[0]], bindings[vs[1]]),
             .fresh_id => unreachable,
         };
     }
@@ -1055,6 +1109,30 @@ pub const DRedMaintenance = struct {
             out = node.next;
             try self.refresh.append(a, node.item);
             try self.deletions.append(a, self.derivations.items[node.item].head);
+        }
+        // For folded semilattice tables (bit_or, interval_join, custom), losing any
+        // candidate in a key group invalidates all synthesized folded aggregates in
+        // that group so cyclic self-supporting ghosts are completely wiped before rederivation.
+        const t = self.tuples.items[id];
+        const spec = self.core.db.tables.items[t.table].spec;
+        if (spec.n_keys < spec.arity and spec.merge != .min and spec.merge != .max) {
+            var kbuf: [max_arity]Value = undefined;
+            @memcpy(kbuf[0..spec.n_keys], self.value_pool.items[t.val_start .. t.val_start + spec.n_keys]);
+            if (self.lookupGroup(t.table, kbuf[0..spec.n_keys])) |ghead| {
+                var cur = ghead;
+                while (cur != invalid) : (cur = self.group_next.items[cur]) {
+                    if (!self.tuples.items[cur].isSynth()) continue;
+                    self.tuples.items[cur].setSynth(false);
+                    self.tuples.items[cur].depth = invalid;
+                    var sout = self.tuples.items[cur].outgoing_head;
+                    while (sout != invalid) {
+                        const snode = self.edge_pool.items[sout];
+                        sout = snode.next;
+                        try self.refresh.append(a, snode.item);
+                        try self.deletions.append(a, self.derivations.items[snode.item].head);
+                    }
+                }
+            }
         }
         try self.selectForTuple(id, stats);
     }
