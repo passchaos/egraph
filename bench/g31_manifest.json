@@ -1,0 +1,30 @@
+{
+  "format": "egraph-g31-consumer-v1",
+  "qualified": true,
+  "qualification": "parent-and-independent-review-complete-bounded-fixed-dag",
+  "consumer_qualified": true,
+  "parent_review_pending": false,
+  "solver_commit": "1e1b9931399d812130e1a7466856f3133f9fed8c",
+  "solver_version": "0.1.1",
+  "archive_sha256": "ad833614f92c36bf9fdc665ecb659ceae9ed795c737f703c6587ed0c6ef62caf",
+  "root_sha256": "723a31812e8109404f6123ca40251a8a8510dd98f148eacc1efeb12d578f3906",
+  "model_sha256": "d4922985e47d6bf035e28e57844785eb4755020d1b9292c0e43f1f668c388237",
+  "milp_sha256": "ba6f46b95ca6a237290c5156edc32cb2719928b9c16ae83778a52959d67e53aa",
+  "rejected_commits": [
+    "6fa047f7bb2f32d6e5ee071d77255ca11f1a1b48"
+  ],
+  "egraph_baseline_commit": "e2feb1b121eb91aacf319aeac5c5b7bc351992d9",
+  "model": "fixed-positive-integer-duration-dag-two-lanes-time-indexed-v1",
+  "max_tasks": 16,
+  "max_horizon": 64,
+  "proof_backed_milp_optimality": false,
+  "source_sha256": {
+    "src/schedule_milp.zig": "8a65bf30a2ef2443ae6239620acacc8d6443acd55147535bdc0f8b78ca89afda",
+    "src/tests_g31.zig": "d726eadec5a833cdfa5e99d394cdab704f66ed51cec76fbcd28da5c8b6b3cf98",
+    "src/root.zig": "53ef592ad6f701711241a4d5886c647eb5345a70b90f6a42ee2d5a2c7c76375c",
+    "bench/g31_oracle.zig": "023ed6d1a0a0b103d75f709f9e155dee9f570ff9a071820cdd5c8845a45ac953",
+    "bench/g31_extremum.zig": "ee2dcf35297ac06cd8cd113505f9bbaa4ea9ac86c3d4d08a26335f53b924720e",
+    "bench/run_g31.sh": "578008627eaea26875af1a915baac59418781b9739868673bb50f99b56969afd",
+    "docs/g31-scheduling-milp.md": "bd71ad88d753e3176ad73ff6291a91c94219b4bac63308ad21bfecc6ae5be129"
+  }
+}

@@ -270,6 +270,12 @@ Unrestricted async high-treewidth/256L exact hardware Pareto extraction is **not
 
 Reproduce G30 with `sh bench/run_g30.sh 2>&1 | tee /tmp/egraph-g30-paired.log`, and the immutable G27c comparison with `G27_CPU=6 sh bench/check_g27_regression.sh 2>&1 | tee /tmp/egraph-g27-compare.log` (choose an allowed CPU). See the [G30 report](docs/benchmark-vs-egg-egglog.md#g30-v240-pure-zig-mmap-zone-maps-symbol-dictionary-and-truthful-hardware-schedule-extraction).
 
+### G31: Optional Fixed-DAG MILP Scheduling
+
+`egraph.schedule_milp` provides a solver-neutral, owned integer formulation and an independent physical-schedule validator for fixed DAGs (at most 16 tasks, two lanes, integer horizon at most 64). The optional actual `extremum.Model` consumer pins the independently reviewed **v0.1.1** Git archive; the default library/CLI still has no external dependency. Every decoded schedule is validated, while `is_exact=false` and `search_complete=false` explicitly avoid claiming a complete MILP optimality proof. Memory/register/liveness/alias requirements are rejected rather than ignored.
+
+Parent full regression: **219/219 Debug and ReleaseSafe**, static zero-libc CLI **20/20 scripts**, plus independent exact enumeration of **44 DAGs** and **90 real pinned solver calls per mode** in Debug/ReleaseSafe/ReleaseFast. On three tiny paired fixtures the solver matches the existing extractor's makespans **4/4/3**, but is substantially slower; the FIFO trap improves schedule quality **6 -> 4**, not runtime versus the existing extractor. The consumer-source manifest requires all seven named source hashes and rejects incomplete/tampered provenance before compilation. See [contracts, measured timings and limits](docs/g31-scheduling-milp.md) and [parent verification](bench/PARENT_VERIFICATION_G31.md).
+
 ### `egraph v2.2.0` (G28): General `k <= 3` Multi-Stream Hybrid + `IncrementalHybridExtractor`, Compressed Columnar `EGRPH05` Persistence
 
 All paired ReleaseFast measurements collected on the same ARM64 host across 3 Linux `wait4` trials (wall-clock + Peak RSS) against unmodified Rust `egg 0.11.0` (`73975c98`, `--release`) and Rust `egglog 3.0.0` (`04249aea`, `--release`) via [`bench/g28.zig`](bench/g28.zig) & [`bench/egg_egglog_g28_v22_k3_egrph05.rs`](bench/egg_egglog_g28_v22_k3_egrph05.rs):

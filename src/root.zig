@@ -111,6 +111,7 @@ pub const ReverseSyncStats = hybrid.ReverseSyncStats;
 pub const HybridSatConfig = hybrid.HybridSatConfig;
 pub const HybridSatReport = hybrid.HybridSatReport;
 pub const extract_schedule = @import("extract_schedule.zig");
+pub const schedule_milp = @import("schedule_milp.zig");
 pub const HwScheduleError = extract_schedule.HwScheduleError;
 pub const HwScheduleConfig = extract_schedule.HwScheduleConfig;
 pub const HwScheduleMetrics = extract_schedule.HwScheduleMetrics;
@@ -412,4 +413,5 @@ test {
     _ = @import("tests_g28.zig");
     _ = @import("tests_g29.zig");
     _ = @import("tests_g30.zig");
+    _ = @import("tests_g31.zig");
 }

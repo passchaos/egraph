@@ -9,6 +9,8 @@
         "build.zig.zon",
         "src",
         "bench",
+        "docs",
+        "LICENSE",
         "README.md",
     },
 }
