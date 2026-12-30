@@ -162,7 +162,7 @@ pub fn verifyHardwareSchedule(
     var makespan: f64 = 0;
     for (dag.nodes.items, 0..) |*node, u| {
         const d = try readDuration(cf, node);
-        if (!std.math.isFinite(starts[u]) or starts[u] < 0 or finishes[u] != starts[u] + d or streams[u] >= num_streams) {
+        if (!std.math.isFinite(starts[u]) or !std.math.isFinite(finishes[u]) or starts[u] < 0 or finishes[u] != starts[u] + d or (d > 0.0 and finishes[u] <= starts[u]) or streams[u] >= num_streams) {
             return error.InvalidSchedule;
         }
         smasks[u] = try readStreamMask(CF, cf, node, num_streams);
@@ -221,58 +221,77 @@ pub fn verifyHardwareSchedule(
                 progressed = true;
             }
         }
-        for (dag.nodes.items, 0..) |*node, u| {
-            if (state[u] != 0 or starts[u] != now) continue;
-            if (occupied[streams[u]] != invalid) return error.InvalidSchedule;
-            for (node.children()) |c| {
-                if (state[c.index()] != 2 or finishes[c.index()] > now or refs[buffer[c.index()]] == 0) {
-                    return error.InvalidSchedule;
-                }
-            }
-            const hint = try peak.inPlaceInput(CF, cf, node);
-            if (aliases[u]) |arg| {
-                if (hint == null or hint.? != arg or arg >= node.children().len) return error.InvalidSchedule;
-                const inp = node.children()[arg].index();
-                if (roots[inp] or uses[inp] != 1 or out_bytes[inp] != out_bytes[u] or out_regs[inp] != out_regs[u]) {
-                    return error.InvalidSchedule;
-                }
-                buffer[u] = buffer[inp];
-                refs[buffer[u]] += 1;
-            } else {
-                if (peak.requiresInPlace(CF, cf, node)) return error.InvalidSchedule;
-                buffer[u] = @intCast(u);
-                refs[u] += 1;
-            }
-            state[u] = 1;
-            occupied[streams[u]] = @intCast(u);
+        // Always start & complete zero-duration ops at `now` strictly before positive-duration starts at `now`.
+        for ([_]bool{ true, false }) |only_zero| {
+            var pass_again = true;
+            while (pass_again) {
+                pass_again = false;
+                for (dag.nodes.items, 0..) |*node, u| {
+                    if (state[u] != 0 or starts[u] != now) continue;
+                    const is_zero = finishes[u] == now;
+                    if (is_zero != only_zero) continue;
+                    var children_ready = true;
+                    for (node.children()) |c| {
+                        if (state[c.index()] != 2) {
+                            children_ready = false;
+                            break;
+                        }
+                        if (finishes[c.index()] > now or refs[buffer[c.index()]] == 0) {
+                            return error.InvalidSchedule;
+                        }
+                    }
+                    if (!children_ready) continue;
+                    if (occupied[streams[u]] != invalid) return error.InvalidSchedule;
+                    const hint = try peak.inPlaceInput(CF, cf, node);
+                    if (aliases[u]) |arg| {
+                        if (hint == null or hint.? != arg or arg >= node.children().len) return error.InvalidSchedule;
+                        const inp = node.children()[arg].index();
+                        if (roots[inp] or uses[inp] != 1 or out_bytes[inp] != out_bytes[u] or out_regs[inp] != out_regs[u]) {
+                            return error.InvalidSchedule;
+                        }
+                        buffer[u] = buffer[inp];
+                        refs[buffer[u]] += 1;
+                    } else {
+                        if (peak.requiresInPlace(CF, cf, node)) return error.InvalidSchedule;
+                        buffer[u] = @intCast(u);
+                        refs[u] += 1;
+                    }
+                    state[u] = 1;
+                    occupied[streams[u]] = @intCast(u);
 
-            var live_b: u128 = 0;
-            var live_r: u64 = 0;
-            var live_v: u32 = 0;
-            for (refs, 0..) |cnt, i| {
-                if (cnt != 0) {
-                    live_b += out_bytes[i];
-                    live_r += out_regs[i];
-                    live_v += 1;
-                }
-            }
-            for (0..n) |i| {
-                if (state[i] == 1) {
-                    live_b += scr_bytes[i];
-                    live_r += scr_regs[i];
-                }
-            }
-            peak_bytes = @max(peak_bytes, live_b);
-            peak_regs = @max(peak_regs, live_r);
-            peak_vals = @max(peak_vals, live_v);
-            if (peak_bytes > std.math.maxInt(u64)) return error.InvalidMemoryModel;
-            if (peak_regs > std.math.maxInt(u32)) return error.InvalidRegisterModel;
+                    var live_b: u128 = 0;
+                    var live_r: u64 = 0;
+                    var live_v: u32 = 0;
+                    for (refs, 0..) |cnt, i| {
+                        if (cnt != 0) {
+                            live_b += out_bytes[i];
+                            live_r += out_regs[i];
+                            live_v += 1;
+                        }
+                    }
+                    for (0..n) |i| {
+                        if (state[i] == 1) {
+                            live_b += scr_bytes[i];
+                            live_r += scr_regs[i];
+                        }
+                    }
+                    peak_bytes = @max(peak_bytes, live_b);
+                    peak_regs = @max(peak_regs, live_r);
+                    peak_vals = @max(peak_vals, live_v);
+                    if (peak_bytes > std.math.maxInt(u64)) return error.InvalidMemoryModel;
+                    if (peak_regs > std.math.maxInt(u32)) return error.InvalidRegisterModel;
 
-            if (finishes[u] == now) {
-                Sim.finish(u, dag, state, buffer, refs, uses, roots, &occupied);
-                completed += 1;
+                    if (is_zero) {
+                        Sim.finish(u, dag, state, buffer, refs, uses, roots, &occupied);
+                        completed += 1;
+                        pass_again = true;
+                    }
+                    progressed = true;
+                }
             }
-            progressed = true;
+        }
+        for (0..n) |u| {
+            if (state[u] == 0 and starts[u] == now) return error.InvalidSchedule;
         }
         if (completed == n) break;
         var next = std.math.inf(f64);
@@ -327,7 +346,7 @@ pub fn HardwareScheduleExtractor(comptime L: type, comptime A: type, comptime CF
             }
         };
 
-        const Candidate = struct {
+        pub const Candidate = struct {
             node: u32,
             cost: f64,
             out_bytes: u64,
@@ -341,13 +360,13 @@ pub fn HardwareScheduleExtractor(comptime L: type, comptime A: type, comptime CF
             required_alias: bool,
         };
 
-        const Class = struct {
+        pub const Class = struct {
             slot: usize,
             start: u32,
             len: u32,
         };
 
-        const Step = struct {
+        pub const Step = struct {
             u: u32,
             cand: u32,
             start: f64,
@@ -378,12 +397,12 @@ pub fn HardwareScheduleExtractor(comptime L: type, comptime A: type, comptime CF
             }
         };
 
-        const Job = struct {
+        pub const Job = struct {
             fixed: []const u32,
             active: []const bool,
         };
 
-        const JobResult = struct {
+        pub const JobResult = struct {
             has_solution: bool = false,
             metrics: HwScheduleMetrics = .{
                 .makespan = std.math.inf(f64),
@@ -398,12 +417,12 @@ pub fn HardwareScheduleExtractor(comptime L: type, comptime A: type, comptime CF
             acyclic: bool = false,
             err: ?HwScheduleError = null,
 
-            fn deinit(self: *JobResult, allocator: Allocator) void {
+            pub fn deinit(self: *JobResult, allocator: Allocator) void {
                 if (self.steps.len > 0) allocator.free(self.steps);
             }
         };
 
-        const Problem = struct {
+        pub const Problem = struct {
             classes: []const Class,
             candidates: []const Candidate,
             roots: []const u32,
@@ -420,7 +439,7 @@ pub fn HardwareScheduleExtractor(comptime L: type, comptime A: type, comptime CF
             return .{ .allocator = allocator, .graph = graph, .cost_fn = cf, .config = config };
         }
 
-        fn betterMetrics(a: HwScheduleMetrics, b: HwScheduleMetrics) bool {
+        pub fn betterMetrics(a: HwScheduleMetrics, b: HwScheduleMetrics) bool {
             if (a.makespan + 1e-12 < b.makespan) return true;
             if (b.makespan + 1e-12 < a.makespan) return false;
             if (a.cost + 1e-12 < b.cost) return true;
@@ -439,7 +458,9 @@ pub fn HardwareScheduleExtractor(comptime L: type, comptime A: type, comptime CF
         }
 
         const Engine = struct {
-            owner: *const Self,
+            owner_alloc: Allocator,
+            owner_cfg: HwScheduleConfig,
+            makespan_ceiling: f64 = std.math.inf(f64),
             prob: Problem,
             job: Job,
             res: *JobResult,
@@ -473,10 +494,13 @@ pub fn HardwareScheduleExtractor(comptime L: type, comptime A: type, comptime CF
             live_regs: u32 = 0,
             live_vals: u32 = 0,
 
-            // Compact frontier memoization & witness trace
+            // Compact frontier memoization, LIFO undo stacks & witness trace
             memo: std.HashMapUnmanaged([]const u64, std.ArrayList(Label), KeyCtx, 80) = .empty,
             traces: std.ArrayList(Trace) = .empty,
             key_scratch: std.ArrayList(u64) = .empty,
+            ready_scratch: std.ArrayList(u32) = .empty,
+            undo_freed_stack: std.ArrayList(u32) = .empty,
+            undo_unblocked_stack: std.ArrayList(u32) = .empty,
 
             inline fn options(self: *const Engine, u: usize) []const Candidate {
                 if (self.job.fixed[u] != invalid) return self.prob.candidates[self.job.fixed[u] .. self.job.fixed[u] + 1];
@@ -530,7 +554,7 @@ pub fn HardwareScheduleExtractor(comptime L: type, comptime A: type, comptime CF
                     lb = @max(lb, self.finishes[u] + self.min_tail_after[u]);
                     stream_avail[self.streams[u]] = @max(stream_avail[self.streams[u]], self.finishes[u]);
                 }
-                for (0..self.owner.config.num_streams) |s| {
+                for (0..self.owner_cfg.num_streams) |s| {
                     lb = @max(lb, stream_avail[s] + self.rem_excl_work[s]);
                 }
                 return lb;
@@ -612,7 +636,7 @@ pub fn HardwareScheduleExtractor(comptime L: type, comptime A: type, comptime CF
             }
 
             fn canAlias(self: *const Engine, u: usize, cand: Candidate) bool {
-                if (!self.owner.config.allow_in_place) return false;
+                if (!self.owner_cfg.allow_in_place) return false;
                 const inp = cand.alias_child orelse return false;
                 if (self.prob.pinned[inp] or self.parents[inp].items.len != 1 or self.parents[inp].items[0] != u) return false;
                 const ic = self.prob.candidates[self.choice[inp]];
@@ -620,9 +644,10 @@ pub fn HardwareScheduleExtractor(comptime L: type, comptime A: type, comptime CF
             }
 
             fn recordWitness(self: *Engine, trace_idx: u32, metrics: HwScheduleMetrics) HwScheduleError!void {
+                if (metrics.makespan > self.makespan_ceiling + 1e-12) return;
                 if (self.res.has_solution and !betterMetrics(metrics, self.res.metrics)) return;
-                const steps = try self.owner.allocator.alloc(Step, self.active_count);
-                errdefer self.owner.allocator.free(steps);
+                const steps = try self.owner_alloc.alloc(Step, self.active_count);
+                errdefer self.owner_alloc.free(steps);
                 var cur = trace_idx;
                 var pos = self.active_count;
                 while (cur != invalid) {
@@ -630,7 +655,7 @@ pub fn HardwareScheduleExtractor(comptime L: type, comptime A: type, comptime CF
                     steps[pos] = self.traces.items[cur].step;
                     cur = self.traces.items[cur].prev;
                 }
-                if (self.res.steps.len > 0) self.owner.allocator.free(self.res.steps);
+                if (self.res.steps.len > 0) self.owner_alloc.free(self.res.steps);
                 self.res.steps = steps;
                 self.res.metrics = metrics;
                 self.res.has_solution = true;
@@ -640,10 +665,10 @@ pub fn HardwareScheduleExtractor(comptime L: type, comptime A: type, comptime CF
                 u: u32,
                 stream: u8,
                 added_to_live: bool,
-                freed_children: [16]u32 = .{invalid} ** 16,
-                freed_count: usize = 0,
-                unblocked_parents: [32]u32 = .{invalid} ** 32,
-                unblocked_count: usize = 0,
+                freed_base: u32,
+                freed_len: u32,
+                unblocked_base: u32,
+                unblocked_len: u32,
                 prev_bytes: u64,
                 prev_regs: u32,
                 prev_vals: u32,
@@ -651,10 +676,16 @@ pub fn HardwareScheduleExtractor(comptime L: type, comptime A: type, comptime CF
 
             fn finishNode(self: *Engine, u: u32) Allocator.Error!FinishedUndo {
                 const cand = self.prob.candidates[self.choice[u]];
+                const freed_base: u32 = @intCast(self.undo_freed_stack.items.len);
+                const unblocked_base: u32 = @intCast(self.undo_unblocked_stack.items.len);
                 var undo = FinishedUndo{
                     .u = u,
                     .stream = self.streams[u],
                     .added_to_live = false,
+                    .freed_base = freed_base,
+                    .freed_len = 0,
+                    .unblocked_base = unblocked_base,
+                    .unblocked_len = 0,
                     .prev_bytes = self.live_bytes,
                     .prev_regs = self.live_regs,
                     .prev_vals = self.live_vals,
@@ -673,10 +704,8 @@ pub fn HardwareScheduleExtractor(comptime L: type, comptime A: type, comptime CF
                     if (self.rem_uses[c] == 0 and !self.prob.pinned[c]) {
                         const is_aliased_input = self.aliased[u] and cand.alias_child != null and cand.alias_child.? == c;
                         if (self.removeLive(c)) {
-                            if (undo.freed_count < undo.freed_children.len) {
-                                undo.freed_children[undo.freed_count] = c;
-                                undo.freed_count += 1;
-                            }
+                            try self.undo_freed_stack.append(self.a, c);
+                            undo.freed_len += 1;
                             if (!is_aliased_input) {
                                 const cc = self.prob.candidates[self.choice[c]];
                                 self.live_bytes -= cc.out_bytes;
@@ -703,10 +732,8 @@ pub fn HardwareScheduleExtractor(comptime L: type, comptime A: type, comptime CF
                     self.rem_deps[p] -= 1;
                     if (self.rem_deps[p] == 0) {
                         try self.ready_list.append(self.a, p);
-                        if (undo.unblocked_count < undo.unblocked_parents.len) {
-                            undo.unblocked_parents[undo.unblocked_count] = p;
-                            undo.unblocked_count += 1;
-                        }
+                        try self.undo_unblocked_stack.append(self.a, p);
+                        undo.unblocked_len += 1;
                     }
                 }
                 return undo;
@@ -714,17 +741,19 @@ pub fn HardwareScheduleExtractor(comptime L: type, comptime A: type, comptime CF
 
             fn undoFinishNode(self: *Engine, undo: *const FinishedUndo) Allocator.Error!void {
                 const u = undo.u;
-                for (0..undo.unblocked_count) |i| {
-                    self.removeReady(undo.unblocked_parents[i]);
+                for (self.undo_unblocked_stack.items[undo.unblocked_base .. undo.unblocked_base + undo.unblocked_len]) |p| {
+                    self.removeReady(p);
                 }
+                self.undo_unblocked_stack.items.len = undo.unblocked_base;
                 for (self.parents[u].items) |p| {
                     self.rem_deps[p] += 1;
                 }
                 if (undo.added_to_live) _ = self.removeLive(u);
                 for (self.deps[u]) |c| self.rem_uses[c] += 1;
-                for (0..undo.freed_count) |i| {
-                    try self.live_list.append(self.a, undo.freed_children[i]);
+                for (self.undo_freed_stack.items[undo.freed_base .. undo.freed_base + undo.freed_len]) |fc| {
+                    try self.live_list.append(self.a, fc);
                 }
+                self.undo_freed_stack.items.len = undo.freed_base;
                 self.status[u] = 1;
                 self.occupied[undo.stream] = u;
                 self.addRunning(u);
@@ -754,20 +783,19 @@ pub fn HardwareScheduleExtractor(comptime L: type, comptime A: type, comptime CF
                 }
 
                 // Admissible lower-bound pruning!
-                if (self.res.has_solution) {
+                const best_mk = if (self.res.has_solution) @min(self.makespan_ceiling, self.res.metrics.makespan) else self.makespan_ceiling;
+                if (std.math.isFinite(best_mk)) {
                     const lb = self.computeLowerBound(now);
-                    if (lb > self.res.metrics.makespan + 1e-12) return;
+                    if (lb > best_mk + 1e-9) return;
                 }
 
                 if (!try self.checkMemo(completed, now, peak_b, peak_r, peak_v, cost)) return;
 
-                // Gather ready nodes sorted by `min_tail` descending (critical path first!) for rapid tightening.
-                var r_buf: [64]u32 = undefined;
-                const r_slice: []u32 = if (self.ready_list.items.len <= r_buf.len)
-                    r_buf[0..self.ready_list.items.len]
-                else
-                    try self.a.alloc(u32, self.ready_list.items.len);
-                @memcpy(r_slice, self.ready_list.items);
+                // Gather ready nodes sorted by `min_tail` descending (critical path first!) on LIFO scratch stack.
+                const r_base = self.ready_scratch.items.len;
+                defer self.ready_scratch.items.len = r_base;
+                const r_len = self.ready_list.items.len;
+                try self.ready_scratch.appendSlice(self.a, self.ready_list.items);
                 const SortCtx = struct {
                     tail: []const f64,
                     rank: []const u32,
@@ -776,16 +804,17 @@ pub fn HardwareScheduleExtractor(comptime L: type, comptime A: type, comptime CF
                         return ctx.rank[a] < ctx.rank[b];
                     }
                 };
-                std.mem.sort(u32, r_slice, SortCtx{ .tail = self.min_tail, .rank = self.prob.rank }, SortCtx.lt);
+                std.mem.sort(u32, self.ready_scratch.items[r_base .. r_base + r_len], SortCtx{ .tail = self.min_tail, .rank = self.prob.rank }, SortCtx.lt);
 
                 // Branch A: Launch any ready node on any permitted free stream (symmetry-breaking identical free streams!).
                 var free_mask: u8 = 0;
-                for (0..self.owner.config.num_streams) |s| {
+                for (0..self.owner_cfg.num_streams) |s| {
                     if (self.occupied[s] == invalid) free_mask |= (@as(u8, 1) << @as(u3, @intCast(s)));
                 }
 
                 if (free_mask != 0) {
-                    for (r_slice) |u| {
+                    for (0..r_len) |ri| {
+                        const u = self.ready_scratch.items[r_base + ri];
                         const opts = self.options(u);
                         const base_cidx: u32 = if (self.job.fixed[u] != invalid) self.job.fixed[u] else self.prob.classes[u].start;
                         const excl_s = self.excl_stream[u];
@@ -799,14 +828,14 @@ pub fn HardwareScheduleExtractor(comptime L: type, comptime A: type, comptime CF
 
                             const add_b: u128 = @as(u128, cand.scr_bytes) + (if (alias_ok) @as(u128, 0) else @as(u128, cand.out_bytes));
                             const new_b_128: u128 = @as(u128, self.live_bytes) + add_b;
-                            if (new_b_128 > self.owner.config.memory_budget) continue;
+                            if (new_b_128 > self.owner_cfg.memory_budget) continue;
 
                             const add_r: u64 = @as(u64, cand.scr_regs) + (if (alias_ok) @as(u64, 0) else @as(u64, cand.out_regs));
                             const new_r_64: u64 = @as(u64, self.live_regs) + add_r;
-                            if (new_r_64 > self.owner.config.register_budget) continue;
+                            if (new_r_64 > self.owner_cfg.register_budget) continue;
 
                             const new_v: u32 = self.live_vals + (if (alias_ok) @as(u32, 0) else @as(u32, 1));
-                            if (new_v > self.owner.config.max_live_values) continue;
+                            if (new_v > self.owner_cfg.max_live_values) continue;
 
                             // Try each permitted free stream (if multiple identical free streams exist,
                             // pick the lowest permitted free stream since idle streams are interchangeable!).
@@ -823,7 +852,8 @@ pub fn HardwareScheduleExtractor(comptime L: type, comptime A: type, comptime CF
                             self.aliased[u] = alias_ok;
                             self.occupied[s] = u;
                             self.addRunning(u);
-                            if (excl_s < 8) self.rem_excl_work[excl_s] -= self.min_dur[u];
+                            const prev_excl = if (excl_s < 8) self.rem_excl_work[excl_s] else 0.0;
+                            if (excl_s < 8) self.rem_excl_work[excl_s] = @max(0.0, prev_excl - self.min_dur[u]);
 
                             const prev_b = self.live_bytes;
                             const prev_r = self.live_regs;
@@ -861,7 +891,7 @@ pub fn HardwareScheduleExtractor(comptime L: type, comptime A: type, comptime CF
                             self.live_bytes = prev_b;
                             self.live_regs = prev_r;
                             self.live_vals = prev_v;
-                            if (excl_s < 8) self.rem_excl_work[excl_s] += self.min_dur[u];
+                            if (excl_s < 8) self.rem_excl_work[excl_s] = prev_excl;
                             self.removeRunning(u);
                             self.occupied[s] = invalid;
                             self.status[u] = 0;
@@ -901,9 +931,266 @@ pub fn HardwareScheduleExtractor(comptime L: type, comptime A: type, comptime CF
             }
         };
 
-        fn runJob(self: *const Self, prob: Problem, job: Job, state_limit: usize) JobResult {
+        fn runGreedyFixedPass(
+            owner_alloc: Allocator,
+            owner_cfg: HwScheduleConfig,
+            makespan_ceiling: f64,
+            prob: Problem,
+            job: Job,
+            deps: []const []const u32,
+            parents: []const std.ArrayList(u32),
+            min_tail: []const f64,
+            active_count: usize,
+            mem_relief_first: bool,
+            res: *JobResult,
+        ) Allocator.Error!void {
+            var pass_arena = std.heap.ArenaAllocator.init(owner_alloc);
+            defer pass_arena.deinit();
+            const pa = pass_arena.allocator();
+            const n = prob.classes.len;
+
+            const status = try pa.alloc(u8, n);
+            @memset(status, 0);
+            const finishes = try pa.alloc(f64, n);
+            @memset(finishes, 0);
+            const streams = try pa.alloc(u8, n);
+            @memset(streams, 0);
+            const rem_deps = try pa.alloc(u32, n);
+            const rem_uses = try pa.alloc(u32, n);
+            var ready: std.ArrayList(u32) = .empty;
+            for (0..n) |u| {
+                if (!job.active[u]) {
+                    rem_deps[u] = 0;
+                    rem_uses[u] = 0;
+                    continue;
+                }
+                rem_deps[u] = @intCast(deps[u].len);
+                rem_uses[u] = @intCast(parents[u].items.len);
+                if (rem_deps[u] == 0) try ready.append(pa, @intCast(u));
+            }
+
+            var occupied: [8]u32 = .{invalid} ** 8;
+            var running: [8]u32 = .{invalid} ** 8;
+            var running_len: usize = 0;
+            var live_b: u64 = 0;
+            var live_r: u32 = 0;
+            var live_v: u32 = 0;
+            var peak_b: u64 = 0;
+            var peak_r: u32 = 0;
+            var peak_v: u32 = 0;
+            var cost: f64 = 0.0;
+            var now: f64 = 0.0;
+            var completed: usize = 0;
+            const probe_steps = try pa.alloc(Step, active_count);
+            var step_pos: usize = 0;
+
+            const FinishHelper = struct {
+                fn done(
+                    u: u32,
+                    prob_: Problem,
+                    job_: Job,
+                    deps_: []const []const u32,
+                    parents_: []const std.ArrayList(u32),
+                    pa_: Allocator,
+                    status_: []u8,
+                    streams_: []const u8,
+                    rem_deps_: []u32,
+                    rem_uses_: []u32,
+                    ready_: *std.ArrayList(u32),
+                    occupied_: *[8]u32,
+                    running_: *[8]u32,
+                    running_len_: *usize,
+                    live_b_: *u64,
+                    live_r_: *u32,
+                    live_v_: *u32,
+                ) Allocator.Error!void {
+                    const cand = prob_.candidates[job_.fixed[u]];
+                    status_[u] = 2;
+                    occupied_[streams_[u]] = invalid;
+                    for (0..running_len_.*) |ri| {
+                        if (running_[ri] == u) {
+                            running_len_.* -= 1;
+                            running_[ri] = running_[running_len_.*];
+                            running_[running_len_.*] = invalid;
+                            break;
+                        }
+                    }
+                    live_b_.* -= cand.scr_bytes;
+                    live_r_.* -= cand.scr_regs;
+                    for (deps_[u]) |c| {
+                        rem_uses_[c] -= 1;
+                        if (rem_uses_[c] == 0 and !prob_.pinned[c]) {
+                            const cc = prob_.candidates[job_.fixed[c]];
+                            live_b_.* -= cc.out_bytes;
+                            live_r_.* -= cc.out_regs;
+                            live_v_.* -= 1;
+                        }
+                    }
+                    if (rem_uses_[u] == 0 and !prob_.pinned[u]) {
+                        live_b_.* -= cand.out_bytes;
+                        live_r_.* -= cand.out_regs;
+                        live_v_.* -= 1;
+                    }
+                    for (parents_[u].items) |p| {
+                        rem_deps_[p] -= 1;
+                        if (rem_deps_[p] == 0) try ready_.append(pa_, p);
+                    }
+                }
+            };
+
+            while (completed < active_count) {
+                var launched = true;
+                while (launched) {
+                    launched = false;
+                    var free_mask: u8 = 0;
+                    for (0..owner_cfg.num_streams) |s| {
+                        if (occupied[s] == invalid) free_mask |= (@as(u8, 1) << @as(u3, @intCast(s)));
+                    }
+                    if (free_mask == 0) break;
+
+                    const best_mk = if (res.has_solution) @min(makespan_ceiling, res.metrics.makespan) else makespan_ceiling;
+                    var best_ri: ?usize = null;
+                    var best_s: u8 = 0;
+                    var best_net: i128 = std.math.maxInt(i128);
+                    var best_tail: f64 = -1.0;
+                    var best_excl: bool = false;
+                    var best_rank: u32 = std.math.maxInt(u32);
+
+                    for (ready.items, 0..) |u, ri| {
+                        const cidx = job.fixed[u];
+                        if (cidx == invalid) continue;
+                        const cand = prob.candidates[cidx];
+                        const allowed = cand.stream_mask & free_mask;
+                        if (allowed == 0) continue;
+                        if (std.math.isFinite(best_mk) and now + min_tail[u] > best_mk + 1e-9) continue;
+
+                        const nb: u128 = @as(u128, live_b) + cand.scr_bytes + cand.out_bytes;
+                        if (nb > owner_cfg.memory_budget) continue;
+                        const nr: u64 = @as(u64, live_r) + cand.scr_regs + cand.out_regs;
+                        if (nr > owner_cfg.register_budget) continue;
+                        if (live_v + 1 > owner_cfg.max_live_values) continue;
+
+                        var freed_b: u64 = 0;
+                        for (deps[u]) |c| {
+                            if (!prob.pinned[c] and rem_uses[c] == 1) {
+                                freed_b +|= prob.candidates[job.fixed[c]].out_bytes;
+                            }
+                        }
+                        const net_b: i128 = @as(i128, cand.out_bytes +| cand.scr_bytes) - @as(i128, freed_b);
+                        const is_excl = @popCount(cand.stream_mask) == 1;
+                        const tail_u = min_tail[u];
+                        const rank_u = prob.rank[u];
+
+                        const take = if (best_ri == null)
+                            true
+                        else if (mem_relief_first) blk: {
+                            if (net_b != best_net) break :blk net_b < best_net;
+                            if (tail_u != best_tail) break :blk tail_u > best_tail;
+                            break :blk rank_u < best_rank;
+                        } else blk: {
+                            if (tail_u != best_tail) break :blk tail_u > best_tail;
+                            if (is_excl != best_excl) break :blk is_excl;
+                            if (net_b != best_net) break :blk net_b < best_net;
+                            break :blk rank_u < best_rank;
+                        };
+                        if (take) {
+                            best_ri = ri;
+                            best_s = @intCast(@ctz(allowed));
+                            best_net = net_b;
+                            best_tail = tail_u;
+                            best_excl = is_excl;
+                            best_rank = rank_u;
+                        }
+                    }
+
+                    if (best_ri) |ri| {
+                        const u = ready.swapRemove(ri);
+                        const cidx = job.fixed[u];
+                        const cand = prob.candidates[cidx];
+                        const fin = now + cand.cost;
+                        status[u] = 1;
+                        finishes[u] = fin;
+                        streams[u] = best_s;
+                        occupied[best_s] = u;
+                        running[running_len] = u;
+                        running_len += 1;
+                        live_b += cand.scr_bytes + cand.out_bytes;
+                        live_r += cand.scr_regs + cand.out_regs;
+                        live_v += 1;
+                        peak_b = @max(peak_b, live_b);
+                        peak_r = @max(peak_r, live_r);
+                        peak_v = @max(peak_v, live_v);
+                        cost += cand.cost;
+                        probe_steps[step_pos] = .{
+                            .u = u,
+                            .cand = cidx,
+                            .start = now,
+                            .finish = fin,
+                            .stream = best_s,
+                            .alias = null,
+                        };
+                        step_pos += 1;
+                        if (cand.cost == 0.0) {
+                            try FinishHelper.done(u, prob, job, deps, parents, pa, status, streams, rem_deps, rem_uses, &ready, &occupied, &running, &running_len, &live_b, &live_r, &live_v);
+                            completed += 1;
+                        }
+                        launched = true;
+                    }
+                }
+                if (completed == active_count) break;
+                if (running_len == 0) return;
+
+                var next_t = std.math.inf(f64);
+                for (0..running_len) |ri| {
+                    const u = running[ri];
+                    if (finishes[u] < next_t) next_t = finishes[u];
+                }
+                if (!std.math.isFinite(next_t)) return;
+                now = next_t;
+
+                var fin_nodes: [8]u32 = undefined;
+                var fin_cnt: usize = 0;
+                for (0..running_len) |ri| {
+                    const u = running[ri];
+                    if (finishes[u] == now) {
+                        fin_nodes[fin_cnt] = u;
+                        fin_cnt += 1;
+                    }
+                }
+                for (0..fin_cnt) |fi| {
+                    try FinishHelper.done(fin_nodes[fi], prob, job, deps, parents, pa, status, streams, rem_deps, rem_uses, &ready, &occupied, &running, &running_len, &live_b, &live_r, &live_v);
+                    completed += 1;
+                }
+            }
+
+            if (step_pos != active_count or now > makespan_ceiling + 1e-12) return;
+            const metrics = HwScheduleMetrics{
+                .makespan = now,
+                .cost = cost,
+                .peak_bytes = peak_b,
+                .peak_regs = peak_r,
+                .peak_live_values = peak_v,
+            };
+            if (res.has_solution and !betterMetrics(metrics, res.metrics)) return;
+            const steps = try owner_alloc.alloc(Step, active_count);
+            @memcpy(steps, probe_steps);
+            if (res.steps.len > 0) owner_alloc.free(res.steps);
+            res.steps = steps;
+            res.metrics = metrics;
+            res.has_solution = true;
+        }
+
+        pub fn runJobShared(
+            owner_alloc: Allocator,
+            owner_cfg: HwScheduleConfig,
+            prob: Problem,
+            job: Job,
+            state_limit: usize,
+            makespan_ceiling: f64,
+            warm_start_fixed: bool,
+        ) JobResult {
             var res = JobResult{};
-            var arena = std.heap.ArenaAllocator.init(self.allocator);
+            var arena = std.heap.ArenaAllocator.init(owner_alloc);
             defer arena.deinit();
             const a = arena.allocator();
             const n = prob.classes.len;
@@ -1035,12 +1322,12 @@ pub fn HardwareScheduleExtractor(comptime L: type, comptime A: type, comptime CF
                 var union_mask: u8 = 0;
                 var any_feas = false;
                 for (opts) |c| {
-                    const may_alias = self.config.allow_in_place and c.alias_child != null and
+                    const may_alias = owner_cfg.allow_in_place and c.alias_child != null and
                         !prob.pinned[c.alias_child.?] and parents[c.alias_child.?].items.len == 1;
                     if (c.required_alias and !may_alias) continue;
                     const req_b = ch_min_b + c.scr_bytes + (if (may_alias) @as(u128, 0) else @as(u128, c.out_bytes));
                     const req_r = ch_min_r + c.scr_regs + (if (may_alias) @as(u64, 0) else @as(u64, c.out_regs));
-                    if (req_b > self.config.memory_budget or req_r > self.config.register_budget) continue;
+                    if (req_b > owner_cfg.memory_budget or req_r > owner_cfg.register_budget) continue;
                     any_feas = true;
                     if (c.cost < md) md = c.cost;
                     union_mask |= c.stream_mask;
@@ -1064,6 +1351,17 @@ pub fn HardwareScheduleExtractor(comptime L: type, comptime A: type, comptime CF
                 }
                 min_tail_after[u] = after;
                 min_tail[u] = min_dur[u] + after;
+            }
+
+            if (warm_start_fixed and active_count > 0) {
+                runGreedyFixedPass(owner_alloc, owner_cfg, makespan_ceiling, prob, job, deps, parents, min_tail, active_count, false, &res) catch |e| {
+                    res.err = e;
+                    return res;
+                };
+                runGreedyFixedPass(owner_alloc, owner_cfg, makespan_ceiling, prob, job, deps, parents, min_tail, active_count, true, &res) catch |e| {
+                    res.err = e;
+                    return res;
+                };
             }
 
             const status = a.alloc(u8, n) catch |e| {
@@ -1117,7 +1415,9 @@ pub fn HardwareScheduleExtractor(comptime L: type, comptime A: type, comptime CF
             }
 
             var eng = Engine{
-                .owner = self,
+                .owner_alloc = owner_alloc,
+                .owner_cfg = owner_cfg,
+                .makespan_ceiling = makespan_ceiling,
                 .prob = prob,
                 .job = job,
                 .res = &res,
@@ -1144,6 +1444,10 @@ pub fn HardwareScheduleExtractor(comptime L: type, comptime A: type, comptime CF
                 res.err = e;
             };
             return res;
+        }
+
+        fn runJob(self: *const Self, prob: Problem, job: Job, state_limit: usize) JobResult {
+            return runJobShared(self.allocator, self.config, prob, job, state_limit, std.math.inf(f64), false);
         }
 
         fn buildResult(self: *const Self, prob: Problem, steps: []const Step, treewidth: usize, states: usize, branches: usize, is_exact: bool) HwScheduleError!Result {
@@ -1640,5 +1944,998 @@ pub fn extractHardwareSchedulePareto(
         .solves = solves,
         .total_search_states = total_states,
         .is_complete = complete,
+    };
+}
+
+// ============================================================================
+// G32: Bounded Native Asynchronous Refinement on an Already-Selected Fixed DAG
+// ============================================================================
+
+pub const HwDagRefineError = HwScheduleError || error{
+    DependencyViolation,
+    StreamMaskViolation,
+    StreamOverlapViolation,
+    UnsupportedAlias,
+    SemanticEquivalenceMismatch,
+};
+
+pub const HwDagRefineConfig = struct {
+    /// Number of concurrent non-preemptive execution streams (`1` or `2`).
+    num_streams: usize = 2,
+    /// Hard ceiling on peak live SRAM/VRAM bytes (live output buffers + active scratch).
+    memory_budget: u64 = std.math.maxInt(u64),
+    /// Hard ceiling on peak live registers (live value registers + active scratch regs).
+    register_budget: u32 = std.math.maxInt(u32),
+    /// Hard ceiling on simultaneous live values.
+    max_live_values: u32 = std.math.maxInt(u32),
+    /// Hard ceiling on total schedule makespan.
+    makespan_budget: f64 = std.math.inf(f64),
+    /// When true (default), cap peak bytes/regs/live-values to `min(budget, baseline_peak)`
+    /// so refinement never trades increased resource peaks for makespan unless explicitly opted out.
+    cap_to_incumbent_peaks: bool = true,
+    /// Maximum frontier memo states (`0` = unbounded fixed-DAG search; `> 0` = bounded heuristic).
+    max_states: usize = 512,
+    /// Maximum supported DAG vertex count.
+    max_vertices: usize = 4096,
+};
+
+pub const HwDagVerifiedMetrics = struct {
+    metrics: HwScheduleMetrics,
+    /// Deterministic structural/dataflow Wyhash digest across all `dag.roots`, propagated through
+    /// live value slots during schedule replay (verifies node identity, operand wiring, and root
+    /// residency; not execution of arbitrary user-language numerical semantics or a cryptographic proof).
+    semantic_digest: u64,
+};
+
+pub const HwDagRefineResult = struct {
+    starts: []f64,
+    finishes: []f64,
+    streams: []u8,
+    /// Explicit canonical causal launch order (`len == n`, permutation of `0..n`) sorted by
+    /// `(start_time, zero_duration_first, witness_launch_seq)`. Preserves exact same-timestamp
+    /// instantaneous ordering for `verifyDagScheduleStrictOrdered`.
+    order: []u32,
+    baseline_metrics: HwScheduleMetrics,
+    refined_metrics: HwScheduleMetrics,
+    semantic_digest: u64,
+    search_states: usize,
+    /// True ONLY when `max_states == 0` (exhaustive fixed-DAG mode) and search completed without truncation.
+    /// Bounded heuristic runs (`max_states > 0`) always report `is_exact = false`.
+    is_exact: bool,
+    /// True ONLY when `max_states == 0` (exhaustive fixed-DAG mode) and search completed without truncation.
+    /// Bounded heuristic runs (`max_states > 0`) always report `search_complete = false`.
+    search_complete: bool,
+    /// True when `max_states` stopped frontier expansion early.
+    hit_limit: bool,
+    /// True when the verified input schedule was retained (`refined_makespan == baseline_makespan`).
+    kept_incumbent: bool,
+    /// True when a strictly better verified schedule replaced the input schedule.
+    improved: bool,
+    /// Always true on returned results (both input and accepted output are verified fail-closed).
+    witness_validated: bool,
+
+    pub fn deinit(self: *HwDagRefineResult, allocator: Allocator) void {
+        allocator.free(self.starts);
+        allocator.free(self.finishes);
+        allocator.free(self.streams);
+        allocator.free(self.order);
+        self.* = undefined;
+    }
+};
+
+fn readStrictRefineStreamMask(comptime CF: type, cf: *const CF, node: anytype, num_streams: usize) HwDagRefineError!u8 {
+    const all_mask: u8 = @intCast((@as(u16, 1) << @as(u4, @intCast(num_streams))) - 1);
+    if (!@hasDecl(CF, "streamMask")) return all_mask;
+    const raw = cf.streamMask(node);
+    const m: u8 = std.math.cast(u8, raw) orelse return error.InvalidStreams;
+    if (m == 0) return error.InvalidStreams;
+    const masked = m & all_mask;
+    if (masked == 0) return error.StreamMaskViolation;
+    return masked;
+}
+
+/// Independent fail-closed topological + event-driven verifier for a fixed-DAG schedule (`1..2` streams,
+/// out-of-place). Checks DAG acyclicity (including zero-duration cycles), node & root bounds, stream
+/// affinity masks, strict duration consistency (`finish == start` iff `duration == 0`), precedence,
+/// per-stream non-overlap, causal peak bytes/registers/live-values (ordering same-timestamp events as
+/// positive finishes -> zero-duration ops -> positive starts), and live-slot structural/dataflow
+/// Wyhash root digest replay (`semantic_digest`).
+pub fn verifyDagScheduleStrict(
+    comptime L: type,
+    comptime CF: type,
+    allocator: Allocator,
+    cf: *const CF,
+    dag: *const lang.DagExpr(L),
+    starts: []const f64,
+    finishes: []const f64,
+    streams: []const u8,
+    num_streams: usize,
+) HwDagRefineError!HwDagVerifiedMetrics {
+    return verifyDagScheduleStrictImpl(L, CF, allocator, cf, dag, starts, finishes, streams, null, num_streams, null);
+}
+
+/// Same fail-closed verifier as `verifyDagScheduleStrict`, additionally checking an explicit
+/// canonical causal launch `order` (`len == n`, permutation of `0..n`, non-decreasing `starts` with
+/// zero-duration ops preceding positive-duration ops at equal timestamps) so multi-op instantaneous
+/// resource trade-offs replay identically to the search witness.
+pub fn verifyDagScheduleStrictOrdered(
+    comptime L: type,
+    comptime CF: type,
+    allocator: Allocator,
+    cf: *const CF,
+    dag: *const lang.DagExpr(L),
+    starts: []const f64,
+    finishes: []const f64,
+    streams: []const u8,
+    order: []const u32,
+    num_streams: usize,
+) HwDagRefineError!HwDagVerifiedMetrics {
+    return verifyDagScheduleStrictImpl(L, CF, allocator, cf, dag, starts, finishes, streams, order, num_streams, null);
+}
+
+fn verifyDagScheduleStrictImpl(
+    comptime L: type,
+    comptime CF: type,
+    allocator: Allocator,
+    cf: *const CF,
+    dag: *const lang.DagExpr(L),
+    starts: []const f64,
+    finishes: []const f64,
+    streams: []const u8,
+    step_order: ?[]const u32,
+    num_streams: usize,
+    replayed_order: ?[]u32,
+) HwDagRefineError!HwDagVerifiedMetrics {
+    if (num_streams == 0 or num_streams > 2) return error.InvalidStreams;
+    const n = dag.nodes.items.len;
+    if (n == 0 or dag.roots.items.len == 0) return error.InvalidGraph;
+    if (starts.len != n or finishes.len != n or streams.len != n) return error.InvalidSchedule;
+    if (replayed_order) |ro| {
+        if (ro.len != n) return error.InvalidSchedule;
+    }
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const is_root = try a.alloc(bool, n);
+    @memset(is_root, false);
+    for (dag.roots.items) |r| {
+        if (!r.isValid() or r.index() >= n) return error.InvalidGraph;
+        is_root[r.index()] = true;
+    }
+
+    const indeg = try a.alloc(u32, n);
+    @memset(indeg, 0);
+    const uses = try a.alloc(u32, n);
+    @memset(uses, 0);
+    const parents = try a.alloc(std.ArrayList(u32), n);
+    for (parents) |*p| p.* = .empty;
+
+    for (dag.nodes.items, 0..) |*node, u| {
+        const ch = node.children();
+        for (ch, 0..) |c, ci| {
+            if (!c.isValid() or c.index() >= n) return error.InvalidGraph;
+            if (c.index() == u) return error.CycleDetected;
+            if (std.mem.indexOfScalar(Id, ch[0..ci], c) == null) {
+                indeg[u] += 1;
+                uses[c.index()] += 1;
+                try parents[c.index()].append(a, @intCast(u));
+            }
+        }
+    }
+
+    // Kahn's topological sort rejects all cycles (including zero-duration cycles!).
+    const topo = try a.alloc(u32, n);
+    const topo_rank = try a.alloc(u32, n);
+    var head: usize = 0;
+    var tail: usize = 0;
+    for (0..n) |u| {
+        if (indeg[u] == 0) {
+            topo[tail] = @intCast(u);
+            tail += 1;
+        }
+    }
+    while (head < tail) : (head += 1) {
+        const u = topo[head];
+        topo_rank[u] = @intCast(head);
+        for (parents[u].items) |p| {
+            indeg[p] -= 1;
+            if (indeg[p] == 0) {
+                topo[tail] = p;
+                tail += 1;
+            }
+        }
+    }
+    if (tail != n) return error.CycleDetected;
+
+    // Canonical unscheduled topological structural/dataflow Wyhash digest per node and across roots.
+    const expected_digest = try a.alloc(u64, n);
+    for (topo) |u| {
+        var h = std.hash.Wyhash.init(0x6732_da90_5e11_c0de);
+        lang.hashValue(L, dag.nodes.items[u], &h);
+        for (dag.nodes.items[u].children()) |c| {
+            h.update(std.mem.asBytes(&expected_digest[c.index()]));
+        }
+        expected_digest[u] = h.final();
+    }
+    var root_h = std.hash.Wyhash.init(0x6732_7007_5e11_c0de);
+    const root_len_u64: u64 = @intCast(dag.roots.items.len);
+    root_h.update(std.mem.asBytes(&root_len_u64));
+    for (dag.roots.items) |r| {
+        root_h.update(std.mem.asBytes(&expected_digest[r.index()]));
+    }
+    const expected_root_digest = root_h.final();
+
+    const out_bytes = try a.alloc(u64, n);
+    const scr_bytes = try a.alloc(u64, n);
+    const out_regs = try a.alloc(u32, n);
+    const scr_regs = try a.alloc(u32, n);
+    var cost: f64 = 0.0;
+    var makespan: f64 = 0.0;
+
+    for (dag.nodes.items, 0..) |*node, u| {
+        if (peak.requiresInPlace(CF, cf, node)) return error.UnsupportedAlias;
+        const d = try readDuration(cf, node);
+        const mask = try readStrictRefineStreamMask(CF, cf, node, num_streams);
+        if (streams[u] >= num_streams) return error.StreamMaskViolation;
+        if ((mask & (@as(u8, 1) << @as(u3, @intCast(streams[u])))) == 0) return error.StreamMaskViolation;
+
+        const st = starts[u];
+        const fn_t = finishes[u];
+        if (!std.math.isFinite(st) or !std.math.isFinite(fn_t) or st < 0.0 or fn_t < st) {
+            return error.InvalidSchedule;
+        }
+        if (d == 0.0) {
+            if (fn_t != st) return error.InvalidSchedule;
+        } else {
+            const expected = st + d;
+            if (!std.math.isFinite(expected) or fn_t <= st or expected <= st) {
+                return error.InvalidSchedule;
+            }
+            const elapsed = fn_t - st;
+            if (fn_t == expected) {
+                // Reject extreme time-origin offsets where `f64` rounding of `st + d`
+                // distorts `d` by more than 0.1%.
+                if (@abs(elapsed - d) > 1e-3 * d) return error.InvalidSchedule;
+            } else {
+                // Bound duration slack strictly relative to `d` (allowing up to 4 ULPs of
+                // `st + d` for shifted stage timestamps, capped at `1e-6 * d` so arbitrary
+                // time-origin offsets can never shrink or collapse a positive task).
+                const ulp_tol = 4.0 * std.math.floatEps(f64) * expected;
+                const dur_tol = @min(1e-6 * d, @max(1e-9 * d, ulp_tol));
+                if (@abs(fn_t - expected) > dur_tol or @abs(elapsed - d) > dur_tol) {
+                    return error.InvalidSchedule;
+                }
+            }
+        }
+
+        out_bytes[u] = try readOutputBytes(cf, node);
+        scr_bytes[u] = try readScratchBytes(CF, cf, node);
+        out_regs[u] = try readOutputRegs(CF, cf, node);
+        scr_regs[u] = try readScratchRegs(CF, cf, node);
+        if (@as(u128, out_bytes[u]) + scr_bytes[u] > std.math.maxInt(u64)) return error.InvalidMemoryModel;
+        if (@as(u64, out_regs[u]) + scr_regs[u] > std.math.maxInt(u32)) return error.InvalidRegisterModel;
+
+        cost += d;
+        if (!std.math.isFinite(cost)) return error.InvalidCost;
+        makespan = @max(makespan, fn_t);
+    }
+
+    var order_rank: ?[]u32 = null;
+    if (step_order) |ord| {
+        if (ord.len != n) return error.InvalidSchedule;
+        const orank = try a.alloc(u32, n);
+        @memset(orank, invalid);
+        for (ord, 0..) |u, pos| {
+            if (u >= n or orank[u] != invalid) return error.InvalidSchedule;
+            orank[u] = @intCast(pos);
+            if (pos > 0) {
+                const prev = ord[pos - 1];
+                if (starts[prev] > starts[u]) return error.InvalidSchedule;
+                if (starts[prev] == starts[u]) {
+                    const prev_zero = finishes[prev] == starts[prev];
+                    const cur_zero = finishes[u] == starts[u];
+                    if (!prev_zero and cur_zero) return error.InvalidSchedule;
+                }
+            }
+        }
+        order_rank = orank;
+    }
+
+    // Strict pairwise precedence check.
+    for (dag.nodes.items, 0..) |*node, u| {
+        for (node.children()) |c| {
+            if (starts[u] < finishes[c.index()]) return error.DependencyViolation;
+        }
+    }
+
+    // Strict per-stream interval non-overlap check.
+    for (0..num_streams) |s| {
+        var s_nodes: std.ArrayList(u32) = .empty;
+        for (0..n) |u| {
+            if (streams[u] == s) try s_nodes.append(a, @intCast(u));
+        }
+        const StreamSort = struct {
+            st: []const f64,
+            fn_t: []const f64,
+            rk: []const u32,
+            fn lt(ctx: @This(), x: u32, y: u32) bool {
+                if (ctx.st[x] != ctx.st[y]) return ctx.st[x] < ctx.st[y];
+                if (ctx.fn_t[x] != ctx.fn_t[y]) return ctx.fn_t[x] < ctx.fn_t[y];
+                return ctx.rk[x] < ctx.rk[y];
+            }
+        };
+        const stream_rk = if (order_rank) |orank| orank else topo_rank;
+        std.mem.sort(u32, s_nodes.items, StreamSort{ .st = starts, .fn_t = finishes, .rk = stream_rk }, StreamSort.lt);
+        if (s_nodes.items.len > 1) {
+            for (0..s_nodes.items.len - 1) |i| {
+                const u_prev = s_nodes.items[i];
+                const u_next = s_nodes.items[i + 1];
+                if (finishes[u_prev] > starts[u_next]) return error.StreamOverlapViolation;
+            }
+        }
+    }
+
+    // O(N log N) sorted-event causal resource + live-slot structural/dataflow replay.
+    // At identical timestamps, events strictly execute in three phases:
+    //   phase 0: positive-duration finishes (release streams, scratch, and last-use inputs)
+    //   phase 1: zero-duration ops (`finishes[u] == starts[u]`), which start and immediately
+    //            complete before any positive-duration op starts at `t`
+    //   phase 2: positive-duration starts
+    const Event = struct {
+        time: f64,
+        phase: u8,
+        rank: u32,
+        u: u32,
+    };
+    const events = try a.alloc(Event, 2 * n);
+    var ev_len: usize = 0;
+    for (0..n) |u| {
+        const is_zero = finishes[u] == starts[u];
+        const rk = if (order_rank) |orank| orank[u] else topo_rank[u];
+        events[ev_len] = .{
+            .time = starts[u],
+            .phase = if (is_zero) 1 else 2,
+            .rank = rk,
+            .u = @intCast(u),
+        };
+        ev_len += 1;
+        if (!is_zero) {
+            events[ev_len] = .{
+                .time = finishes[u],
+                .phase = 0,
+                .rank = topo_rank[u],
+                .u = @intCast(u),
+            };
+            ev_len += 1;
+        }
+    }
+    std.mem.sort(Event, events[0..ev_len], {}, struct {
+        fn lt(_: void, x: Event, y: Event) bool {
+            if (x.time != y.time) return x.time < y.time;
+            if (x.phase != y.phase) return x.phase < y.phase;
+            return x.rank < y.rank;
+        }
+    }.lt);
+
+    const state = try a.alloc(u8, n);
+    @memset(state, 0);
+    const rem_uses = try a.alloc(u32, n);
+    @memcpy(rem_uses, uses);
+    const pending_digest = try a.alloc(u64, n);
+    @memset(pending_digest, 0);
+    const live_slot = try a.alloc(?u64, n);
+    @memset(live_slot, null);
+
+    var occupied: [2]u32 = .{ invalid, invalid };
+    var live_b: u128 = 0;
+    var live_r: u64 = 0;
+    var live_v: u32 = 0;
+    var peak_b: u128 = 0;
+    var peak_r: u64 = 0;
+    var peak_v: u32 = 0;
+    var completed: usize = 0;
+    var replayed_pos: usize = 0;
+
+    const Replay = struct {
+        fn completeOp(
+            u: usize,
+            dag_: *const lang.DagExpr(L),
+            state_: []u8,
+            streams_: []const u8,
+            out_b_: []const u64,
+            scr_b_: []const u64,
+            out_r_: []const u32,
+            scr_r_: []const u32,
+            rem_uses_: []u32,
+            is_root_: []const bool,
+            pending_: []const u64,
+            slots_: []?u64,
+            occ_: *[2]u32,
+            lb_: *u128,
+            lr_: *u64,
+            lv_: *u32,
+        ) void {
+            state_[u] = 2;
+            occ_[streams_[u]] = invalid;
+            slots_[u] = pending_[u];
+            lb_.* -= scr_b_[u];
+            lr_.* -= scr_r_[u];
+            const ch = dag_.nodes.items[u].children();
+            for (ch, 0..) |c, ci| {
+                if (std.mem.indexOfScalar(Id, ch[0..ci], c) != null) continue;
+                const v = c.index();
+                rem_uses_[v] -= 1;
+                if (rem_uses_[v] == 0 and !is_root_[v]) {
+                    lb_.* -= out_b_[v];
+                    lr_.* -= out_r_[v];
+                    lv_.* -= 1;
+                    slots_[v] = null;
+                }
+            }
+            if (rem_uses_[u] == 0 and !is_root_[u]) {
+                lb_.* -= out_b_[u];
+                lr_.* -= out_r_[u];
+                lv_.* -= 1;
+                slots_[u] = null;
+            }
+        }
+
+        fn startOp(
+            u: usize,
+            ev_time: f64,
+            dag_: *const lang.DagExpr(L),
+            finishes_: []const f64,
+            state_: []u8,
+            streams_: []const u8,
+            out_b_: []const u64,
+            scr_b_: []const u64,
+            out_r_: []const u32,
+            scr_r_: []const u32,
+            rem_uses_: []u32,
+            is_root_: []const bool,
+            pending_: []u64,
+            slots_: []?u64,
+            occ_: *[2]u32,
+            lb_: *u128,
+            lr_: *u64,
+            lv_: *u32,
+            pb_: *u128,
+            pr_: *u64,
+            pv_: *u32,
+            completed_: *usize,
+            replayed_ord_: ?[]u32,
+            replayed_pos_: *usize,
+        ) HwDagRefineError!void {
+            if (state_[u] != 0) return error.InvalidSchedule;
+            if (occ_[streams_[u]] != invalid) return error.StreamOverlapViolation;
+
+            var h = std.hash.Wyhash.init(0x6732_da90_5e11_c0de);
+            lang.hashValue(L, dag_.nodes.items[u], &h);
+            for (dag_.nodes.items[u].children()) |c| {
+                const ci = c.index();
+                if (state_[ci] != 2 or finishes_[ci] > ev_time or slots_[ci] == null) {
+                    return error.DependencyViolation;
+                }
+                const cval = slots_[ci].?;
+                h.update(std.mem.asBytes(&cval));
+            }
+            pending_[u] = h.final();
+
+            state_[u] = 1;
+            occ_[streams_[u]] = @intCast(u);
+            lb_.* += @as(u128, out_b_[u]) + scr_b_[u];
+            lr_.* += @as(u64, out_r_[u]) + scr_r_[u];
+            if (lv_.* == std.math.maxInt(u32)) return error.InvalidSchedule;
+            lv_.* += 1;
+
+            pb_.* = @max(pb_.*, lb_.*);
+            pr_.* = @max(pr_.*, lr_.*);
+            pv_.* = @max(pv_.*, lv_.*);
+            if (pb_.* > std.math.maxInt(u64)) return error.InvalidMemoryModel;
+            if (pr_.* > std.math.maxInt(u32)) return error.InvalidRegisterModel;
+
+            if (replayed_ord_) |ro| {
+                ro[replayed_pos_.*] = @intCast(u);
+            }
+            replayed_pos_.* += 1;
+
+            if (finishes_[u] == ev_time) {
+                completeOp(u, dag_, state_, streams_, out_b_, scr_b_, out_r_, scr_r_, rem_uses_, is_root_, pending_, slots_, occ_, lb_, lr_, lv_);
+                completed_.* += 1;
+            }
+        }
+    };
+
+    var ei: usize = 0;
+    while (ei < ev_len) {
+        const ev = events[ei];
+        if (ev.phase == 0) {
+            const u: usize = ev.u;
+            if (state[u] != 1) return error.InvalidSchedule;
+            Replay.completeOp(u, dag, state, streams, out_bytes, scr_bytes, out_regs, scr_regs, rem_uses, is_root, pending_digest, live_slot, &occupied, &live_b, &live_r, &live_v);
+            completed += 1;
+            ei += 1;
+        } else if (ev.phase == 1 and order_rank == null) {
+            var ej = ei + 1;
+            while (ej < ev_len and events[ej].time == ev.time and events[ej].phase == 1) : (ej += 1) {}
+            const cluster_len = ej - ei;
+            if (cluster_len >= 2 and cluster_len <= 64) {
+                // Without an explicit witness `order`, greedily execute ready zero-duration ops at
+                // this timestamp in net-resource-freeing causal order (dead sinks & last-use
+                // consumers before net-allocating ops, breaking ties by `topo_rank`).
+                var done_mask: u64 = 0;
+                for (0..cluster_len) |_| {
+                    var best_k: ?usize = null;
+                    var best_nv: i64 = std.math.maxInt(i64);
+                    var best_nb: i128 = std.math.maxInt(i128);
+                    var best_nr: i64 = std.math.maxInt(i64);
+                    var best_rk: u32 = std.math.maxInt(u32);
+                    for (0..cluster_len) |k| {
+                        if ((done_mask & (@as(u64, 1) << @as(u6, @intCast(k)))) != 0) continue;
+                        const cand_u: usize = events[ei + k].u;
+                        const ch = dag.nodes.items[cand_u].children();
+                        var ready = true;
+                        for (ch) |c| {
+                            if (state[c.index()] != 2) {
+                                ready = false;
+                                break;
+                            }
+                        }
+                        if (!ready) continue;
+                        var nv: i64 = if (rem_uses[cand_u] == 0 and !is_root[cand_u]) 0 else 1;
+                        var nb: i128 = if (rem_uses[cand_u] == 0 and !is_root[cand_u]) 0 else @as(i128, out_bytes[cand_u]);
+                        var nr: i64 = if (rem_uses[cand_u] == 0 and !is_root[cand_u]) 0 else @as(i64, out_regs[cand_u]);
+                        for (ch, 0..) |c, ci| {
+                            if (std.mem.indexOfScalar(Id, ch[0..ci], c) != null) continue;
+                            const cv = c.index();
+                            if (rem_uses[cv] == 1 and !is_root[cv]) {
+                                nv -= 1;
+                                nb -= @as(i128, out_bytes[cv]);
+                                nr -= @as(i64, out_regs[cv]);
+                            }
+                        }
+                        const rk = topo_rank[cand_u];
+                        const take = if (best_k == null)
+                            true
+                        else if (nv != best_nv)
+                            nv < best_nv
+                        else if (nb != best_nb)
+                            nb < best_nb
+                        else if (nr != best_nr)
+                            nr < best_nr
+                        else
+                            rk < best_rk;
+                        if (take) {
+                            best_k = k;
+                            best_nv = nv;
+                            best_nb = nb;
+                            best_nr = nr;
+                            best_rk = rk;
+                        }
+                    }
+                    const chosen_k = best_k orelse return error.DependencyViolation;
+                    done_mask |= (@as(u64, 1) << @as(u6, @intCast(chosen_k)));
+                    try Replay.startOp(
+                        events[ei + chosen_k].u,
+                        ev.time,
+                        dag,
+                        finishes,
+                        state,
+                        streams,
+                        out_bytes,
+                        scr_bytes,
+                        out_regs,
+                        scr_regs,
+                        rem_uses,
+                        is_root,
+                        pending_digest,
+                        live_slot,
+                        &occupied,
+                        &live_b,
+                        &live_r,
+                        &live_v,
+                        &peak_b,
+                        &peak_r,
+                        &peak_v,
+                        &completed,
+                        replayed_order,
+                        &replayed_pos,
+                    );
+                }
+            } else {
+                for (events[ei..ej]) |zev| {
+                    try Replay.startOp(
+                        zev.u,
+                        zev.time,
+                        dag,
+                        finishes,
+                        state,
+                        streams,
+                        out_bytes,
+                        scr_bytes,
+                        out_regs,
+                        scr_regs,
+                        rem_uses,
+                        is_root,
+                        pending_digest,
+                        live_slot,
+                        &occupied,
+                        &live_b,
+                        &live_r,
+                        &live_v,
+                        &peak_b,
+                        &peak_r,
+                        &peak_v,
+                        &completed,
+                        replayed_order,
+                        &replayed_pos,
+                    );
+                }
+            }
+            ei = ej;
+        } else {
+            try Replay.startOp(
+                ev.u,
+                ev.time,
+                dag,
+                finishes,
+                state,
+                streams,
+                out_bytes,
+                scr_bytes,
+                out_regs,
+                scr_regs,
+                rem_uses,
+                is_root,
+                pending_digest,
+                live_slot,
+                &occupied,
+                &live_b,
+                &live_r,
+                &live_v,
+                &peak_b,
+                &peak_r,
+                &peak_v,
+                &completed,
+                replayed_order,
+                &replayed_pos,
+            );
+            ei += 1;
+        }
+    }
+    if (completed != n or replayed_pos != n) return error.InvalidSchedule;
+
+    for (0..n) |u| {
+        if (pending_digest[u] != expected_digest[u]) return error.SemanticEquivalenceMismatch;
+        if (is_root[u]) {
+            if (live_slot[u] == null or live_slot[u].? != expected_digest[u]) return error.SemanticEquivalenceMismatch;
+        } else {
+            if (live_slot[u] != null) return error.InvalidSchedule;
+        }
+    }
+    var replay_root_h = std.hash.Wyhash.init(0x6732_7007_5e11_c0de);
+    replay_root_h.update(std.mem.asBytes(&root_len_u64));
+    for (dag.roots.items) |r| {
+        const rv = live_slot[r.index()] orelse return error.SemanticEquivalenceMismatch;
+        replay_root_h.update(std.mem.asBytes(&rv));
+    }
+    if (replay_root_h.final() != expected_root_digest) return error.SemanticEquivalenceMismatch;
+
+    return .{
+        .metrics = .{
+            .makespan = makespan,
+            .cost = cost,
+            .peak_bytes = @intCast(peak_b),
+            .peak_regs = @intCast(peak_r),
+            .peak_live_values = peak_v,
+        },
+        .semantic_digest = expected_root_digest,
+    };
+}
+
+/// Bounded native asynchronous schedule refinement over an already-selected fixed `DagExpr(L)`,
+/// reusing `HardwareScheduleExtractor`'s Birkhoff frontier + branch-and-bound engine without
+/// inserting into an `EGraph` or merging distinct DAG operations.
+///
+/// Strict guarantees:
+///   - Fail-closed validation of `dag` and the input schedule (rejects cycles, invalid masks,
+///     positive-duration collapse, precedence/overlap violations, and over-budget baselines).
+///   - Preserves exact node/root dataflow digest (`semantic_digest` Wyhash equality) and never
+///     worsens makespan (`refined_metrics.makespan <= baseline_metrics.makespan`).
+///   - Reports `is_exact = false` and `search_complete = false` for every bounded run
+///     (`max_states > 0`) and whenever search hits a limit (`hit_limit = true`).
+pub fn refineDagHardwareSchedule(
+    comptime L: type,
+    comptime CF: type,
+    allocator: Allocator,
+    dag: *const lang.DagExpr(L),
+    cf: *const CF,
+    base_starts: []const f64,
+    base_finishes: []const f64,
+    base_streams: []const u8,
+    config: HwDagRefineConfig,
+) HwDagRefineError!HwDagRefineResult {
+    return refineDagHardwareScheduleWithBaseOrder(
+        L,
+        CF,
+        allocator,
+        dag,
+        cf,
+        base_starts,
+        base_finishes,
+        base_streams,
+        null,
+        config,
+    );
+}
+
+pub fn refineDagHardwareScheduleWithBaseOrder(
+    comptime L: type,
+    comptime CF: type,
+    allocator: Allocator,
+    dag: *const lang.DagExpr(L),
+    cf: *const CF,
+    base_starts: []const f64,
+    base_finishes: []const f64,
+    base_streams: []const u8,
+    base_order_hint: ?[]const u32,
+    config: HwDagRefineConfig,
+) HwDagRefineError!HwDagRefineResult {
+    if (config.num_streams == 0 or config.num_streams > 2) return error.InvalidStreams;
+    const n = dag.nodes.items.len;
+    if (n == 0 or dag.roots.items.len == 0) return error.InvalidGraph;
+    if (config.max_vertices == 0 or n > config.max_vertices) return error.GraphTooLarge;
+    if (std.math.isNan(config.makespan_budget) or config.makespan_budget == -std.math.inf(f64)) return error.InvalidCost;
+    if (config.makespan_budget < 0.0) return error.InfeasibleBudget;
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 1. Strictly verify the input DAG and incumbent schedule fail-closed, capturing canonical causal order.
+    const base_order = try a.alloc(u32, n);
+    const base_ver = try verifyDagScheduleStrictImpl(
+        L,
+        CF,
+        allocator,
+        cf,
+        dag,
+        base_starts,
+        base_finishes,
+        base_streams,
+        base_order_hint,
+        config.num_streams,
+        base_order,
+    );
+    if (base_ver.metrics.peak_bytes > config.memory_budget or
+        base_ver.metrics.peak_regs > config.register_budget or
+        base_ver.metrics.peak_live_values > config.max_live_values or
+        base_ver.metrics.makespan > config.makespan_budget + 1e-12)
+    {
+        return error.InfeasibleBudget;
+    }
+
+    const eff_mem = if (config.cap_to_incumbent_peaks) @min(config.memory_budget, base_ver.metrics.peak_bytes) else config.memory_budget;
+    const eff_reg = if (config.cap_to_incumbent_peaks) @min(config.register_budget, base_ver.metrics.peak_regs) else config.register_budget;
+    const eff_val = if (config.cap_to_incumbent_peaks) @min(config.max_live_values, base_ver.metrics.peak_live_values) else config.max_live_values;
+
+    // 2. Construct the single-job fixed-DAG problem for `HardwareScheduleExtractor.runJobShared`.
+    const NoAnalysis = @import("analysis.zig").NoAnalysis;
+    const Ext = HardwareScheduleExtractor(L, NoAnalysis, CF);
+
+    const classes = try a.alloc(Ext.Class, n);
+    const cands = try a.alloc(Ext.Candidate, n);
+    const fixed = try a.alloc(u32, n);
+    const active = try a.alloc(bool, n);
+    const pinned = try a.alloc(bool, n);
+    @memset(active, true);
+    @memset(pinned, false);
+
+    const roots_u32 = try a.alloc(u32, dag.roots.items.len);
+    for (dag.roots.items, 0..) |r, ri| {
+        roots_u32[ri] = @intCast(r.index());
+        pinned[r.index()] = true;
+    }
+
+    const rank = try a.alloc(u32, n);
+    var edges: std.ArrayList([2]u32) = .empty;
+    for (dag.nodes.items, 0..) |*node, u| {
+        rank[u] = @intCast(u);
+        var uniq: std.ArrayList(u32) = .empty;
+        for (node.children()) |c| {
+            const ci: u32 = @intCast(c.index());
+            if (std.mem.indexOfScalar(u32, uniq.items, ci) == null) {
+                try uniq.append(a, ci);
+                if (n <= 128) try edges.append(a, .{ @intCast(u), ci });
+            }
+        }
+        std.mem.sort(u32, uniq.items, {}, std.sort.asc(u32));
+
+        classes[u] = .{ .slot = u, .start = @intCast(u), .len = 1 };
+        fixed[u] = @intCast(u);
+        cands[u] = .{
+            .node = @intCast(u),
+            .cost = try readDuration(cf, node),
+            .out_bytes = try readOutputBytes(cf, node),
+            .scr_bytes = try readScratchBytes(CF, cf, node),
+            .out_regs = try readOutputRegs(CF, cf, node),
+            .scr_regs = try readScratchRegs(CF, cf, node),
+            .stream_mask = try readStrictRefineStreamMask(CF, cf, node, config.num_streams),
+            .children = uniq.items,
+            .alias_child = null,
+            .alias_arg = null,
+            .required_alias = false,
+        };
+    }
+
+    // Use min-fill tie-break ranking on small graphs; deterministic node-index tie-break on large DAGs
+    // avoids `O(N^2)` elimination overhead while keeping critical-path `min_tail` as primary priority.
+    if (n <= 128) {
+        const mfo = try tw.minFillOrdering(a, n, edges.items);
+        @memcpy(rank, mfo.rank);
+    }
+    const prob = Ext.Problem{
+        .classes = classes,
+        .candidates = cands,
+        .roots = roots_u32,
+        .pinned = pinned,
+        .rank = rank,
+    };
+    const job = Ext.Job{ .fixed = fixed, .active = active };
+    const sched_cfg = HwScheduleConfig{
+        .num_streams = config.num_streams,
+        .memory_budget = eff_mem,
+        .register_budget = eff_reg,
+        .max_live_values = eff_val,
+        .allow_in_place = false,
+        .max_states = config.max_states,
+        .max_choice_branches = 1,
+        .max_vertices = config.max_vertices,
+        .pool = null,
+    };
+
+    var job_res = Ext.runJobShared(
+        allocator,
+        sched_cfg,
+        prob,
+        job,
+        config.max_states,
+        base_ver.metrics.makespan,
+        true,
+    );
+    defer job_res.deinit(allocator);
+    if (job_res.err) |e| return e;
+    if (!job_res.acyclic) return error.CycleDetected;
+
+    const out_starts = try allocator.alloc(f64, n);
+    errdefer allocator.free(out_starts);
+    const out_finishes = try allocator.alloc(f64, n);
+    errdefer allocator.free(out_finishes);
+    const out_streams = try allocator.alloc(u8, n);
+    errdefer allocator.free(out_streams);
+    const out_order = try allocator.alloc(u32, n);
+    errdefer allocator.free(out_order);
+
+    var improved = false;
+    var accepted_metrics = base_ver.metrics;
+
+    if (job_res.has_solution) {
+        if (job_res.steps.len != n) return error.InvalidSchedule;
+        const step_pos = try a.alloc(u32, n);
+        @memset(step_pos, invalid);
+        for (job_res.steps, 0..) |st, si| {
+            if (st.u >= n or step_pos[st.u] != invalid or st.alias != null) return error.InvalidSchedule;
+            if (!std.math.isFinite(st.start) or !std.math.isFinite(st.finish) or st.start < 0.0 or st.finish < st.start) {
+                return error.InvalidSchedule;
+            }
+            step_pos[st.u] = @intCast(si);
+            out_starts[st.u] = st.start;
+            out_finishes[st.u] = st.finish;
+            out_streams[st.u] = st.stream;
+            out_order[si] = st.u;
+        }
+
+        // Canonicalize witness launch order so zero-duration ops at timestamp `t` always precede
+        // positive-duration ops at `t` while preserving the search engine's exact causal relative
+        // ordering among same-timestamp zero-duration ops.
+        const OrderSort = struct {
+            st: []const f64,
+            fn_t: []const f64,
+            pos: []const u32,
+            fn lt(ctx: @This(), x: u32, y: u32) bool {
+                if (ctx.st[x] != ctx.st[y]) return ctx.st[x] < ctx.st[y];
+                const xz = ctx.fn_t[x] == ctx.st[x];
+                const yz = ctx.fn_t[y] == ctx.st[y];
+                if (xz != yz) return xz;
+                return ctx.pos[x] < ctx.pos[y];
+            }
+        };
+        std.mem.sort(u32, out_order, OrderSort{ .st = out_starts, .fn_t = out_finishes, .pos = step_pos }, OrderSort.lt);
+
+        // Fail-closed strict verification (topological acyclicity, strict duration consistency,
+        // precedence, non-overlap, exact causal peak replay in witness order, and root Wyhash digest).
+        const cand_ver = try verifyDagScheduleStrictOrdered(
+            L,
+            CF,
+            allocator,
+            cf,
+            dag,
+            out_starts,
+            out_finishes,
+            out_streams,
+            out_order,
+            config.num_streams,
+        );
+        if (cand_ver.semantic_digest != base_ver.semantic_digest or
+            @abs(cand_ver.metrics.cost - base_ver.metrics.cost) > 1e-9)
+        {
+            return error.SemanticEquivalenceMismatch;
+        }
+        if (cand_ver.metrics.peak_bytes > eff_mem or
+            cand_ver.metrics.peak_regs > eff_reg or
+            cand_ver.metrics.peak_live_values > eff_val or
+            cand_ver.metrics.makespan > config.makespan_budget + 1e-12)
+        {
+            return error.InvalidSchedule;
+        }
+
+        if (cand_ver.metrics.makespan <= base_ver.metrics.makespan and
+            Ext.betterMetrics(cand_ver.metrics, base_ver.metrics))
+        {
+            improved = true;
+            accepted_metrics = cand_ver.metrics;
+        }
+    }
+
+    if (!improved) {
+        @memcpy(out_starts, base_starts);
+        @memcpy(out_finishes, base_finishes);
+        @memcpy(out_streams, base_streams);
+        @memcpy(out_order, base_order);
+        const check_base = try verifyDagScheduleStrictOrdered(
+            L,
+            CF,
+            allocator,
+            cf,
+            dag,
+            out_starts,
+            out_finishes,
+            out_streams,
+            out_order,
+            config.num_streams,
+        );
+        if (check_base.semantic_digest != base_ver.semantic_digest or
+            check_base.metrics.makespan != base_ver.metrics.makespan or
+            check_base.metrics.peak_bytes != base_ver.metrics.peak_bytes or
+            check_base.metrics.peak_regs != base_ver.metrics.peak_regs or
+            check_base.metrics.peak_live_values != base_ver.metrics.peak_live_values)
+        {
+            return error.SemanticEquivalenceMismatch;
+        }
+        accepted_metrics = check_base.metrics;
+    }
+
+    const hit_limit = job_res.limited;
+    // Honest completeness: only `max_states == 0` with `!hit_limit` certifies exhaustive
+    // fixed-DAG event-search completion; bounded runs always report heuristic flags!
+    const exact_fixed = (config.max_states == 0) and !hit_limit and config.num_streams <= 2;
+
+    return .{
+        .starts = out_starts,
+        .finishes = out_finishes,
+        .streams = out_streams,
+        .order = out_order,
+        .baseline_metrics = base_ver.metrics,
+        .refined_metrics = accepted_metrics,
+        .semantic_digest = base_ver.semantic_digest,
+        .search_states = job_res.states,
+        .is_exact = exact_fixed,
+        .search_complete = exact_fixed,
+        .hit_limit = hit_limit,
+        .kept_incumbent = !improved,
+        .improved = improved,
+        .witness_validated = true,
     };
 }

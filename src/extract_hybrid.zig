@@ -36,6 +36,7 @@ const egraph_mod = @import("egraph.zig");
 const extract_mod = @import("extract.zig");
 const treewidth_mod = @import("treewidth.zig");
 const branch_cut_mod = @import("extract_branch_cut.zig");
+const hw_sched = @import("extract_schedule.zig");
 const ParallelPool = @import("parallel.zig").ParallelPool;
 
 pub const HybridExtractError = extract_mod.ExtractError || error{
@@ -4695,7 +4696,8 @@ pub fn verifyHybridHwSchedule(
         const eff_mask: u8 = if (ns == 1) 0b01 else mask;
         if ((eff_mask & (@as(u8, 1) << @as(u3, @intCast(op.stream)))) == 0) return error.StreamMaskViolation;
 
-        const dur = costToF64(HwCostFn.Cost, cost_fn.nodeCost(nd));
+        const raw_c = cost_fn.nodeCost(nd);
+        const dur = costToF64(@TypeOf(raw_c), raw_c);
         if (op.start_time < -1e-9 or @abs((op.end_time - op.start_time) - dur) > 1e-6) return error.InvalidSchedule;
 
         starts[op.node_idx] = op.start_time;
@@ -6876,5 +6878,237 @@ pub noinline fn extractHybridHwPareto(
         .local_exact = core.is_exact,
         .barrier_segmented = barrier_segmented,
         .stats = stats,
+    };
+}
+
+// ============================================================================
+// G32: Opt-In Native Cross-Separator Asynchronous Refinement over a Selected
+//      `HybridHwParetoPoint` (Reusing `extract_schedule`)
+// ============================================================================
+
+pub const HybridHwRefineError = hw_sched.HwDagRefineError || HybridHwVerifyError;
+
+pub const HybridHwRefineConfig = struct {
+    /// Number of concurrent non-preemptive hardware streams (`1` or `2`).
+    num_streams: u8 = 2,
+    /// Hard ceiling on peak live SRAM/VRAM bytes (`outputBytes + active scratchBytes`).
+    memory_budget: u64 = std.math.maxInt(u64),
+    /// Hard ceiling on peak live registers (`outputRegs + active scratchRegs`).
+    register_budget: u32 = std.math.maxInt(u32),
+    /// Hard ceiling on simultaneous live values.
+    max_live_values: u32 = std.math.maxInt(u32),
+    /// Hard ceiling on dual-stream makespan.
+    makespan_budget: f64 = std.math.inf(f64),
+    /// When true (default), tighten peak bytes/regs/live-values to `min(budget, baseline_peak)`
+    /// so cross-separator overlap never inflates peak footprint relative to the input point.
+    cap_to_incumbent_peaks: bool = true,
+    /// Bounded frontier memo state budget (`> 0` = bounded heuristic; `0` = unbounded fixed-DAG search).
+    max_states: usize = 512,
+    /// Maximum supported selected-DAG vertex count.
+    max_vertices: usize = 4096,
+    /// Deprecated advisory field retained only for source compatibility. Single-point fixed-DAG
+    /// refinement NEVER promotes this flag into global e-graph `is_exact` or `search_complete`
+    /// (both are unconditionally `false`; inspect `fixed_dag_exact` for fixed-DAG completeness).
+    source_is_exact: bool = false,
+};
+
+pub fn HybridHwRefineResult(comptime Language: type) type {
+    return struct {
+        point: HybridHwParetoPoint(Language),
+        baseline_metrics: hw_sched.HwScheduleMetrics,
+        refined_metrics: hw_sched.HwScheduleMetrics,
+        /// Deterministic structural/dataflow Wyhash digest across all `point.dag.roots`.
+        semantic_digest: u64,
+        search_states: usize,
+        /// Unrestricted global e-graph optimality: ALWAYS `false` because refining one already-selected
+        /// fixed DAG cannot certify global optimality across unvisited equivalent e-graph choices.
+        is_exact: bool,
+        /// Unrestricted global e-graph search completeness: ALWAYS `false` for single-DAG refinement.
+        search_complete: bool,
+        /// True ONLY when `max_states == 0` and the fixed-DAG search over this selected DAG completed
+        /// without state truncation (`!hit_limit`).
+        fixed_dag_exact: bool,
+        /// True when `max_states` truncated fixed-DAG frontier search.
+        hit_limit: bool,
+        /// True when the verified input schedule was kept (`refined_makespan == baseline_makespan`).
+        kept_incumbent: bool,
+        /// True when a strictly better global schedule replaced the barrier-segmented input schedule.
+        improved: bool,
+        /// Always true on returned results (fail-closed verification on both input and output).
+        witness_validated: bool,
+
+        pub fn deinit(self: *@This(), allocator: Allocator) void {
+            self.point.deinit(allocator);
+            self.* = undefined;
+        }
+    };
+}
+
+/// Refines a single caller-selected `HybridHwParetoPoint` across separator boundaries using
+/// `extract_schedule.refineDagHardwareSchedule`, eliminating artificial fork/join barriers while
+/// preserving exact node identity, structural/dataflow Wyhash digest, and hard memory/register/live-value budgets.
+/// Always reports `is_exact = false` and `search_complete = false` for global e-graph optimality;
+/// see `fixed_dag_exact` for fixed-DAG search completeness.
+pub noinline fn refineHybridHwSchedule(
+    comptime Language: type,
+    comptime HwCostFn: type,
+    allocator: Allocator,
+    input: *const HybridHwParetoPoint(Language),
+    cost_fn: *const HwCostFn,
+    config: HybridHwRefineConfig,
+) HybridHwRefineError!HybridHwRefineResult(Language) {
+    _ = config.source_is_exact;
+    if (config.num_streams == 0 or config.num_streams > 2) return error.InvalidStreams;
+    const n = input.dag.nodes.items.len;
+    if (n == 0 or input.dag.roots.items.len == 0) return error.InvalidGraph;
+    if (config.max_vertices == 0 or n > config.max_vertices) return error.GraphTooLarge;
+    if (input.schedule.len != n) return error.InvalidSchedule;
+
+    const seen = try allocator.alloc(bool, n);
+    defer allocator.free(seen);
+    @memset(seen, false);
+    const base_starts = try allocator.alloc(f64, n);
+    defer allocator.free(base_starts);
+    const base_finishes = try allocator.alloc(f64, n);
+    defer allocator.free(base_finishes);
+    const base_streams = try allocator.alloc(u8, n);
+    defer allocator.free(base_streams);
+    const sched_pos = try allocator.alloc(u32, n);
+    defer allocator.free(sched_pos);
+    const base_order = try allocator.alloc(u32, n);
+    defer allocator.free(base_order);
+
+    for (input.schedule, 0..) |op, pos| {
+        if (op.node_idx >= n or seen[op.node_idx]) return error.InvalidSchedule;
+        if (op.stream >= config.num_streams) return error.StreamMaskViolation;
+        if (!std.math.isFinite(op.start_time) or !std.math.isFinite(op.end_time) or op.start_time < 0.0 or op.end_time < op.start_time) {
+            return error.InvalidSchedule;
+        }
+        seen[op.node_idx] = true;
+        base_starts[op.node_idx] = op.start_time;
+        base_finishes[op.node_idx] = op.end_time;
+        base_streams[op.node_idx] = op.stream;
+        sched_pos[op.node_idx] = @intCast(pos);
+        base_order[pos] = op.node_idx;
+    }
+
+    // Preserve `input.schedule`'s relative zero-duration launch order whenever it forms a valid
+    // causal order over `input.dag`; otherwise defer tie-breaking to `verifyDagScheduleStrict`.
+    const BaseOrdSort = struct {
+        st: []const f64,
+        fn_t: []const f64,
+        pos: []const u32,
+        fn lt(ctx: @This(), x: u32, y: u32) bool {
+            if (ctx.st[x] != ctx.st[y]) return ctx.st[x] < ctx.st[y];
+            const xz = ctx.fn_t[x] == ctx.st[x];
+            const yz = ctx.fn_t[y] == ctx.st[y];
+            if (xz != yz) return xz;
+            return ctx.pos[x] < ctx.pos[y];
+        }
+    };
+    std.mem.sort(u32, base_order, BaseOrdSort{ .st = base_starts, .fn_t = base_finishes, .pos = sched_pos }, BaseOrdSort.lt);
+    for (base_order, 0..) |u, pos| sched_pos[u] = @intCast(pos);
+    var base_order_is_causal = true;
+    outer: for (input.dag.nodes.items, 0..) |*nd, u| {
+        for (nd.children()) |c| {
+            if (!c.isValid() or c.index() >= n or sched_pos[c.index()] >= sched_pos[u]) {
+                base_order_is_causal = false;
+                break :outer;
+            }
+        }
+    }
+
+    var dag_res = try hw_sched.refineDagHardwareScheduleWithBaseOrder(
+        Language,
+        HwCostFn,
+        allocator,
+        &input.dag,
+        cost_fn,
+        base_starts,
+        base_finishes,
+        base_streams,
+        if (base_order_is_causal) base_order else null,
+        .{
+            .num_streams = config.num_streams,
+            .memory_budget = config.memory_budget,
+            .register_budget = config.register_budget,
+            .max_live_values = config.max_live_values,
+            .makespan_budget = config.makespan_budget,
+            .cap_to_incumbent_peaks = config.cap_to_incumbent_peaks,
+            .max_states = config.max_states,
+            .max_vertices = config.max_vertices,
+        },
+    );
+    defer dag_res.deinit(allocator);
+
+    // Clone the fixed selected `DagExpr(Language)` cleanly (preserving exact node order & roots).
+    var out_dag = lang_mod.DagExpr(Language){};
+    errdefer out_dag.deinit(allocator);
+    try out_dag.nodes.ensureTotalCapacity(allocator, n);
+    try out_dag.roots.ensureTotalCapacity(allocator, input.dag.roots.items.len);
+    for (input.dag.nodes.items) |nd| {
+        var cloned = try lang_mod.cloneNode(Language, nd, allocator);
+        errdefer lang_mod.deinitNode(Language, &cloned, allocator);
+        out_dag.nodes.appendAssumeCapacity(cloned);
+    }
+    for (input.dag.roots.items) |r| {
+        out_dag.roots.appendAssumeCapacity(r);
+    }
+
+    // Emit `out_sched` in the verified canonical causal order (`dag_res.order`).
+    const out_sched = try allocator.alloc(HybridHwOp, n);
+    errdefer allocator.free(out_sched);
+    for (dag_res.order, 0..) |u, pos| {
+        out_sched[pos] = .{
+            .node_idx = u,
+            .stream = dag_res.streams[u],
+            .start_time = dag_res.starts[u],
+            .end_time = dag_res.finishes[u],
+        };
+    }
+
+    // Fail-closed ordered verification on the owned output `DagExpr` and `HybridHwOp` schedule!
+    const strict_vm = try hw_sched.verifyDagScheduleStrictOrdered(
+        Language,
+        HwCostFn,
+        allocator,
+        cost_fn,
+        &out_dag,
+        dag_res.starts,
+        dag_res.finishes,
+        dag_res.streams,
+        dag_res.order,
+        config.num_streams,
+    );
+    if (strict_vm.semantic_digest != dag_res.semantic_digest or
+        strict_vm.metrics.makespan > dag_res.baseline_metrics.makespan or
+        strict_vm.metrics.peak_bytes != dag_res.refined_metrics.peak_bytes or
+        strict_vm.metrics.peak_regs != dag_res.refined_metrics.peak_regs or
+        strict_vm.metrics.peak_live_values != dag_res.refined_metrics.peak_live_values)
+    {
+        return error.InvalidSchedule;
+    }
+
+    const fixed_dag_exact = dag_res.search_complete;
+
+    return .{
+        .point = .{
+            .dag = out_dag,
+            .schedule = out_sched,
+            .cost = strict_vm.metrics.cost,
+            .peak_bytes = strict_vm.metrics.peak_bytes,
+            .makespan = strict_vm.metrics.makespan,
+        },
+        .baseline_metrics = dag_res.baseline_metrics,
+        .refined_metrics = strict_vm.metrics,
+        .semantic_digest = strict_vm.semantic_digest,
+        .search_states = dag_res.search_states,
+        .is_exact = false,
+        .search_complete = false,
+        .fixed_dag_exact = fixed_dag_exact,
+        .hit_limit = dag_res.hit_limit,
+        .kept_incumbent = dag_res.kept_incumbent,
+        .improved = dag_res.improved,
+        .witness_validated = true,
     };
 }
