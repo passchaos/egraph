@@ -1026,3 +1026,54 @@ git diff --check
 "$ZIG" build bench -Doptimize=ReleaseFast
 "$ZIG" build bench-vs -Doptimize=ReleaseFast
 ```
+
+---
+
+## G29 (`v2.3.0`): Exact Multi-Root & Pareto Hybrid `k <= 3`, Parallel `ReadOnlyView` `EGRPH05`, and 16-Delta `ReadOnlyDeltaChain`
+
+G29 delivers **`egraph v2.3.0`** (zero external dependencies in `build.zig.zon`, Zig `0.16.0`, 100% consumer API compatibility for `Axiom`/`Forge`/`Elen`, `src/proof_verifier.zig` completely untouched at **248 lines < 250**):
+
+1. **Multi-Root + Hardware-Constrained Pareto Hybrid `k <= 3` Exact Extractor (`src/extract_hybrid.zig`):**
+   - Extends `Hybrid` `k <= 3` decomposition to arbitrary multi-root graphs (`roots.len >= 1`, including dual-head outputs `(logits, kv_out)` and multi-depth backprop training roots `(loss, grad_W1, ...)` tapped across intermediate segments) via root-agnostic lower-flood cut verification and zero-indegree BFS seeding.
+   - Adds **`extractHybridPareto`** and **`extractHybridBudgeted`** with a **structural-factorized exact pocket Pareto solver** (grouping intra-class identical-children alternatives into `SigGroup`s so BnB branches only on distinct structural child-sets and computes exact Minkowski sums at each acyclic leaf), exact global Minkowski-sum Chain DP across `k <= 3` boundary masks, and parallel `ParallelPool` DAG stitching (`1T == 4T` bit-exact!).
+2. **Parallel `ParallelPool` `ReadOnlyView` `EGRPH05` Compressed-Space Queries (`src/readonly_view.zig`):**
+   - Exploits the exact byte-alignment identity **`8 * bw bits == bw bytes`** (`bw ∈ 1..16`) for zero-branch comptime 8-wide ARM64 NEON bit-packed range counting (`countBitpackedComptime`) and `(min, max, sum)` aggregation (`aggBitpackedComptime`), paired with zero-allocation cache-line-padded `ParallelPool` sharding in **`scanRangeParallel`**, **`ReadOnlySemiJoin.countAllParallel`**, **`groupBySortedSummaryParallel`**, and deterministic **`groupBySortedParallel`**.
+   - Pushes 2,000,000-row compressed `EGRPH05` analytics from `4.49 ms` (`1T`) down to **`0.530–1.032 ms` (`8T`, up to `8.47×` scaling)** and 200,000-row queries down to **`113–133 µs` (`4T`)** at **`10.11–10.36 MiB` Peak RSS** (`0` heap allocations!).
+3. **Zero-Copy 16-Delta `ReadOnlyDeltaChain` + `compactDeltaChainToV5` & C99/CLI `v2.3.0` (`src/readonly_view.zig`, `src/snapshot.zig`, `include/egraph.h`, `src/c_abi.zig`, `src/cli.zig`, `src/cli_dsl.zig`):**
+   - Extends `captureDeltaBase` and `applyDatabaseDeltaSnapshot` to support arbitrary SHA-256-chained `EGRPH04 -> EGRPH04` append logs over `EGRPH05`/`EGRPH03` base snapshots.
+   - Adds zero-allocation **`ReadOnlyDeltaChain`** (`0..16` deltas) cryptographically verifying every SHA-256 link at `open()`, performing `O(base/P + total_delta)` parallel NEON range scans + exact `O(delta)` deduplicated base-row corrections + Semi-Join + Group-By across stacked appends, deletes (including deletes of earlier-delta rows), and repeated semilattice updates, plus 1-call **`compactDeltaChainToV5`**.
+   - Exports the full G29 C99 ABI (`egraph_extract_hybrid_pareto`, `egraph_ro_scan_range_parallel`, `egraph_ro_semi_join_parallel`, `egraph_ro_group_by_summary_parallel`, `egraph_rel_save_delta_chained`, `egraph_delta_chain_*`, `egraph_rel_compact_delta_chain_v5`) and CLI `v2.3.0` commands (`extract-hybrid-pareto`, `ro-range-par`, `ro-groupby-par`, `save-db-delta-chain`, `ro-chain-range`, `compact-delta-chain`).
+
+### 1. Paired Head-to-Head Results (3 Linux `wait4` Trials)
+
+Comparing standalone ReleaseFast Zig G29 (`bench/g29.zig` + isolated child `wait4` runner) against unmodified Rust `egglog 3.0.0` (`04249aea`, `--release`) via [`bench/egg_egglog_g29_v23_pareto_par_ro_chain.rs`](bench/egg_egglog_g29_v23_pareto_par_ro_chain.rs):
+
+| Workload (3 paired `wait4` trials) | **Zig `egraph v2.3.0` ReleaseFast** | Unmodified Rust `egglog 3.0.0 --release` / Baseline | Speedup & RSS Advantage |
+| --- | ---: | ---: | --- |
+| **G29a.1 3-Highway `64L+1×(6×4 Cyc)` (`3R, 225 cls, k3=1`)** | **`1T: 1.51–1.58 ms · 4T: 0.93–0.96 ms · Budgeted: 0.68–0.72 ms`** (`43` exact Pareto pts) | N/A (no multi-root shared-DAG Pareto solver) | Proven **`exact=true`**, `1T == 4T` bit-exact |
+| **G29a.2 3-Highway `256L+4×(6×4 Cyc)` (`3R, 870 cls, k3=7`)** | **`1T: 15.05–15.64 ms · 4T: 6.95–7.25 ms`** (`184` exact Pareto pts, `exact=true`) | Structural-factorized pocket BnB + parallel stitching | **`2.10×–2.19×` 4T** (`1T == 4T` bit-exact) |
+| **G29b. Parallel RO `EGRPH05` (`200k` rows, `0.29 MiB`, 4T)** | **Query: `0.113–0.133 ms`** (proc wall `2.00–2.20 ms`, RSS **`10.11–10.36 MiB`**) | **`1,794.5–1,799.6 ms`** (proc wall `2,051.8–2,059.9 ms`, RSS **`290.38 MiB`**) | **`13,492×–15,926×` query (`933×–1,030×` proc wall) & `28.0×–28.7×` less RSS** |
+| **G29b. Parallel RO `EGRPH05` (`2,000,000` rows, `2.94 MiB`, 8T)** | **`1T: 4.49 ms · 4T: 0.99 ms · 8T: 0.530–1.032 ms`** (proc wall `5.04–5.97 ms`, RSS **`10.36 MiB`**) | Uncompressed `EGRPH03` `1T`: `11.0 ms` | **Up to `8.47×` 8T scaling, sub-millisecond 2M-row analytics** |
+| **G29c. 16-Delta `ReadOnlyDeltaChain` (`200k` v5 + `10.3 KiB` log, 4T)** | **Open+16×SHA: `0.208–0.216 ms` · Query: `0.154–0.156 ms` (`0.363–0.371 ms` total)** · Compact `14.0–19.1 ms` (RSS **`10.36 MiB`**) | **`1,711.1–1,715.4 ms`** (proc wall `2,009.4–2,016.8 ms`, RSS **`351.62 MiB`**) | **`4,622×–4,714×` query (`904×–966×` proc wall) & `33.9×` less RSS** |
+
+### 2. Final G29 (`v2.3.0`) Validation & Reproducible Commands
+
+- **Debug & ReleaseSafe full suite:** **216/216 passed** (0 leaks), including brute-force multi-root Pareto oracle parity, `1T==4T==8T` parallel `ReadOnlyView` parity across all 4 `EGRPH05` encodings & deleted rows, 16-delta SHA-256 chain parity & tamper/reorder rejection, & exhaustive `checkAllAllocationFailures` OOM across all 3 G29 pillars.
+- **Standalone `ProofVerifier` size:** **248 lines** (`< 250` lines, completely untouched).
+- **ReleaseSafe build:** **8/8 steps** (`zig-out/bin/egraph` v2.3.0, `libegraph.a`, `libegraph.so`, `include/egraph.h`).
+- **Strict C99 dynamic link:** `cc -std=c99 -O2 -Wall -Wextra -Werror` passes all **15/15** suites: `bench/c99_g14.c` through `bench/c99_g29.c` (`C99_G29_PARETO_PAR_RO_DELTA_CHAIN_OK`).
+- **CLI v2.3.0 checks:** `--version` (`2.3.0`), **19/19** `bench/dsl/*.eg` scripts (incl. `g29_v23_showcase.eg`), `--format json` positive & negative error JSON (`SnapshotIoError`, exit `1`).
+
+```bash
+cd /home/passchaos/project-z/egraph
+ZIG=/nav_env/tmp/opencode/zig-aarch64-linux-0.16.0/zig
+wc -l src/proof_verifier.zig
+"$ZIG" fmt --check src/ bench/ build.zig build.zig.zon
+/nav_env/.cargo/bin/rustfmt --check bench/*.rs
+git diff --check
+"$ZIG" build test --summary all
+"$ZIG" build test -Doptimize=ReleaseSafe --summary all
+"$ZIG" build -Doptimize=ReleaseSafe --summary all
+"$ZIG" build bench -Doptimize=ReleaseFast
+"$ZIG" build bench-vs -Doptimize=ReleaseFast
+```

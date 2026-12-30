@@ -4183,3 +4183,361 @@ pub export fn egraph_ro_col_encoding(
     out.* = @intFromEnum(tv.colEncoding(col));
     return EGRAPH_OK;
 }
+
+// ============================================================================
+// G29 (`v2.3.0`): Multi-Root Pareto Hybrid, Parallel ReadOnlyView, & DeltaChain
+// ============================================================================
+
+pub const EGraphDeltaChain = struct {
+    chain: ro_mod.ReadOnlyDeltaChain,
+};
+
+pub const EGraphHybridParetoPoint = extern struct {
+    cost: f64,
+    resource: u64,
+    num_nodes: usize,
+};
+
+pub const EGraphGroupBySummary = extern struct {
+    num_groups: u64,
+    total_rows: u64,
+    global_min: u32,
+    global_max: u32,
+    total_sum: u64,
+};
+
+pub export fn egraph_extract_hybrid_pareto(
+    handle: ?*const EGraphHandle,
+    roots: ?[*]const u32,
+    num_roots: usize,
+    op_costs: ?[*]const f64,
+    op_resources: ?[*]const u64,
+    num_ops: usize,
+    max_resource_budget: u64,
+    num_threads: usize,
+    out_points: ?[*]EGraphHybridParetoPoint,
+    max_points: usize,
+    out_num_points: ?*usize,
+    out_is_exact: ?*c_int,
+) callconv(.c) c_int {
+    const h = handle orelse return EGRAPH_ERR_INVALID_ARGS;
+    const rptr = roots orelse return EGRAPH_ERR_INVALID_ARGS;
+    const onp = out_num_points orelse return EGRAPH_ERR_INVALID_ARGS;
+    const oex = out_is_exact orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (num_roots == 0) return EGRAPH_ERR_INVALID_ARGS;
+    if (num_ops > 0 and (op_costs == null or op_resources == null)) return EGRAPH_ERR_INVALID_ARGS;
+
+    const alloc = defaultAllocator();
+    const id_roots = alloc.alloc(Id, num_roots) catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    defer alloc.free(id_roots);
+    for (0..num_roots) |i| id_roots[i] = Id.fromRaw(rptr[i]);
+
+    const CResCost = struct {
+        pub const Cost = f64;
+        costs: []const f64,
+        res: []const u64,
+        pub fn nodeCost(self: *const @This(), node: *const DynNode) f64 {
+            return if (node.op < self.costs.len) self.costs[node.op] else 1.0;
+        }
+        pub fn nodeResource(self: *const @This(), node: *const DynNode) u64 {
+            return if (node.op < self.res.len) self.res[node.op] else 1;
+        }
+    };
+    const cf = CResCost{
+        .costs = if (num_ops > 0) op_costs.?[0..num_ops] else &.{},
+        .res = if (num_ops > 0) op_resources.?[0..num_ops] else &.{},
+    };
+
+    var pool_opt: ?*parallel_mod.ParallelPool = null;
+    if (num_threads > 1) {
+        pool_opt = parallel_mod.ParallelPool.init(alloc, num_threads) catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    }
+    defer if (pool_opt) |p| p.deinit();
+
+    var res = hybrid_extract_mod.extractHybridPareto(DynNode, NoAnalysis, CResCost, alloc, &h.egraph, &cf, id_roots, .{
+        .max_resource_budget = max_resource_budget,
+        .pool = pool_opt,
+    }) catch |err| return switch (err) {
+        error.OutOfMemory => EGRAPH_ERR_OUT_OF_MEMORY,
+        error.InfeasibleBudget => EGRAPH_ERR_INFEASIBLE_BUDGET,
+        else => EGRAPH_ERR_INVALID_ARGS,
+    };
+    defer res.deinit(alloc);
+
+    onp.* = res.points.len;
+    oex.* = if (res.is_exact) 1 else 0;
+    if (out_points) |op| {
+        const to_copy = @min(res.points.len, max_points);
+        for (0..to_copy) |i| {
+            op[i] = .{
+                .cost = res.points[i].cost,
+                .resource = res.points[i].resource,
+                .num_nodes = res.points[i].dag.nodes.items.len,
+            };
+        }
+    }
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_ro_scan_range_parallel(
+    view: ?*const EGraphRoView,
+    table_idx: usize,
+    col: usize,
+    lo: u32,
+    hi: u32,
+    num_threads: usize,
+    out_count: ?*u64,
+) callconv(.c) c_int {
+    const v = view orelse return EGRAPH_ERR_INVALID_ARGS;
+    const oc = out_count orelse return EGRAPH_ERR_INVALID_ARGS;
+    const tv = v.view.table(table_idx) orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (col >= tv.arity) return EGRAPH_ERR_INVALID_ARGS;
+    const alloc = defaultAllocator();
+    var pool_opt: ?*parallel_mod.ParallelPool = null;
+    if (num_threads > 1) {
+        pool_opt = parallel_mod.ParallelPool.init(alloc, num_threads) catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    }
+    defer if (pool_opt) |p| p.deinit();
+    oc.* = tv.scanRangeParallel(col, lo, hi, pool_opt);
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_ro_semi_join_parallel(
+    view: ?*const EGraphRoView,
+    left_table: usize,
+    left_col: usize,
+    right_table: usize,
+    right_col: usize,
+    num_threads: usize,
+    out_count: ?*u64,
+) callconv(.c) c_int {
+    const v = view orelse return EGRAPH_ERR_INVALID_ARGS;
+    const oc = out_count orelse return EGRAPH_ERR_INVALID_ARGS;
+    const lt = v.view.table(left_table) orelse return EGRAPH_ERR_INVALID_ARGS;
+    const rt = v.view.table(right_table) orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (left_col >= lt.arity or right_col >= rt.arity) return EGRAPH_ERR_INVALID_ARGS;
+    const alloc = defaultAllocator();
+    var pool_opt: ?*parallel_mod.ParallelPool = null;
+    if (num_threads > 1) {
+        pool_opt = parallel_mod.ParallelPool.init(alloc, num_threads) catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    }
+    defer if (pool_opt) |p| p.deinit();
+    oc.* = ro_mod.ReadOnlySemiJoin.countAllParallel(lt, left_col, rt, right_col, pool_opt);
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_ro_group_by_summary_parallel(
+    view: ?*const EGraphRoView,
+    table_idx: usize,
+    key_col: usize,
+    val_col: usize,
+    num_threads: usize,
+    out_summary: ?*EGraphGroupBySummary,
+) callconv(.c) c_int {
+    const v = view orelse return EGRAPH_ERR_INVALID_ARGS;
+    const os = out_summary orelse return EGRAPH_ERR_INVALID_ARGS;
+    const tv = v.view.table(table_idx) orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (key_col >= tv.arity or val_col >= tv.arity) return EGRAPH_ERR_INVALID_ARGS;
+    const alloc = defaultAllocator();
+    var pool_opt: ?*parallel_mod.ParallelPool = null;
+    if (num_threads > 1) {
+        pool_opt = parallel_mod.ParallelPool.init(alloc, num_threads) catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    }
+    defer if (pool_opt) |p| p.deinit();
+    const s = tv.groupBySortedSummaryParallel(key_col, val_col, pool_opt);
+    os.* = .{
+        .num_groups = s.num_groups,
+        .total_rows = s.total_rows,
+        .global_min = s.global_min,
+        .global_max = s.global_max,
+        .total_sum = s.total_sum,
+    };
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_rel_save_delta_chained(
+    db: ?*const EGraphRelDb,
+    base_bytes: ?[*]const u8,
+    base_len: usize,
+    prior_delta_ptrs: ?[*]const ?[*]const u8,
+    prior_delta_lens: ?[*]const usize,
+    num_prior_deltas: usize,
+    omit_subsumed_rows: c_int,
+    out_delta_bytes: ?*?[*]u8,
+    out_delta_len: ?*usize,
+) callconv(.c) c_int {
+    const h = db orelse return EGRAPH_ERR_INVALID_ARGS;
+    const bp = base_bytes orelse return EGRAPH_ERR_INVALID_ARGS;
+    const ob = out_delta_bytes orelse return EGRAPH_ERR_INVALID_ARGS;
+    const ol = out_delta_len orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (num_prior_deltas > ro_mod.max_chain_deltas) return EGRAPH_ERR_INVALID_ARGS;
+    if (num_prior_deltas > 0 and (prior_delta_ptrs == null or prior_delta_lens == null)) return EGRAPH_ERR_INVALID_ARGS;
+
+    const alloc = defaultAllocator();
+    const base_slice = bp[0..base_len];
+    var base_db = snap.loadDatabaseSnapshot(alloc, base_slice) catch |err| return switch (err) {
+        error.OutOfMemory => EGRAPH_ERR_OUT_OF_MEMORY,
+        else => EGRAPH_ERR_INVALID_SNAPSHOT,
+    };
+    defer base_db.deinit();
+
+    var prev_slice = base_slice;
+    for (0..num_prior_deltas) |i| {
+        const dp = prior_delta_ptrs.?[i] orelse return EGRAPH_ERR_INVALID_ARGS;
+        const dl = prior_delta_lens.?[i];
+        const ds = dp[0..dl];
+        _ = snap.applyDatabaseDeltaSnapshot(alloc, &base_db, prev_slice, ds) catch |err| return switch (err) {
+            error.OutOfMemory => EGRAPH_ERR_OUT_OF_MEMORY,
+            else => EGRAPH_ERR_INVALID_SNAPSHOT,
+        };
+        prev_slice = ds;
+    }
+
+    var marker = snap.captureDeltaBase(alloc, &base_db, prev_slice) catch |err| return switch (err) {
+        error.OutOfMemory => EGRAPH_ERR_OUT_OF_MEMORY,
+        else => EGRAPH_ERR_INVALID_SNAPSHOT,
+    };
+    defer marker.deinit(alloc);
+
+    const bytes = snap.saveDatabaseDeltaSnapshot(alloc, &h.db, &marker, .{
+        .omit_subsumed_rows = omit_subsumed_rows != 0,
+    }) catch |err| return switch (err) {
+        error.OutOfMemory => EGRAPH_ERR_OUT_OF_MEMORY,
+        else => EGRAPH_ERR_INVALID_SNAPSHOT,
+    };
+    ob.* = if (bytes.len > 0) bytes.ptr else null;
+    ol.* = bytes.len;
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_delta_chain_open(
+    base_bytes: ?[*]const u8,
+    base_len: usize,
+    delta_ptrs: ?[*]const ?[*]const u8,
+    delta_lens: ?[*]const usize,
+    num_deltas: usize,
+    verify_sha256: c_int,
+) callconv(.c) ?*EGraphDeltaChain {
+    const bp = base_bytes orelse return null;
+    if (num_deltas > ro_mod.max_chain_deltas) return null;
+    if (num_deltas > 0 and (delta_ptrs == null or delta_lens == null)) return null;
+
+    var slices: [ro_mod.max_chain_deltas][]const u8 = undefined;
+    for (0..num_deltas) |i| {
+        const dp = delta_ptrs.?[i] orelse return null;
+        slices[i] = dp[0..delta_lens.?[i]];
+    }
+
+    const ch = ro_mod.ReadOnlyDeltaChain.open(bp[0..base_len], slices[0..num_deltas], .{
+        .verify_sha256 = verify_sha256 != 0,
+    }) catch return null;
+
+    const alloc = defaultAllocator();
+    const box = alloc.create(EGraphDeltaChain) catch return null;
+    box.* = .{ .chain = ch };
+    return box;
+}
+
+pub export fn egraph_delta_chain_free(chain: ?*EGraphDeltaChain) callconv(.c) void {
+    const c = chain orelse return;
+    defaultAllocator().destroy(c);
+}
+
+pub export fn egraph_delta_chain_len(chain: ?*const EGraphDeltaChain) callconv(.c) usize {
+    const c = chain orelse return 0;
+    return c.chain.chainLen();
+}
+
+pub export fn egraph_delta_chain_live_rows(chain: ?*const EGraphDeltaChain, table_idx: usize) callconv(.c) u32 {
+    const c = chain orelse return 0;
+    return c.chain.effectiveLiveRowCount(table_idx);
+}
+
+pub export fn egraph_delta_chain_scan_range(
+    chain: ?*const EGraphDeltaChain,
+    table_idx: usize,
+    col: usize,
+    lo: u32,
+    hi: u32,
+    num_threads: usize,
+    out_count: ?*u64,
+) callconv(.c) c_int {
+    const c = chain orelse return EGRAPH_ERR_INVALID_ARGS;
+    const oc = out_count orelse return EGRAPH_ERR_INVALID_ARGS;
+    const alloc = defaultAllocator();
+    var pool_opt: ?*parallel_mod.ParallelPool = null;
+    if (num_threads > 1) {
+        pool_opt = parallel_mod.ParallelPool.init(alloc, num_threads) catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    }
+    defer if (pool_opt) |p| p.deinit();
+    oc.* = c.chain.scanRangeCountParallel(table_idx, col, lo, hi, pool_opt);
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_delta_chain_group_by_key(
+    chain: ?*const EGraphDeltaChain,
+    table_idx: usize,
+    key_col: usize,
+    val_col: usize,
+    key: u32,
+    out_found: ?*c_int,
+    out_count: ?*u64,
+    out_min: ?*u32,
+    out_max: ?*u32,
+    out_sum: ?*u64,
+) callconv(.c) c_int {
+    const c = chain orelse return EGRAPH_ERR_INVALID_ARGS;
+    const of = out_found orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (c.chain.groupByKeyAgg(table_idx, key_col, val_col, key)) |g| {
+        of.* = 1;
+        if (out_count) |p| p.* = g.count;
+        if (out_min) |p| p.* = g.min_val;
+        if (out_max) |p| p.* = g.max_val;
+        if (out_sum) |p| p.* = g.sum_val;
+    } else {
+        of.* = 0;
+    }
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_rel_compact_delta_chain_v5(
+    base_bytes: ?[*]const u8,
+    base_len: usize,
+    delta_ptrs: ?[*]const ?[*]const u8,
+    delta_lens: ?[*]const usize,
+    num_deltas: usize,
+    merkle_sha256: c_int,
+    num_threads: usize,
+    out_bytes: ?*?[*]u8,
+    out_len: ?*usize,
+) callconv(.c) c_int {
+    const bp = base_bytes orelse return EGRAPH_ERR_INVALID_ARGS;
+    const ob = out_bytes orelse return EGRAPH_ERR_INVALID_ARGS;
+    const ol = out_len orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (num_deltas > ro_mod.max_chain_deltas) return EGRAPH_ERR_INVALID_ARGS;
+    if (num_deltas > 0 and (delta_ptrs == null or delta_lens == null)) return EGRAPH_ERR_INVALID_ARGS;
+
+    var slices: [ro_mod.max_chain_deltas][]const u8 = undefined;
+    for (0..num_deltas) |i| {
+        const dp = delta_ptrs.?[i] orelse return EGRAPH_ERR_INVALID_ARGS;
+        slices[i] = dp[0..delta_lens.?[i]];
+    }
+
+    const alloc = defaultAllocator();
+    var pool_opt: ?*parallel_mod.ParallelPool = null;
+    if (num_threads > 1) {
+        pool_opt = parallel_mod.ParallelPool.init(alloc, num_threads) catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    }
+    defer if (pool_opt) |p| p.deinit();
+
+    const bytes = snap.compactDeltaChainToV5(alloc, bp[0..base_len], slices[0..num_deltas], .{
+        .merkle_sha256 = merkle_sha256 != 0,
+        .pool = pool_opt,
+    }) catch |err| return switch (err) {
+        error.OutOfMemory => EGRAPH_ERR_OUT_OF_MEMORY,
+        else => EGRAPH_ERR_INVALID_SNAPSHOT,
+    };
+    ob.* = if (bytes.len > 0) bytes.ptr else null;
+    ol.* = bytes.len;
+    return EGRAPH_OK;
+}

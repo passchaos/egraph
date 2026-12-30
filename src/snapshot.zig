@@ -1741,11 +1741,21 @@ pub const DeltaBaseMarker = struct {
 pub fn captureDeltaBase(
     allocator: Allocator,
     db: *const rel_mod.Database,
-    base_egrph03_bytes: []const u8,
+    base_bytes: []const u8,
 ) SnapshotError!DeltaBaseMarker {
-    const hdr = try verifyDatabaseSnapshot(base_egrph03_bytes);
-    if (hdr.num_tables != db.tables.items.len or hdr.uf_len != db.uf.parents.items.len) {
-        return error.BaseChecksumMismatch;
+    var base_sha: [checksum_size]u8 = undefined;
+    if (base_bytes.len >= 8 and std.mem.eql(u8, base_bytes[0..8], &delta_magic_bytes)) {
+        const dhdr = try verifyDatabaseDeltaSnapshot(base_bytes);
+        if (@as(usize, dhdr.num_base_tables) + @as(usize, dhdr.num_new_tables) != db.tables.items.len) {
+            return error.BaseChecksumMismatch;
+        }
+        base_sha = dhdr.sha256;
+    } else {
+        const hdr = try verifyDatabaseSnapshot(base_bytes);
+        if (hdr.num_tables != db.tables.items.len or hdr.uf_len != db.uf.parents.items.len) {
+            return error.BaseChecksumMismatch;
+        }
+        base_sha = hdr.sha256;
     }
     const n = db.tables.items.len;
     const tbuf: []DeltaBaseMarker.TableBase = if (n > 0) try allocator.alloc(DeltaBaseMarker.TableBase, n) else &.{};
@@ -1775,7 +1785,7 @@ pub fn captureDeltaBase(
     }
 
     return .{
-        .base_sha256 = hdr.sha256,
+        .base_sha256 = base_sha,
         .base_uf_len = @intCast(db.uf.parents.items.len),
         .base_uf_displaced_len = @intCast(db.uf.displaced.items.len),
         .tables = tbuf,
@@ -2006,12 +2016,15 @@ pub fn saveDatabaseDeltaSnapshot(
 pub fn applyDatabaseDeltaSnapshot(
     allocator: Allocator,
     db: *rel_mod.Database,
-    base_egrph03_bytes: []const u8,
+    prev_snapshot_bytes: []const u8,
     delta_bytes: []const u8,
 ) SnapshotError!DeltaApplyStats {
-    const base_hdr = try verifyDatabaseSnapshot(base_egrph03_bytes);
+    const prev_sha: [checksum_size]u8 = if (prev_snapshot_bytes.len >= 8 and std.mem.eql(u8, prev_snapshot_bytes[0..8], &delta_magic_bytes))
+        (try verifyDatabaseDeltaSnapshot(prev_snapshot_bytes)).sha256
+    else
+        (try verifyDatabaseSnapshot(prev_snapshot_bytes)).sha256;
     const dhdr = try verifyDatabaseDeltaSnapshot(delta_bytes);
-    if (!std.crypto.timing_safe.eql([checksum_size]u8, base_hdr.sha256, dhdr.base_sha256)) {
+    if (!std.crypto.timing_safe.eql([checksum_size]u8, prev_sha, dhdr.base_sha256)) {
         return error.BaseChecksumMismatch;
     }
     if (db.tables.items.len != dhdr.num_base_tables) return error.BaseChecksumMismatch;
@@ -2733,4 +2746,32 @@ pub noinline fn loadDatabaseSnapshotEgrph05(
 
     if (pos + hdr.eg_bytes_len != payload_end) return error.CorruptPayload;
     return db;
+}
+
+/// G29 (`v2.3.0`): Verifies an entire SHA-256-chained `EGRPH05`/`EGRPH03` base + `1..N`
+/// `EGRPH04` incremental delta append log, replays every delta in order, and compacts the
+/// live result into a single fresh compressed columnar `EGRPH05` snapshot!
+pub noinline fn compactDeltaChainToV5(
+    allocator: Allocator,
+    base_bytes: []const u8,
+    delta_chain: []const []const u8,
+    opts: Egrph05Options,
+) SnapshotError![]u8 {
+    var db = try loadDatabaseSnapshot(allocator, base_bytes);
+    defer db.deinit();
+
+    var prev = base_bytes;
+    for (delta_chain) |delta_bytes| {
+        _ = try applyDatabaseDeltaSnapshot(allocator, &db, prev, delta_bytes);
+        prev = delta_bytes;
+    }
+
+    // Compact tombstones so the fresh EGRPH05 snapshot achieves maximum RLE/bitpack density!
+    for (db.tables.items) |*tbl| {
+        if (tbl.live_rows < tbl.num_rows) {
+            tbl.compact();
+        }
+    }
+    _ = try db.rebuild();
+    return saveDatabaseSnapshotEgrph05(allocator, &db, opts);
 }

@@ -16,6 +16,7 @@ const snap = @import("snapshot.zig");
 const rel = @import("relational.zig");
 const dsl = @import("cli_dsl.zig");
 const DynNode = dsl.DynNode;
+const ParallelPool = @import("parallel.zig").ParallelPool;
 
 pub const SnapshotError = snap.SnapshotError;
 
@@ -544,24 +545,129 @@ pub const TableView = struct {
         }
     };
 
-    fn countBitpackedSimd(
+    /// G29 (`v2.3.0`): Fast register-window NEON `@Vector(4, u32)` bit-packed range counter
+    /// over `[start_row .. end_row)` — keeps a 128-bit shift register in CPU registers so
+    /// 4-wide NEON unpacking avoids redundant unaligned memory loads!
+    /// Zero-branch comptime-specialized 8-wide ARM64 NEON bit-packed range counter!
+    /// Key mathematical property: for ANY bit width `cbw ∈ 1..16`, `8` consecutive packed
+    /// elements occupy EXACTLY `cbw` bytes (`8 * cbw` bits), so once `i` is aligned to a
+    /// multiple of `8`, EVERY 8-element block starts on an exact byte boundary (`bit_off == 0`)!
+    inline fn countBitpackedComptime(
+        comptime cbw: u8,
+        bytes: []const u8,
+        data_off: usize,
+        d_lo: u32,
+        d_hi: u32,
+        start_row: usize,
+        end_row: usize,
+    ) u64 {
+        const mask32: u32 = (@as(u32, 1) << @as(u5, cbw)) - 1;
+        const V8 = @Vector(8, u32);
+        const lo_v: V8 = @splat(d_lo);
+        const hi_v: V8 = @splat(d_hi);
+        const mask_v: V8 = @splat(mask32);
+
+        var cnt: u64 = 0;
+        var i: usize = start_row;
+        // Align head to multiple of 8
+        const head_end = @min(end_row, (i + 7) & ~@as(usize, 7));
+        while (i < head_end) : (i += 1) {
+            const v = snap.unpackBitsFromBytes(bytes, data_off, i, cbw);
+            if (v >= d_lo and v <= d_hi) cnt += 1;
+        }
+        // Safe bound: we read 8 bytes (cbw<=8) or 16 bytes (cbw<=16) starting at `byte_off`;
+        // leave 1 tail block for scalar unpack so we never read past `bytes.len`!
+        const safe_end: usize = if (end_row >= 16) ((end_row - 8) & ~@as(usize, 7)) else i;
+        var byte_off: usize = data_off + (i >> 3) * @as(usize, cbw);
+        if (cbw <= 8) {
+            while (i < safe_end) : ({
+                i += 8;
+                byte_off += cbw;
+            }) {
+                const w: u64 = readU64(bytes, byte_off);
+                const v: V8 = .{
+                    @truncate(w),
+                    @truncate(w >> (1 * cbw)),
+                    @truncate(w >> (2 * cbw)),
+                    @truncate(w >> (3 * cbw)),
+                    @truncate(w >> (4 * cbw)),
+                    @truncate(w >> (5 * cbw)),
+                    @truncate(w >> (6 * cbw)),
+                    @truncate(w >> (7 * cbw)),
+                };
+                const vm = v & mask_v;
+                const hit = (vm >= lo_v) & (vm <= hi_v);
+                const bits: u8 = @bitCast(hit);
+                cnt += @popCount(bits);
+            }
+        } else {
+            while (i < safe_end) : ({
+                i += 8;
+                byte_off += cbw;
+            }) {
+                const w0: u64 = readU64(bytes, byte_off);
+                const w1: u64 = readU64(bytes, byte_off + 8);
+                const w: u128 = @as(u128, w0) | (@as(u128, w1) << 64);
+                const v: V8 = .{
+                    @truncate(w),
+                    @truncate(w >> (1 * cbw)),
+                    @truncate(w >> (2 * cbw)),
+                    @truncate(w >> (3 * cbw)),
+                    @truncate(w >> (4 * cbw)),
+                    @truncate(w >> (5 * cbw)),
+                    @truncate(w >> (6 * cbw)),
+                    @truncate(w >> (7 * cbw)),
+                };
+                const vm = v & mask_v;
+                const hit = (vm >= lo_v) & (vm <= hi_v);
+                const bits: u8 = @bitCast(hit);
+                cnt += @popCount(bits);
+            }
+        }
+        while (i < end_row) : (i += 1) {
+            const v = snap.unpackBitsFromBytes(bytes, data_off, i, cbw);
+            if (v >= d_lo and v <= d_hi) cnt += 1;
+        }
+        return cnt;
+    }
+
+    fn countBitpackedRangeSlice(
         t: *const TableView,
         data_off: usize,
         bw: u8,
         d_lo: u32,
         d_hi: u32,
-        start_pos: u32,
+        start_row: usize,
+        end_row: usize,
         all_alive: bool,
-        pos_out: *u32,
     ) u64 {
-        const n: usize = t.num_rows;
+        if (start_row >= end_row) return 0;
+        if (bw == 0) {
+            if (d_lo == 0) {
+                if (all_alive) return @intCast(end_row - start_row);
+                var c0: u64 = 0;
+                for (start_row..end_row) |r| if (t.isAlive(@intCast(r))) {
+                    c0 += 1;
+                };
+                return c0;
+            }
+            return 0;
+        }
+        if (all_alive and bw <= 16) {
+            switch (bw) {
+                inline 1...16 => |cbw| return countBitpackedComptime(cbw, t.bytes, data_off, d_lo, d_hi, start_row, end_row),
+                else => unreachable,
+            }
+        }
+
         const V = @Vector(4, u32);
         const lo_v: V = @splat(d_lo);
         const hi_v: V = @splat(d_hi);
         var cnt: u64 = 0;
-        var i: usize = start_pos;
+        var i: usize = start_row;
+
         if (all_alive) {
-            while (i + 4 <= n) : (i += 4) {
+            while (i + 4 <= end_row) : (i += 4) {
                 const v: V = .{
                     snap.unpackBitsFromBytes(t.bytes, data_off, i, bw),
                     snap.unpackBitsFromBytes(t.bytes, data_off, i + 1, bw),
@@ -572,12 +678,12 @@ pub const TableView = struct {
                 const bits: u4 = @bitCast(hit);
                 cnt += @popCount(bits);
             }
-            while (i < n) : (i += 1) {
+            while (i < end_row) : (i += 1) {
                 const v = snap.unpackBitsFromBytes(t.bytes, data_off, i, bw);
                 if (v >= d_lo and v <= d_hi) cnt += 1;
             }
         } else {
-            while (i + 4 <= n) : (i += 4) {
+            while (i + 4 <= end_row) : (i += 4) {
                 const v: V = .{
                     snap.unpackBitsFromBytes(t.bytes, data_off, i, bw),
                     snap.unpackBitsFromBytes(t.bytes, data_off, i + 1, bw),
@@ -591,13 +697,544 @@ pub const TableView = struct {
                     }
                 }
             }
-            while (i < n) : (i += 1) {
+            while (i < end_row) : (i += 1) {
                 const v = snap.unpackBitsFromBytes(t.bytes, data_off, i, bw);
                 if (v >= d_lo and v <= d_hi and t.isAlive(@intCast(i))) cnt += 1;
             }
         }
-        pos_out.* = @intCast(n);
         return cnt;
+    }
+
+    fn countBitpackedSimd(
+        t: *const TableView,
+        data_off: usize,
+        bw: u8,
+        d_lo: u32,
+        d_hi: u32,
+        start_pos: u32,
+        all_alive: bool,
+        pos_out: *u32,
+    ) u64 {
+        const cnt = countBitpackedRangeSlice(t, data_off, bw, d_lo, d_hi, start_pos, t.num_rows, all_alive);
+        pos_out.* = t.num_rows;
+        return cnt;
+    }
+
+    fn countRawRangeSlice(t: *const TableView, base: usize, lo: u32, hi: u32, start_row: usize, end_row: usize, all_alive: bool) u64 {
+        const V = @Vector(4, u32);
+        const lo_v: V = @splat(lo);
+        const hi_v: V = @splat(hi);
+        var cnt: u64 = 0;
+        var i: usize = start_row;
+        if (all_alive) {
+            while (i + 4 <= end_row) : (i += 4) {
+                const v: V = .{
+                    readU32(t.bytes, base + i * 4),
+                    readU32(t.bytes, base + (i + 1) * 4),
+                    readU32(t.bytes, base + (i + 2) * 4),
+                    readU32(t.bytes, base + (i + 3) * 4),
+                };
+                const hit = (v >= lo_v) & (v <= hi_v);
+                const bits: u4 = @bitCast(hit);
+                cnt += @popCount(bits);
+            }
+            while (i < end_row) : (i += 1) {
+                const v = readU32(t.bytes, base + i * 4);
+                if (v >= lo and v <= hi) cnt += 1;
+            }
+        } else {
+            while (i + 4 <= end_row) : (i += 4) {
+                const v: V = .{
+                    readU32(t.bytes, base + i * 4),
+                    readU32(t.bytes, base + (i + 1) * 4),
+                    readU32(t.bytes, base + (i + 2) * 4),
+                    readU32(t.bytes, base + (i + 3) * 4),
+                };
+                const hit = (v >= lo_v) & (v <= hi_v);
+                if (@reduce(.Or, hit)) {
+                    inline for (0..4) |lane| {
+                        if (hit[lane] and t.isAlive(@intCast(i + lane))) cnt += 1;
+                    }
+                }
+            }
+            while (i < end_row) : (i += 1) {
+                const v = readU32(t.bytes, base + i * 4);
+                if (v >= lo and v <= hi and t.isAlive(@intCast(i))) cnt += 1;
+            }
+        }
+        return cnt;
+    }
+
+    /// G29 (`v2.3.0`): Zero-allocation parallel partitioned NEON SIMD range count over `EGRPH03`
+    /// and compressed `EGRPH05` columns across `ParallelPool` (`1T == 4T == 8T` bit-exact!).
+    pub noinline fn scanRangeParallel(
+        self: *const TableView,
+        col: usize,
+        lo: u32,
+        hi: u32,
+        pool: ?*ParallelPool,
+    ) u64 {
+        if (col >= self.arity or lo > hi or self.num_rows == 0) return 0;
+        const m = self.col_meta[col];
+        if (m.enc == .rle_sorted or pool == null or pool.?.num_workers <= 1 or self.num_rows < 8192) {
+            var cur = self.scanRange(col, lo, hi, if (m.enc == .rle_sorted) true else false);
+            return cur.countAll();
+        }
+
+        const p = pool.?;
+        const nw: usize = @min(p.num_workers, 64);
+        const n: usize = self.num_rows;
+        const all_alive = (self.live_rows == n);
+        const base = self.col_offs[col];
+
+        // Pre-resolve compressed comparison bounds once before thread dispatch!
+        var eff_off: usize = base;
+        var eff_lo: u32 = lo;
+        var eff_hi: u32 = hi;
+        var is_bp = false;
+        if (m.enc == .bitpacked) {
+            const base_v = m.meta_u32;
+            if (hi < base_v) return 0;
+            eff_lo = if (lo <= base_v) 0 else lo - base_v;
+            eff_hi = hi - base_v;
+            is_bp = true;
+        } else if (m.enc == .dict_bitpacked) {
+            const dl: usize = m.dict_len;
+            var c_lo: usize = 0;
+            var hb: usize = dl;
+            while (c_lo < hb) {
+                const mid = c_lo + ((hb - c_lo) >> 1);
+                if (readU32(self.bytes, base + mid * 4) < lo) c_lo = mid + 1 else hb = mid;
+            }
+            var c_hi_excl: usize = c_lo;
+            hb = dl;
+            while (c_hi_excl < hb) {
+                const mid = c_hi_excl + ((hb - c_hi_excl) >> 1);
+                if (readU32(self.bytes, base + mid * 4) <= hi) c_hi_excl = mid + 1 else hb = mid;
+            }
+            if (c_lo >= c_hi_excl) return 0;
+            eff_off = base + dl * 4;
+            eff_lo = @intCast(c_lo);
+            eff_hi = @intCast(c_hi_excl - 1);
+            is_bp = true;
+        }
+
+        const Ctx = struct {
+            t: *const TableView,
+            eff_off: usize,
+            bw: u8,
+            eff_lo: u32,
+            eff_hi: u32,
+            all_alive: bool,
+            is_bp: bool,
+            nw: usize,
+            n: usize,
+            // Cache-line padded per-worker accumulators (zero false sharing, zero heap allocs!)
+            slots: [64][8]u64 = [_][8]u64{.{0} ** 8} ** 64,
+        };
+        var ctx = Ctx{
+            .t = self,
+            .eff_off = eff_off,
+            .bw = m.bw,
+            .eff_lo = eff_lo,
+            .eff_hi = eff_hi,
+            .all_alive = all_alive,
+            .is_bp = is_bp,
+            .nw = nw,
+            .n = n,
+        };
+        const worker = struct {
+            fn run(raw: *anyopaque, wid: usize, _: usize) void {
+                const c: *Ctx = @ptrCast(@alignCast(raw));
+                if (wid >= c.nw) return;
+                const s = (c.n * wid) / c.nw;
+                const e = (c.n * (wid + 1)) / c.nw;
+                c.slots[wid][0] = if (c.is_bp)
+                    countBitpackedRangeSlice(c.t, c.eff_off, c.bw, c.eff_lo, c.eff_hi, s, e, c.all_alive)
+                else
+                    countRawRangeSlice(c.t, c.eff_off, c.eff_lo, c.eff_hi, s, e, c.all_alive);
+            }
+        }.run;
+        p.dispatch(@ptrCast(&ctx), worker);
+
+        var total: u64 = 0;
+        for (0..nw) |w| total += ctx.slots[w][0];
+        return total;
+    }
+
+    const RunAgg = struct { min_v: u32, max_v: u32, sum_v: u64 };
+
+    /// Zero-branch comptime-specialized 8-wide ARM64 NEON bit-packed `(min, max, sum)` aggregator!
+    inline fn aggBitpackedComptime(
+        comptime cbw: u8,
+        bytes: []const u8,
+        vbase: usize,
+        vb: u32,
+        run_start: usize,
+        run_end: usize,
+    ) RunAgg {
+        const cnt: u64 = @intCast(run_end - run_start);
+        const mask32: u32 = (@as(u32, 1) << @as(u5, cbw)) - 1;
+        const V8 = @Vector(8, u32);
+        const mask_v: V8 = @splat(mask32);
+        var vmin: V8 = @splat(std.math.maxInt(u32));
+        var vmax: V8 = @splat(0);
+        var vsum: @Vector(8, u64) = @splat(0);
+        var min_d: u32 = std.math.maxInt(u32);
+        var max_d: u32 = 0;
+        var sum_d: u64 = 0;
+
+        var r: usize = run_start;
+        const head_end = @min(run_end, (r + 7) & ~@as(usize, 7));
+        while (r < head_end) : (r += 1) {
+            const d = snap.unpackBitsFromBytes(bytes, vbase, r, cbw);
+            if (d < min_d) min_d = d;
+            if (d > max_d) max_d = d;
+            sum_d += d;
+        }
+        const safe_end: usize = if (run_end >= 16) ((run_end - 8) & ~@as(usize, 7)) else r;
+        var byte_off: usize = vbase + (r >> 3) * @as(usize, cbw);
+        if (cbw <= 8) {
+            while (r < safe_end) : ({
+                r += 8;
+                byte_off += cbw;
+            }) {
+                const w: u64 = readU64(bytes, byte_off);
+                const v: V8 = .{
+                    @truncate(w),
+                    @truncate(w >> (1 * cbw)),
+                    @truncate(w >> (2 * cbw)),
+                    @truncate(w >> (3 * cbw)),
+                    @truncate(w >> (4 * cbw)),
+                    @truncate(w >> (5 * cbw)),
+                    @truncate(w >> (6 * cbw)),
+                    @truncate(w >> (7 * cbw)),
+                };
+                const vm = v & mask_v;
+                vmin = @min(vmin, vm);
+                vmax = @max(vmax, vm);
+                vsum += @as(@Vector(8, u64), vm);
+            }
+        } else {
+            while (r < safe_end) : ({
+                r += 8;
+                byte_off += cbw;
+            }) {
+                const w0: u64 = readU64(bytes, byte_off);
+                const w1: u64 = readU64(bytes, byte_off + 8);
+                const w: u128 = @as(u128, w0) | (@as(u128, w1) << 64);
+                const v: V8 = .{
+                    @truncate(w),
+                    @truncate(w >> (1 * cbw)),
+                    @truncate(w >> (2 * cbw)),
+                    @truncate(w >> (3 * cbw)),
+                    @truncate(w >> (4 * cbw)),
+                    @truncate(w >> (5 * cbw)),
+                    @truncate(w >> (6 * cbw)),
+                    @truncate(w >> (7 * cbw)),
+                };
+                const vm = v & mask_v;
+                vmin = @min(vmin, vm);
+                vmax = @max(vmax, vm);
+                vsum += @as(@Vector(8, u64), vm);
+            }
+        }
+        min_d = @min(min_d, @reduce(.Min, vmin));
+        max_d = @max(max_d, @reduce(.Max, vmax));
+        sum_d += @reduce(.Add, vsum);
+        while (r < run_end) : (r += 1) {
+            const d = snap.unpackBitsFromBytes(bytes, vbase, r, cbw);
+            if (d < min_d) min_d = d;
+            if (d > max_d) max_d = d;
+            sum_d += d;
+        }
+        return .{ .min_v = vb +% min_d, .max_v = vb +% max_d, .sum_v = sum_d + cnt * @as(u64, vb) };
+    }
+
+    /// Fast comptime NEON bit-packed `(min, max, sum)` aggregator for `[run_start .. run_end)`.
+    fn aggBitpackedRun(t: *const TableView, vbase: usize, bw: u8, vb: u32, run_start: usize, run_end: usize) RunAgg {
+        const cnt: u64 = @intCast(run_end - run_start);
+        if (bw == 0) return .{ .min_v = vb, .max_v = vb, .sum_v = cnt * @as(u64, vb) };
+        if (bw <= 16) {
+            switch (bw) {
+                inline 1...16 => |cbw| return aggBitpackedComptime(cbw, t.bytes, vbase, vb, run_start, run_end),
+                else => unreachable,
+            }
+        }
+        var min_d: u32 = std.math.maxInt(u32);
+        var max_d: u32 = 0;
+        var sum_d: u64 = 0;
+        for (run_start..run_end) |r| {
+            const d = snap.unpackBitsFromBytes(t.bytes, vbase, r, bw);
+            if (d < min_d) min_d = d;
+            if (d > max_d) max_d = d;
+            sum_d += d;
+        }
+        return .{ .min_v = vb +% min_d, .max_v = vb +% max_d, .sum_v = sum_d + cnt * @as(u64, vb) };
+    }
+
+    /// G29 (`v2.3.0`): Zero-allocation parallel sorted-key Group-By summary (`num_groups`,
+    /// `total_rows`, `global_min`, `global_max`, `total_sum`) directly over `mmap`'d `EGRPH05` / `EGRPH03`!
+    pub noinline fn groupBySortedSummaryParallel(
+        self: *const TableView,
+        key_col: usize,
+        val_col: usize,
+        pool: ?*ParallelPool,
+    ) GroupBySummary {
+        var out = GroupBySummary{};
+        if (key_col >= self.arity or val_col >= self.arity or self.num_rows == 0) return out;
+        const km = self.col_meta[key_col];
+        const vm = self.col_meta[val_col];
+        const n: usize = self.num_rows;
+        const all_alive = (self.live_rows == n);
+
+        if (pool == null or pool.?.num_workers <= 1 or n < 8192) {
+            var cur = self.groupBySorted(key_col, val_col);
+            var gmin: u32 = std.math.maxInt(u32);
+            var gmax: u32 = 0;
+            while (cur.next()) |g| {
+                out.num_groups += 1;
+                out.total_rows += g.count;
+                if (g.min_val < gmin) gmin = g.min_val;
+                if (g.max_val > gmax) gmax = g.max_val;
+                out.total_sum += g.sum_val;
+            }
+            if (out.num_groups > 0) {
+                out.global_min = gmin;
+                out.global_max = gmax;
+            }
+            return out;
+        }
+
+        const p = pool.?;
+        const nw: usize = @min(p.num_workers, 64);
+
+        const Slot = struct {
+            num_groups: u64 = 0,
+            total_rows: u64 = 0,
+            global_min: u32 = std.math.maxInt(u32),
+            global_max: u32 = 0,
+            total_sum: u64 = 0,
+            _pad: [4]u64 = .{0} ** 4,
+        };
+        const Ctx = struct {
+            t: *const TableView,
+            key_col: usize,
+            val_col: usize,
+            km: ColMeta,
+            vm: ColMeta,
+            all_alive: bool,
+            nw: usize,
+            slots: [64]Slot = [_]Slot{.{}} ** 64,
+        };
+        var ctx = Ctx{
+            .t = self,
+            .key_col = key_col,
+            .val_col = val_col,
+            .km = km,
+            .vm = vm,
+            .all_alive = all_alive,
+            .nw = nw,
+        };
+
+        const worker = struct {
+            fn run(raw: *anyopaque, wid: usize, _: usize) void {
+                const c: *Ctx = @ptrCast(@alignCast(raw));
+                if (wid >= c.nw) return;
+                const t = c.t;
+                const kbase = t.col_offs[c.key_col];
+                const vbase = t.col_offs[c.val_col];
+                var sl = Slot{};
+
+                if (c.km.enc == .rle_sorted) {
+                    const n_runs: usize = c.km.meta_u32;
+                    const rs = (n_runs * wid) / c.nw;
+                    const re = (n_runs * (wid + 1)) / c.nw;
+                    if (rs >= re) return;
+                    var cur_start: usize = if (rs == 0) 0 else readU32(t.bytes, kbase + (rs - 1) * 8 + 4);
+                    for (rs..re) |ri| {
+                        const run_end: usize = readU32(t.bytes, kbase + ri * 8 + 4);
+                        const run_start = cur_start;
+                        cur_start = run_end;
+                        if (run_start >= run_end) continue;
+                        if (c.all_alive) {
+                            const cnt: u64 = @intCast(run_end - run_start);
+                            sl.num_groups += 1;
+                            sl.total_rows += cnt;
+                            if (c.vm.enc == .bitpacked) {
+                                const a = aggBitpackedRun(t, vbase, c.vm.bw, c.vm.meta_u32, run_start, run_end);
+                                if (a.min_v < sl.global_min) sl.global_min = a.min_v;
+                                if (a.max_v > sl.global_max) sl.global_max = a.max_v;
+                                sl.total_sum += a.sum_v;
+                            } else {
+                                var r: usize = run_start;
+                                while (r < run_end) : (r += 1) {
+                                    const v = t.readColUnchecked(c.val_col, @intCast(r));
+                                    if (v < sl.global_min) sl.global_min = v;
+                                    if (v > sl.global_max) sl.global_max = v;
+                                    sl.total_sum += v;
+                                }
+                            }
+                        } else {
+                            var cnt: u64 = 0;
+                            var r: usize = run_start;
+                            while (r < run_end) : (r += 1) {
+                                const ru: u32 = @intCast(r);
+                                if (!t.isAlive(ru)) continue;
+                                const v = t.readColUnchecked(c.val_col, ru);
+                                cnt += 1;
+                                if (v < sl.global_min) sl.global_min = v;
+                                if (v > sl.global_max) sl.global_max = v;
+                                sl.total_sum += v;
+                            }
+                            if (cnt > 0) {
+                                sl.num_groups += 1;
+                                sl.total_rows += cnt;
+                            }
+                        }
+                    }
+                } else {
+                    const tot: usize = t.num_rows;
+                    var s: usize = (tot * wid) / c.nw;
+                    var e: usize = (tot * (wid + 1)) / c.nw;
+                    // Align start & end strictly to sorted-key boundaries (zero boundary stitching!)
+                    if (wid > 0 and s < tot) {
+                        const prev_k = t.readColUnchecked(c.key_col, @intCast(s - 1));
+                        while (s < tot and t.readColUnchecked(c.key_col, @intCast(s)) == prev_k) : (s += 1) {}
+                    }
+                    if (wid + 1 < c.nw and e > 0 and e < tot) {
+                        const last_k = t.readColUnchecked(c.key_col, @intCast(e - 1));
+                        while (e < tot and t.readColUnchecked(c.key_col, @intCast(e)) == last_k) : (e += 1) {}
+                    }
+                    var r: usize = s;
+                    while (r < e) {
+                        if (!c.all_alive and !t.isAlive(@intCast(r))) {
+                            r += 1;
+                            continue;
+                        }
+                        const key = t.readColUnchecked(c.key_col, @intCast(r));
+                        var gcnt: u64 = 0;
+                        while (r < e and t.readColUnchecked(c.key_col, @intCast(r)) == key) : (r += 1) {
+                            const ru: u32 = @intCast(r);
+                            if (!c.all_alive and !t.isAlive(ru)) continue;
+                            const v = t.readColUnchecked(c.val_col, ru);
+                            gcnt += 1;
+                            if (v < sl.global_min) sl.global_min = v;
+                            if (v > sl.global_max) sl.global_max = v;
+                            sl.total_sum += v;
+                        }
+                        if (gcnt > 0) {
+                            sl.num_groups += 1;
+                            sl.total_rows += gcnt;
+                        }
+                    }
+                }
+                c.slots[wid] = sl;
+            }
+        }.run;
+
+        p.dispatch(@ptrCast(&ctx), worker);
+
+        var gmin: u32 = std.math.maxInt(u32);
+        var gmax: u32 = 0;
+        for (0..nw) |w| {
+            const sl = ctx.slots[w];
+            if (sl.num_groups == 0) continue;
+            out.num_groups += sl.num_groups;
+            out.total_rows += sl.total_rows;
+            if (sl.global_min < gmin) gmin = sl.global_min;
+            if (sl.global_max > gmax) gmax = sl.global_max;
+            out.total_sum += sl.total_sum;
+        }
+        if (out.num_groups > 0) {
+            out.global_min = gmin;
+            out.global_max = gmax;
+        }
+        return out;
+    }
+
+    /// G29 (`v2.3.0`): Parallel deterministic (`1T == 4T == 8T`) materialized Group-By over
+    /// sorted/RLE `EGRPH05` / `EGRPH03` columns returning ordered `[]GroupAgg`!
+    pub noinline fn groupBySortedParallel(
+        self: *const TableView,
+        allocator: Allocator,
+        key_col: usize,
+        val_col: usize,
+        pool: ?*ParallelPool,
+    ) Allocator.Error![]GroupAgg {
+        if (key_col >= self.arity or val_col >= self.arity or self.num_rows == 0) return &.{};
+        const km = self.col_meta[key_col];
+        const vm = self.col_meta[val_col];
+        const all_alive = (self.live_rows == self.num_rows);
+
+        // Direct lock-free parallel materialization when RLE-sorted & all-alive (`out[rs..re]`)!
+        if (km.enc == .rle_sorted and all_alive and pool != null and pool.?.num_workers > 1 and km.meta_u32 >= 64) {
+            const n_runs: usize = km.meta_u32;
+            const out = try allocator.alloc(GroupAgg, n_runs);
+            const p = pool.?;
+            const nw: usize = @min(p.num_workers, 64);
+            const Ctx = struct {
+                t: *const TableView,
+                key_col: usize,
+                val_col: usize,
+                vm: ColMeta,
+                n_runs: usize,
+                nw: usize,
+                out: []GroupAgg,
+            };
+            var ctx = Ctx{
+                .t = self,
+                .key_col = key_col,
+                .val_col = val_col,
+                .vm = vm,
+                .n_runs = n_runs,
+                .nw = nw,
+                .out = out,
+            };
+            const worker = struct {
+                fn run(raw: *anyopaque, wid: usize, _: usize) void {
+                    const c: *Ctx = @ptrCast(@alignCast(raw));
+                    if (wid >= c.nw) return;
+                    const t = c.t;
+                    const kbase = t.col_offs[c.key_col];
+                    const vbase = t.col_offs[c.val_col];
+                    const rs = (c.n_runs * wid) / c.nw;
+                    const re = (c.n_runs * (wid + 1)) / c.nw;
+                    var cur_start: usize = if (rs == 0) 0 else readU32(t.bytes, kbase + (rs - 1) * 8 + 4);
+                    for (rs..re) |ri| {
+                        const key = readU32(t.bytes, kbase + ri * 8);
+                        const run_end: usize = readU32(t.bytes, kbase + ri * 8 + 4);
+                        const run_start = cur_start;
+                        cur_start = run_end;
+                        const cnt: u64 = @intCast(run_end - run_start);
+                        if (c.vm.enc == .bitpacked) {
+                            const a = aggBitpackedRun(t, vbase, c.vm.bw, c.vm.meta_u32, run_start, run_end);
+                            c.out[ri] = .{ .key = key, .count = cnt, .min_val = a.min_v, .max_val = a.max_v, .sum_val = a.sum_v };
+                        } else {
+                            var min_v: u32 = std.math.maxInt(u32);
+                            var max_v: u32 = 0;
+                            var sum_v: u64 = 0;
+                            for (run_start..run_end) |r| {
+                                const v = t.readColUnchecked(c.val_col, @intCast(r));
+                                if (v < min_v) min_v = v;
+                                if (v > max_v) max_v = v;
+                                sum_v += v;
+                            }
+                            c.out[ri] = .{ .key = key, .count = cnt, .min_val = min_v, .max_val = max_v, .sum_val = sum_v };
+                        }
+                    }
+                }
+            }.run;
+            p.dispatch(@ptrCast(&ctx), worker);
+            return out;
+        }
+
+        // Fallback streaming materialization (exact parity for non-RLE / deleted tables)
+        var list: std.ArrayList(GroupAgg) = .empty;
+        errdefer list.deinit(allocator);
+        var cur = self.groupBySorted(key_col, val_col);
+        while (cur.next()) |g| try list.append(allocator, g);
+        return list.toOwnedSlice(allocator);
     }
 
     /// Open a zero-allocation range-scan cursor over `lo <= col <= hi` (`is_sorted_hint == null` auto-detects).
@@ -807,6 +1444,15 @@ pub const GroupAgg = struct {
     min_val: u32,
     max_val: u32,
     sum_val: u64,
+};
+
+/// G29 (`v2.3.0`): Zero-allocation global summary returned by `groupBySortedSummaryParallel`.
+pub const GroupBySummary = struct {
+    num_groups: u64 = 0,
+    total_rows: u64 = 0,
+    global_min: u32 = 0,
+    global_max: u32 = 0,
+    total_sum: u64 = 0,
 };
 
 /// G27 (`v2.1.0`): Zero-allocation, hash-free sorted-key streaming Group-By cursor (`min`, `max`, `sum`, `count`).
@@ -1060,6 +1706,99 @@ pub const ReadOnlySemiJoin = struct {
         var c: u64 = 0;
         while (self.next() != null) c += 1;
         return c;
+    }
+
+    /// G29 (`v2.3.0`): Zero-allocation parallel partitioned Semi-Join count across `ParallelPool`
+    /// directly over compressed `EGRPH05` / `EGRPH03` columns (`1T == 4T == 8T` bit-exact!).
+    pub noinline fn countAllParallel(
+        left: *const TableView,
+        left_col: usize,
+        right: *const TableView,
+        right_col: usize,
+        pool: ?*ParallelPool,
+    ) u64 {
+        if (left_col >= left.arity or right_col >= right.arity or left.num_rows == 0 or right.num_rows == 0) return 0;
+        const lm = left.col_meta[left_col];
+        const work_units: usize = if (lm.enc == .rle_sorted) lm.meta_u32 else left.num_rows;
+        if (pool == null or pool.?.num_workers <= 1 or work_units < 512) {
+            var cur = ReadOnlySemiJoin.init(left, left_col, right, right_col);
+            return cur.countAll();
+        }
+
+        const p = pool.?;
+        const nw: usize = @min(p.num_workers, 64);
+        const right_sorted = right.isColMonotonic(right_col);
+        const all_alive = (left.live_rows == left.num_rows);
+
+        const Ctx = struct {
+            l: *const TableView,
+            lc: usize,
+            r: *const TableView,
+            rc: usize,
+            lm: ColMeta,
+            right_sorted: bool,
+            all_alive: bool,
+            nw: usize,
+            slots: [64][8]u64 = [_][8]u64{.{0} ** 8} ** 64,
+        };
+        var ctx = Ctx{
+            .l = left,
+            .lc = left_col,
+            .r = right,
+            .rc = right_col,
+            .lm = lm,
+            .right_sorted = right_sorted,
+            .all_alive = all_alive,
+            .nw = nw,
+        };
+        const worker = struct {
+            fn run(raw: *anyopaque, wid: usize, _: usize) void {
+                const c: *Ctx = @ptrCast(@alignCast(raw));
+                if (wid >= c.nw) return;
+                const l = c.l;
+                const r = c.r;
+                var cnt: u64 = 0;
+                if (c.lm.enc == .rle_sorted) {
+                    const n_runs: usize = c.lm.meta_u32;
+                    const base = l.col_offs[c.lc];
+                    const rs = (n_runs * wid) / c.nw;
+                    const re = (n_runs * (wid + 1)) / c.nw;
+                    if (rs >= re) return;
+                    var prev_end: u32 = if (rs == 0) 0 else readU32(l.bytes, base + (rs - 1) * 8 + 4);
+                    for (rs..re) |ri| {
+                        const key = readU32(l.bytes, base + ri * 8);
+                        const end_r = readU32(l.bytes, base + ri * 8 + 4);
+                        if (r.existsEq(c.rc, key, c.right_sorted)) {
+                            if (c.all_alive) {
+                                cnt += end_r - prev_end;
+                            } else {
+                                var row: u32 = prev_end;
+                                while (row < end_r) : (row += 1) {
+                                    if (l.isAlive(row)) cnt += 1;
+                                }
+                            }
+                        }
+                        prev_end = end_r;
+                    }
+                } else {
+                    const tot: usize = l.num_rows;
+                    const s = (tot * wid) / c.nw;
+                    const e = (tot * (wid + 1)) / c.nw;
+                    for (s..e) |row| {
+                        const ru: u32 = @intCast(row);
+                        if (!c.all_alive and !l.isAlive(ru)) continue;
+                        const k = l.readColUnchecked(c.lc, ru);
+                        if (r.existsEq(c.rc, k, c.right_sorted)) cnt += 1;
+                    }
+                }
+                c.slots[wid][0] = cnt;
+            }
+        }.run;
+        p.dispatch(@ptrCast(&ctx), worker);
+
+        var total: u64 = 0;
+        for (0..nw) |w| total += ctx.slots[w][0];
+        return total;
     }
 };
 
@@ -2193,5 +2932,449 @@ pub const ReadOnlyDeltaOverlay = struct {
             }
         }
         return cnt;
+    }
+};
+
+/// G29 (`v2.3.0`): Maximum number of SHA-256-chained `EGRPH04` deltas stacked in a zero-copy
+/// `ReadOnlyDeltaChain` over an `EGRPH05` / `EGRPH03` base snapshot!
+pub const max_chain_deltas: usize = 16;
+
+/// G29 (`v2.3.0`): Zero-allocation, zero-copy multi-delta view stacking `0..16` SHA-256-chained
+/// `EGRPH04` incremental append-log deltas directly over an `EGRPH05` or `EGRPH03` base snapshot!
+///
+/// Cryptographically verifies every link (`base.sha256 == d0.base_sha256`,
+/// `d0.sha256 == d1.base_sha256`, ..., `d_{k-2}.sha256 == d_{k-1}.base_sha256`) at `open()`
+/// with `0` heap allocations, and supports `O(delta)` + parallel NEON SIMD range queries,
+/// Semi-Joins, and Group-By aggregations without loading or decompressing the base snapshot!
+pub const ReadOnlyDeltaChain = struct {
+    base: ReadOnlyView,
+    num_deltas: usize = 0,
+    delta_bytes: [max_chain_deltas][]const u8 = [_][]const u8{&.{}} ** max_chain_deltas,
+    delta_headers: [max_chain_deltas]snap.DeltaSnapshotHeader = undefined,
+    table_deltas: [max_chain_deltas][max_inline_tables]TableDeltaView =
+        [_][max_inline_tables]TableDeltaView{[_]TableDeltaView{.{}} ** max_inline_tables} ** max_chain_deltas,
+    /// `cum_rows[0][ti] = base_rows`, `cum_rows[d+1][ti] = cum_rows[d][ti] + delta[d].added_count`.
+    cum_rows: [max_chain_deltas + 1][max_inline_tables]u32 =
+        [_][max_inline_tables]u32{[_]u32{0} ** max_inline_tables} ** (max_chain_deltas + 1),
+    indexed_tables: usize = 0,
+
+    pub noinline fn open(
+        base_bytes: []const u8,
+        deltas: []const []const u8,
+        opts: OpenOptions,
+    ) SnapshotError!ReadOnlyDeltaChain {
+        if (deltas.len > max_chain_deltas) return error.UnsupportedVersion;
+        const base = try ReadOnlyView.open(base_bytes, opts);
+        const nb = base.tableCount();
+        if (nb > max_inline_tables) return error.CorruptPayload;
+
+        var chain = ReadOnlyDeltaChain{
+            .base = base,
+            .num_deltas = deltas.len,
+            .indexed_tables = nb,
+        };
+        for (0..nb) |ti| {
+            const tv = base.table(ti) orelse return error.CorruptPayload;
+            chain.cum_rows[0][ti] = tv.num_rows;
+        }
+
+        var prev_sha = base.sha256;
+        for (deltas, 0..) |db, d| {
+            const dhdr = try snap.verifyDatabaseDeltaSnapshot(db);
+            if (!std.crypto.timing_safe.eql([snap.checksum_size]u8, prev_sha, dhdr.base_sha256)) {
+                return error.BaseChecksumMismatch;
+            }
+            if (dhdr.num_base_tables < nb) return error.BaseChecksumMismatch;
+
+            chain.delta_bytes[d] = db;
+            chain.delta_headers[d] = dhdr;
+
+            const payload_end = db.len - snap.checksum_size;
+            var pos: usize = 8 + (6 * 4) + snap.checksum_size;
+            if (pos + 16 > payload_end) return error.TruncatedSnapshot;
+            pos += 8; // epoch
+            pos += 4; // target_uf_len
+            const new_uf_merges = readU32(db, pos);
+            pos += 4;
+            const uf_bytes = @as(usize, new_uf_merges) * 8;
+            if (pos + uf_bytes > payload_end) return error.TruncatedSnapshot;
+            pos += uf_bytes;
+
+            for (0..nb) |ti| {
+                const tv = base.table(ti) orelse return error.CorruptPayload;
+                const arity = tv.arity;
+                if (pos + 4 > payload_end) return error.TruncatedSnapshot;
+                const added_cnt = readU32(db, pos);
+                pos += 4;
+                const added_rows_off = pos;
+                const added_rows_bytes = @as(usize, added_cnt) * @as(usize, arity) * 4;
+                if (pos + added_rows_bytes + added_cnt > payload_end) return error.TruncatedSnapshot;
+                pos += added_rows_bytes + added_cnt;
+
+                if (pos + 4 > payload_end) return error.TruncatedSnapshot;
+                const del_cnt = readU32(db, pos);
+                pos += 4;
+                const del_off = pos;
+                if (pos + @as(usize, del_cnt) * 4 > payload_end) return error.TruncatedSnapshot;
+                pos += @as(usize, del_cnt) * 4;
+
+                if (pos + 4 > payload_end) return error.TruncatedSnapshot;
+                const sub_cnt = readU32(db, pos);
+                pos += 4;
+                const sub_off = pos;
+                if (pos + @as(usize, sub_cnt) * 4 > payload_end) return error.TruncatedSnapshot;
+                pos += @as(usize, sub_cnt) * 4;
+
+                if (pos + 4 > payload_end) return error.TruncatedSnapshot;
+                const upd_cnt = readU32(db, pos);
+                pos += 4;
+                const upd_off = pos;
+                if (pos + @as(usize, upd_cnt) * 12 > payload_end) return error.TruncatedSnapshot;
+                pos += @as(usize, upd_cnt) * 12;
+
+                chain.table_deltas[d][ti] = .{
+                    .arity = arity,
+                    .added_count = added_cnt,
+                    .added_rows_off = added_rows_off,
+                    .deleted_count = del_cnt,
+                    .deleted_ids_off = del_off,
+                    .subsumed_count = sub_cnt,
+                    .subsumed_ids_off = sub_off,
+                    .val_upd_count = upd_cnt,
+                    .val_upd_off = upd_off,
+                };
+                chain.cum_rows[d + 1][ti] = chain.cum_rows[d][ti] + added_cnt;
+            }
+            prev_sha = dhdr.sha256;
+        }
+        return chain;
+    }
+
+    pub inline fn chainLen(self: *const ReadOnlyDeltaChain) usize {
+        return self.num_deltas;
+    }
+
+    pub inline fn totalRows(self: *const ReadOnlyDeltaChain, ti: usize) u32 {
+        if (ti >= self.indexed_tables) return 0;
+        return self.cum_rows[self.num_deltas][ti];
+    }
+
+    /// Returns whether global row `row` in table `ti` is live after applying all chained deltas.
+    pub fn isRowLive(self: *const ReadOnlyDeltaChain, ti: usize, row: u32) bool {
+        if (ti >= self.indexed_tables) return false;
+        if (row >= self.cum_rows[self.num_deltas][ti]) return false;
+
+        var start_delta: usize = 0;
+        if (row < self.cum_rows[0][ti]) {
+            const tv = self.base.table(ti) orelse return false;
+            if (!tv.isAlive(row)) return false;
+            start_delta = 0;
+        } else {
+            // Find which delta `d` appended `row`
+            var d: usize = 0;
+            while (d < self.num_deltas and row >= self.cum_rows[d + 1][ti]) : (d += 1) {}
+            if (d >= self.num_deltas) return false;
+            start_delta = d + 1;
+        }
+
+        var k = start_delta;
+        while (k < self.num_deltas) : (k += 1) {
+            if (self.table_deltas[k][ti].isDeleted(self.delta_bytes[k], row)) return false;
+        }
+        return true;
+    }
+
+    /// Returns the effective cell `(ti, col, row)` across base + `0..16` deltas, or `null` if dead!
+    pub fn getEffectiveCell(self: *const ReadOnlyDeltaChain, ti: usize, col: usize, row: u32) ?u32 {
+        if (ti >= self.indexed_tables) return null;
+        const tv = self.base.table(ti) orelse return null;
+        if (col >= tv.arity or row >= self.cum_rows[self.num_deltas][ti]) return null;
+
+        var origin_plus_one: usize = 0; // 0 => base, d+1 => added in delta `d`
+        var orig_val: u32 = 0;
+        if (row < self.cum_rows[0][ti]) {
+            if (!tv.isAlive(row)) return null;
+            orig_val = tv.readColUnchecked(col, row);
+            origin_plus_one = 0;
+        } else {
+            var d: usize = 0;
+            while (d < self.num_deltas and row >= self.cum_rows[d + 1][ti]) : (d += 1) {}
+            if (d >= self.num_deltas) return null;
+            const local_ar = row - self.cum_rows[d][ti];
+            orig_val = self.table_deltas[d][ti].getAddedCell(self.delta_bytes[d], local_ar, col) orelse return null;
+            origin_plus_one = d + 1;
+        }
+
+        // Check deletions in any later delta
+        var k = origin_plus_one;
+        while (k < self.num_deltas) : (k += 1) {
+            if (self.table_deltas[k][ti].isDeleted(self.delta_bytes[k], row)) return null;
+        }
+
+        // Latest value update wins (reverse walk from `num_deltas - 1` down to `origin_plus_one`)!
+        var rk = self.num_deltas;
+        while (rk > origin_plus_one) {
+            rk -= 1;
+            if (self.table_deltas[rk][ti].lookupUpdatedCell(self.delta_bytes[rk], row, col)) |nv| return nv;
+        }
+        return orig_val;
+    }
+
+    fn baseRowTouchedBefore(self: *const ReadOnlyDeltaChain, ti: usize, col: usize, row: u32, before_delta: usize) bool {
+        for (0..before_delta) |p| {
+            const td = &self.table_deltas[p][ti];
+            if (td.isDeleted(self.delta_bytes[p], row)) return true;
+            if (td.lookupUpdatedCell(self.delta_bytes[p], row, col) != null) return true;
+        }
+        return false;
+    }
+
+    /// Exact live row count for table `ti` across base + all stacked deltas (`0` heap allocs!).
+    pub fn effectiveLiveRowCount(self: *const ReadOnlyDeltaChain, ti: usize) u32 {
+        const tv = self.base.table(ti) orelse return 0;
+        var live: i64 = @intCast(tv.live_rows);
+        const base_n = self.cum_rows[0][ti];
+        for (0..self.num_deltas) |d| {
+            const td = &self.table_deltas[d][ti];
+            const db = self.delta_bytes[d];
+            // Adjust for newly deleted base rows (each deleted base row counted once!)
+            var di: u32 = 0;
+            while (di < td.deleted_count) : (di += 1) {
+                const r = readU32(db, td.deleted_ids_off + @as(usize, di) * 4);
+                if (r < base_n and tv.isAlive(r)) {
+                    var seen_before = false;
+                    for (0..d) |p| if (self.table_deltas[p][ti].isDeleted(self.delta_bytes[p], r)) {
+                        seen_before = true;
+                        break;
+                    };
+                    if (!seen_before) live -= 1;
+                }
+            }
+            // Count added rows from delta `d` that survive all later deltas
+            var ar: u32 = 0;
+            while (ar < td.added_count) : (ar += 1) {
+                const gr = self.cum_rows[d][ti] + ar;
+                if (self.isRowLive(ti, gr)) live += 1;
+            }
+        }
+        return if (live < 0) 0 else @intCast(live);
+    }
+
+    /// G29 (`v2.3.0`): Zero-allocation parallel NEON SIMD range count over `EGRPH05`/`EGRPH03`
+    /// base + `1..16` chained `EGRPH04` deltas (`O(base/P + total_delta)`!).
+    pub noinline fn scanRangeCountParallel(
+        self: *const ReadOnlyDeltaChain,
+        ti: usize,
+        col: usize,
+        lo: u32,
+        hi: u32,
+        pool: ?*ParallelPool,
+    ) u64 {
+        const tv = self.base.table(ti) orelse return 0;
+        if (col >= tv.arity or lo > hi) return 0;
+        const base_n = self.cum_rows[0][ti];
+
+        // 1. Fast parallel NEON SIMD / RLE scan over the compressed base snapshot!
+        var cnt: i64 = @intCast(tv.scanRangeParallel(col, lo, hi, pool));
+
+        // 2. Exact O(delta) zero-alloc correction for every touched base row (each counted once!)
+        for (0..self.num_deltas) |d| {
+            const td = &self.table_deltas[d][ti];
+            const db = self.delta_bytes[d];
+
+            var di: u32 = 0;
+            while (di < td.deleted_count) : (di += 1) {
+                const r = readU32(db, td.deleted_ids_off + @as(usize, di) * 4);
+                if (r >= base_n or !tv.isAlive(r)) continue;
+                if (self.baseRowTouchedBefore(ti, col, r, d)) continue;
+                const bv = tv.readColUnchecked(col, r);
+                if (bv >= lo and bv <= hi) cnt -= 1;
+            }
+
+            var ui: u32 = 0;
+            while (ui < td.val_upd_count) : (ui += 1) {
+                const off = td.val_upd_off + @as(usize, ui) * 12;
+                const r = readU32(db, off);
+                const c = readU32(db, off + 4);
+                if (c != col or r >= base_n or !tv.isAlive(r)) continue;
+                if (td.isDeleted(db, r)) continue;
+                if (self.baseRowTouchedBefore(ti, col, r, d)) continue;
+                // Ensure no duplicate update for same `(r, col)` earlier in this delta
+                var dup_in_d = false;
+                var uj: u32 = 0;
+                while (uj < ui) : (uj += 1) {
+                    const o2 = td.val_upd_off + @as(usize, uj) * 12;
+                    if (readU32(db, o2) == r and readU32(db, o2 + 4) == col) {
+                        dup_in_d = true;
+                        break;
+                    }
+                }
+                if (dup_in_d) continue;
+
+                const bv = tv.readColUnchecked(col, r);
+                const base_in = (bv >= lo and bv <= hi);
+                const eff = self.getEffectiveCell(ti, col, r);
+                const eff_in = if (eff) |ev| (ev >= lo and ev <= hi) else false;
+                if (base_in and !eff_in) cnt -= 1 else if (!base_in and eff_in) cnt += 1;
+            }
+        }
+
+        // 3. Scan newly appended rows across all stacked deltas!
+        const tot_n = self.cum_rows[self.num_deltas][ti];
+        var gr: u32 = base_n;
+        while (gr < tot_n) : (gr += 1) {
+            if (self.getEffectiveCell(ti, col, gr)) |ev| {
+                if (ev >= lo and ev <= hi) cnt += 1;
+            }
+        }
+        return if (cnt < 0) 0 else @intCast(cnt);
+    }
+
+    pub fn scanRangeCount(self: *const ReadOnlyDeltaChain, ti: usize, col: usize, lo: u32, hi: u32) u64 {
+        return self.scanRangeCountParallel(ti, col, lo, hi, null);
+    }
+
+    /// Zero-allocation exact point existence check across base + `1..16` deltas!
+    pub fn existsLiveValue(self: *const ReadOnlyDeltaChain, ti: usize, col: usize, needle: u32) bool {
+        const tv = self.base.table(ti) orelse return false;
+        if (col >= tv.arity) return false;
+        const base_n = self.cum_rows[0][ti];
+
+        // Check added rows first (O(delta), often hot hits!)
+        const tot_n = self.cum_rows[self.num_deltas][ti];
+        var gr: u32 = base_n;
+        while (gr < tot_n) : (gr += 1) {
+            if (self.getEffectiveCell(ti, col, gr)) |v| if (v == needle) return true;
+        }
+        // Check value-updated base rows
+        for (0..self.num_deltas) |d| {
+            const td = &self.table_deltas[d][ti];
+            const db = self.delta_bytes[d];
+            var ui: u32 = 0;
+            while (ui < td.val_upd_count) : (ui += 1) {
+                const off = td.val_upd_off + @as(usize, ui) * 12;
+                const r = readU32(db, off);
+                const c = readU32(db, off + 4);
+                const nv = readU32(db, off + 8);
+                if (c == col and nv == needle and r < base_n) {
+                    if (self.getEffectiveCell(ti, col, r)) |ev| if (ev == needle) return true;
+                }
+            }
+        }
+        // Check base table (using binary search / RLE when monotonic!)
+        if (tv.isColMonotonic(col)) {
+            var lo_i: usize = 0;
+            var hi_i: usize = base_n;
+            while (lo_i < hi_i) {
+                const mid = lo_i + ((hi_i - lo_i) >> 1);
+                if (tv.readColUnchecked(col, @intCast(mid)) < needle) lo_i = mid + 1 else hi_i = mid;
+            }
+            var r: usize = lo_i;
+            while (r < base_n and tv.readColUnchecked(col, @intCast(r)) == needle) : (r += 1) {
+                if (self.getEffectiveCell(ti, col, @intCast(r))) |ev| if (ev == needle) return true;
+            }
+            return false;
+        }
+        var r: u32 = 0;
+        while (r < base_n) : (r += 1) {
+            if (tv.readColUnchecked(col, r) == needle) {
+                if (self.getEffectiveCell(ti, col, r)) |ev| if (ev == needle) return true;
+            }
+        }
+        return false;
+    }
+
+    /// Zero-allocation exact Semi-Join count across base + `1..16` deltas!
+    pub fn semiJoinCount(self: *const ReadOnlyDeltaChain, tl: usize, cl: usize, tr: usize, cr: usize) u64 {
+        const tv_l = self.base.table(tl) orelse return 0;
+        const tv_r = self.base.table(tr) orelse return 0;
+        if (cl >= tv_l.arity or cr >= tv_r.arity) return 0;
+        var cnt: u64 = 0;
+        const tot_l = self.cum_rows[self.num_deltas][tl];
+        var r: u32 = 0;
+        while (r < tot_l) : (r += 1) {
+            const k = self.getEffectiveCell(tl, cl, r) orelse continue;
+            if (self.existsLiveValue(tr, cr, k)) cnt += 1;
+        }
+        return cnt;
+    }
+
+    /// Zero-allocation point Group-By aggregate for a single `key` across base + `1..16` deltas!
+    pub fn groupByKeyAgg(self: *const ReadOnlyDeltaChain, ti: usize, key_col: usize, val_col: usize, key: u32) ?GroupAgg {
+        const tv = self.base.table(ti) orelse return null;
+        if (key_col >= tv.arity or val_col >= tv.arity) return null;
+        const base_n = self.cum_rows[0][ti];
+        var cnt: u64 = 0;
+        var min_v: u32 = std.math.maxInt(u32);
+        var max_v: u32 = 0;
+        var sum_v: u64 = 0;
+
+        // 1. Base rows matching `key` (fast binary-search range when monotonic!)
+        if (tv.isColMonotonic(key_col)) {
+            var lo_i: usize = 0;
+            var hi_i: usize = base_n;
+            while (lo_i < hi_i) {
+                const mid = lo_i + ((hi_i - lo_i) >> 1);
+                if (tv.readColUnchecked(key_col, @intCast(mid)) < key) lo_i = mid + 1 else hi_i = mid;
+            }
+            var r: usize = lo_i;
+            while (r < base_n and tv.readColUnchecked(key_col, @intCast(r)) == key) : (r += 1) {
+                const ru: u32 = @intCast(r);
+                const eff_k = self.getEffectiveCell(ti, key_col, ru) orelse continue;
+                if (eff_k != key) continue;
+                const v = self.getEffectiveCell(ti, val_col, ru) orelse continue;
+                cnt += 1;
+                if (v < min_v) min_v = v;
+                if (v > max_v) max_v = v;
+                sum_v += v;
+            }
+            // Also check any base row whose `key_col` was mutated to `key` (if key_col is a value col)
+            for (0..self.num_deltas) |d| {
+                const td = &self.table_deltas[d][ti];
+                const db = self.delta_bytes[d];
+                var ui: u32 = 0;
+                while (ui < td.val_upd_count) : (ui += 1) {
+                    const off = td.val_upd_off + @as(usize, ui) * 12;
+                    const ru = readU32(db, off);
+                    const c = readU32(db, off + 4);
+                    if (c != key_col or ru >= base_n) continue;
+                    if (tv.readColUnchecked(key_col, ru) == key) continue;
+                    if (self.baseRowTouchedBefore(ti, key_col, ru, d)) continue;
+                    const eff_k = self.getEffectiveCell(ti, key_col, ru) orelse continue;
+                    if (eff_k != key) continue;
+                    const v = self.getEffectiveCell(ti, val_col, ru) orelse continue;
+                    cnt += 1;
+                    if (v < min_v) min_v = v;
+                    if (v > max_v) max_v = v;
+                    sum_v += v;
+                }
+            }
+        } else {
+            var ru: u32 = 0;
+            while (ru < base_n) : (ru += 1) {
+                const eff_k = self.getEffectiveCell(ti, key_col, ru) orelse continue;
+                if (eff_k != key) continue;
+                const v = self.getEffectiveCell(ti, val_col, ru) orelse continue;
+                cnt += 1;
+                if (v < min_v) min_v = v;
+                if (v > max_v) max_v = v;
+                sum_v += v;
+            }
+        }
+
+        // 2. Added rows across all stacked deltas
+        const tot_n = self.cum_rows[self.num_deltas][ti];
+        var gr: u32 = base_n;
+        while (gr < tot_n) : (gr += 1) {
+            const eff_k = self.getEffectiveCell(ti, key_col, gr) orelse continue;
+            if (eff_k != key) continue;
+            const v = self.getEffectiveCell(ti, val_col, gr) orelse continue;
+            cnt += 1;
+            if (v < min_v) min_v = v;
+            if (v > max_v) max_v = v;
+            sum_v += v;
+        }
+        if (cnt == 0) return null;
+        return .{ .key = key, .count = cnt, .min_val = min_v, .max_val = max_v, .sum_val = sum_v };
     }
 };

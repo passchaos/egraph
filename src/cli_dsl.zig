@@ -48,6 +48,7 @@ const adaptive_mod = @import("adaptive_runner.zig");
 const ro_mod = @import("readonly_view.zig");
 const auto_mod = @import("extract_auto.zig");
 const hybrid_extract_mod = @import("extract_hybrid.zig");
+const parallel_mod = @import("parallel.zig");
 
 /// Compact pure-value dynamic AST e-node compatible with `DefaultCodec` (`EGRPH01` snapshots),
 /// `FlatHashcons`, `CompiledProgram` E-Machine, and `TreeExtractor`/`DagExtractor`.
@@ -569,6 +570,24 @@ pub const DslSession = struct {
                 else => return error.SyntaxError,
             };
             return self.cmdRoFormat(path, out_buf);
+        } else if (std.mem.eql(u8, head, "extract-hybrid-pareto")) {
+            if (list.len < 3) return error.ArityMismatch;
+            return self.cmdExtractHybridPareto(list[1..], out_buf);
+        } else if (std.mem.eql(u8, head, "ro-range-par")) {
+            if (list.len != 7) return error.ArityMismatch;
+            return self.cmdRoRangePar(list[1..], out_buf);
+        } else if (std.mem.eql(u8, head, "ro-groupby-par")) {
+            if (list.len != 6) return error.ArityMismatch;
+            return self.cmdRoGroupByPar(list[1..], out_buf);
+        } else if (std.mem.eql(u8, head, "save-db-delta-chain")) {
+            if (list.len < 3) return error.ArityMismatch;
+            return self.cmdSaveDbDeltaChain(list[1..], out_buf);
+        } else if (std.mem.eql(u8, head, "ro-chain-range")) {
+            if (list.len < 7) return error.ArityMismatch;
+            return self.cmdRoChainRange(list[1..], out_buf);
+        } else if (std.mem.eql(u8, head, "compact-delta-chain")) {
+            if (list.len < 4) return error.ArityMismatch;
+            return self.cmdCompactDeltaChain(list[1..], out_buf);
         } else if (std.mem.eql(u8, head, "hybrid-scope-push")) {
             if (list.len != 2) return error.ArityMismatch;
             const label = switch (list[1]) {
@@ -1699,6 +1718,228 @@ pub const DslSession = struct {
             view.tableCount(),
             view.totalRows(),
         });
+    }
+
+    fn parseUsizeArg(arg: SExpr) DslError!usize {
+        return switch (arg) {
+            .int => |v| if (v >= 0) @intCast(v) else error.SyntaxError,
+            else => error.SyntaxError,
+        };
+    }
+
+    fn parseU32Arg(arg: SExpr) DslError!u32 {
+        return switch (arg) {
+            .int => |v| if (v >= 0) @intCast(v) else error.SyntaxError,
+            else => error.SyntaxError,
+        };
+    }
+
+    fn resolveRoTableIdx(view: *const ro_mod.ReadOnlyView, arg: SExpr) DslError!usize {
+        return switch (arg) {
+            .int => |v| if (v >= 0 and @as(usize, @intCast(v)) < view.tableCount()) @intCast(v) else error.InvalidArguments,
+            .sym, .str => |nm| (view.findTable(nm) orelse return error.UnknownSymbol).index,
+            else => error.SyntaxError,
+        };
+    }
+
+    noinline fn cmdExtractHybridPareto(self: *DslSession, args: []const SExpr, out_buf: *std.ArrayList(u8)) DslError!void {
+        const budget = try parseUsizeArg(args[0]);
+        if (!self.egraph.clean) _ = try self.egraph.rebuild();
+
+        var roots: std.ArrayList(Id) = .empty;
+        defer roots.deinit(self.allocator);
+        for (args[1..]) |arg| {
+            const rid = try self.evalExpr(arg);
+            try roots.append(self.allocator, rid);
+        }
+
+        const DslResCost = struct {
+            pub const Cost = f64;
+            pub fn nodeCost(_: *const @This(), node: *const DynNode) f64 {
+                return @floatFromInt(1 + node.arity);
+            }
+            pub fn nodeResource(_: *const @This(), node: *const DynNode) u64 {
+                return @as(u64, 1) + @as(u64, node.arity) * 2;
+            }
+        };
+        const cf = DslResCost{};
+        var res = hybrid_extract_mod.extractHybridPareto(DynNode, NoAnalysis, DslResCost, self.allocator, &self.egraph, &cf, roots.items, .{
+            .max_resource_budget = @intCast(budget),
+        }) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.InvalidArguments,
+        };
+        defer res.deinit(self.allocator);
+        const best = res.points[res.points.len - 1];
+        try out_buf.print(
+            self.allocator,
+            "ok extract-hybrid-pareto roots={d} points={d} best_cost={d:.2} best_res={d} exact={s} nodes={d}\n",
+            .{ roots.items.len, res.points.len, best.cost, best.resource, if (res.is_exact) "true" else "false", best.dag.nodes.items.len },
+        );
+    }
+
+    noinline fn cmdRoRangePar(self: *DslSession, args: []const SExpr, out_buf: *std.ArrayList(u8)) DslError!void {
+        const path = switch (args[0]) {
+            .str => |s| s,
+            else => return error.SyntaxError,
+        };
+        const col = try parseUsizeArg(args[2]);
+        const lo = try parseU32Arg(args[3]);
+        const hi = try parseU32Arg(args[4]);
+        const threads = try parseUsizeArg(args[5]);
+        var owned: ?[]u8 = null;
+        defer if (owned) |b| self.allocator.free(b);
+        const bytes = try self.readSnapBytes(path, &owned);
+        var view = try ro_mod.ReadOnlyView.openWithAllocator(self.allocator, bytes, .{ .verify_sha256 = true });
+        defer view.deinit();
+        const ti = try resolveRoTableIdx(&view, args[1]);
+        const tv = view.table(ti) orelse return error.InvalidArguments;
+        var pool_opt: ?*parallel_mod.ParallelPool = null;
+        if (threads > 1) {
+            pool_opt = parallel_mod.ParallelPool.init(self.allocator, threads) catch |err|
+                return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidArguments;
+        }
+        defer if (pool_opt) |p| p.deinit();
+        const cnt = tv.scanRangeParallel(col, lo, hi, pool_opt);
+        try out_buf.print(self.allocator, "ok ro-range-par count={d} threads={d}\n", .{ cnt, @max(threads, 1) });
+    }
+
+    noinline fn cmdRoGroupByPar(self: *DslSession, args: []const SExpr, out_buf: *std.ArrayList(u8)) DslError!void {
+        const path = switch (args[0]) {
+            .str => |s| s,
+            else => return error.SyntaxError,
+        };
+        const kc = try parseUsizeArg(args[2]);
+        const vc = try parseUsizeArg(args[3]);
+        const threads = try parseUsizeArg(args[4]);
+        var owned: ?[]u8 = null;
+        defer if (owned) |b| self.allocator.free(b);
+        const bytes = try self.readSnapBytes(path, &owned);
+        var view = try ro_mod.ReadOnlyView.openWithAllocator(self.allocator, bytes, .{ .verify_sha256 = true });
+        defer view.deinit();
+        const ti = try resolveRoTableIdx(&view, args[1]);
+        const tv = view.table(ti) orelse return error.InvalidArguments;
+        var pool_opt: ?*parallel_mod.ParallelPool = null;
+        if (threads > 1) {
+            pool_opt = parallel_mod.ParallelPool.init(self.allocator, threads) catch |err|
+                return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidArguments;
+        }
+        defer if (pool_opt) |p| p.deinit();
+        const sum = tv.groupBySortedSummaryParallel(kc, vc, pool_opt);
+        try out_buf.print(
+            self.allocator,
+            "ok ro-groupby-par groups={d} rows={d} min={d} max={d} sum={d}\n",
+            .{ sum.num_groups, sum.total_rows, sum.global_min, sum.global_max, sum.total_sum },
+        );
+    }
+
+    noinline fn cmdSaveDbDeltaChain(self: *DslSession, args: []const SExpr, out_buf: *std.ArrayList(u8)) DslError!void {
+        const base_path = switch (args[0]) {
+            .str => |s| s,
+            else => return error.SyntaxError,
+        };
+        const out_path = switch (args[1]) {
+            .str => |s| s,
+            else => return error.SyntaxError,
+        };
+        _ = try self.db.rebuild();
+        var owned_base: ?[]u8 = null;
+        defer if (owned_base) |b| self.allocator.free(b);
+        const base_bytes = try self.readSnapBytes(base_path, &owned_base);
+
+        var base_db = try snap.loadDatabaseSnapshot(self.allocator, base_bytes);
+        defer base_db.deinit();
+
+        var owned_priors: std.ArrayList(?[]u8) = .empty;
+        defer {
+            for (owned_priors.items) |mb| if (mb) |b| self.allocator.free(b);
+            owned_priors.deinit(self.allocator);
+        }
+        var prev_bytes = base_bytes;
+        for (args[2..]) |pa| {
+            const ppath = switch (pa) {
+                .str => |s| s,
+                else => return error.SyntaxError,
+            };
+            var ob: ?[]u8 = null;
+            const pb = try self.readSnapBytes(ppath, &ob);
+            try owned_priors.append(self.allocator, ob);
+            _ = try snap.applyDatabaseDeltaSnapshot(self.allocator, &base_db, prev_bytes, pb);
+            prev_bytes = pb;
+        }
+
+        var marker = try snap.captureDeltaBase(self.allocator, &base_db, prev_bytes);
+        defer marker.deinit(self.allocator);
+        const dbytes = try snap.saveDatabaseDeltaSnapshot(self.allocator, &self.db, &marker, .{});
+        const dlen = dbytes.len;
+        try self.writeSnapBytes(out_path, dbytes);
+        try out_buf.print(self.allocator, "ok save-db-delta-chain depth={d} bytes={d}\n", .{ args.len - 1, dlen });
+    }
+
+    noinline fn cmdRoChainRange(self: *DslSession, args: []const SExpr, out_buf: *std.ArrayList(u8)) DslError!void {
+        const base_path = switch (args[0]) {
+            .str => |s| s,
+            else => return error.SyntaxError,
+        };
+        const col = try parseUsizeArg(args[2]);
+        const lo = try parseU32Arg(args[3]);
+        const hi = try parseU32Arg(args[4]);
+        const n_d = args.len - 5;
+        if (n_d > ro_mod.max_chain_deltas) return error.InvalidArguments;
+
+        var owned_base: ?[]u8 = null;
+        defer if (owned_base) |b| self.allocator.free(b);
+        const base_bytes = try self.readSnapBytes(base_path, &owned_base);
+
+        var owned_d: [ro_mod.max_chain_deltas]?[]u8 = .{null} ** ro_mod.max_chain_deltas;
+        defer for (owned_d) |mb| if (mb) |b| self.allocator.free(b);
+        var slices: [ro_mod.max_chain_deltas][]const u8 = undefined;
+        for (0..n_d) |i| {
+            const dp = switch (args[5 + i]) {
+                .str => |s| s,
+                else => return error.SyntaxError,
+            };
+            slices[i] = try self.readSnapBytes(dp, &owned_d[i]);
+        }
+
+        const chain = try ro_mod.ReadOnlyDeltaChain.open(base_bytes, slices[0..n_d], .{ .verify_sha256 = true });
+        const ti = try resolveRoTableIdx(&chain.base, args[1]);
+        const cnt = chain.scanRangeCount(ti, col, lo, hi);
+        const live = chain.effectiveLiveRowCount(ti);
+        try out_buf.print(self.allocator, "ok ro-chain-range deltas={d} live={d} count={d}\n", .{ n_d, live, cnt });
+    }
+
+    noinline fn cmdCompactDeltaChain(self: *DslSession, args: []const SExpr, out_buf: *std.ArrayList(u8)) DslError!void {
+        const base_path = switch (args[0]) {
+            .str => |s| s,
+            else => return error.SyntaxError,
+        };
+        const out_path = switch (args[1]) {
+            .str => |s| s,
+            else => return error.SyntaxError,
+        };
+        const n_d = args.len - 2;
+        if (n_d > ro_mod.max_chain_deltas) return error.InvalidArguments;
+
+        var owned_base: ?[]u8 = null;
+        defer if (owned_base) |b| self.allocator.free(b);
+        const base_bytes = try self.readSnapBytes(base_path, &owned_base);
+
+        var owned_d: [ro_mod.max_chain_deltas]?[]u8 = .{null} ** ro_mod.max_chain_deltas;
+        defer for (owned_d) |mb| if (mb) |b| self.allocator.free(b);
+        var slices: [ro_mod.max_chain_deltas][]const u8 = undefined;
+        for (0..n_d) |i| {
+            const dp = switch (args[2 + i]) {
+                .str => |s| s,
+                else => return error.SyntaxError,
+            };
+            slices[i] = try self.readSnapBytes(dp, &owned_d[i]);
+        }
+
+        const v5 = try snap.compactDeltaChainToV5(self.allocator, base_bytes, slices[0..n_d], .{ .merkle_sha256 = true });
+        const blen = v5.len;
+        try self.writeSnapBytes(out_path, v5);
+        try out_buf.print(self.allocator, "ok compact-delta-chain deltas={d} bytes={d}\n", .{ n_d, blen });
     }
 
     noinline fn cmdHybridScopePush(self: *DslSession, label: []const u8, out_buf: *std.ArrayList(u8)) DslError!void {

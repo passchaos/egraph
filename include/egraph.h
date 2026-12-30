@@ -1106,6 +1106,124 @@ int egraph_ro_col_encoding(
     size_t col,
     uint8_t *out_encoding);
 
+/* ============================================================================
+ * G29 (v2.3.0): Multi-Root Pareto Hybrid k<=3, Parallel ReadOnlyView Queries,
+ * & Zero-Copy EGRPH05 Multi-Delta Append Log (`ReadOnlyDeltaChain`)
+ * ============================================================================ */
+
+typedef struct EGraphDeltaChain EGraphDeltaChain;
+
+typedef struct EGraphHybridParetoPoint {
+    double cost;
+    uint64_t resource;
+    size_t num_nodes;
+} EGraphHybridParetoPoint;
+
+typedef struct EGraphGroupBySummary {
+    uint64_t num_groups;
+    uint64_t total_rows;
+    uint32_t global_min;
+    uint32_t global_max;
+    uint64_t total_sum;
+} EGraphGroupBySummary;
+
+int egraph_extract_hybrid_pareto(
+    const EGraphHandle *handle,
+    const EGraphId *roots,
+    size_t num_roots,
+    const double *op_costs,
+    const uint64_t *op_resources,
+    size_t num_ops,
+    uint64_t max_resource_budget,
+    size_t num_threads,
+    EGraphHybridParetoPoint *out_points,
+    size_t max_points,
+    size_t *out_num_points,
+    int *out_is_exact);
+
+int egraph_ro_scan_range_parallel(
+    const EGraphRoView *view,
+    size_t table_idx,
+    size_t col,
+    uint32_t lo,
+    uint32_t hi,
+    size_t num_threads,
+    uint64_t *out_count);
+
+int egraph_ro_semi_join_parallel(
+    const EGraphRoView *view,
+    size_t left_table,
+    size_t left_col,
+    size_t right_table,
+    size_t right_col,
+    size_t num_threads,
+    uint64_t *out_count);
+
+int egraph_ro_group_by_summary_parallel(
+    const EGraphRoView *view,
+    size_t table_idx,
+    size_t key_col,
+    size_t val_col,
+    size_t num_threads,
+    EGraphGroupBySummary *out_summary);
+
+int egraph_rel_save_delta_chained(
+    const EGraphRelDb *db,
+    const uint8_t *base_bytes,
+    size_t base_len,
+    const uint8_t *const *prior_delta_ptrs,
+    const size_t *prior_delta_lens,
+    size_t num_prior_deltas,
+    int omit_subsumed_rows,
+    uint8_t **out_delta_bytes,
+    size_t *out_delta_len);
+
+EGraphDeltaChain *egraph_delta_chain_open(
+    const uint8_t *base_bytes,
+    size_t base_len,
+    const uint8_t *const *delta_ptrs,
+    const size_t *delta_lens,
+    size_t num_deltas,
+    int verify_sha256);
+
+void egraph_delta_chain_free(EGraphDeltaChain *chain);
+
+size_t egraph_delta_chain_len(const EGraphDeltaChain *chain);
+
+uint32_t egraph_delta_chain_live_rows(const EGraphDeltaChain *chain, size_t table_idx);
+
+int egraph_delta_chain_scan_range(
+    const EGraphDeltaChain *chain,
+    size_t table_idx,
+    size_t col,
+    uint32_t lo,
+    uint32_t hi,
+    size_t num_threads,
+    uint64_t *out_count);
+
+int egraph_delta_chain_group_by_key(
+    const EGraphDeltaChain *chain,
+    size_t table_idx,
+    size_t key_col,
+    size_t val_col,
+    uint32_t key,
+    int *out_found,
+    uint64_t *out_count,
+    uint32_t *out_min,
+    uint32_t *out_max,
+    uint64_t *out_sum);
+
+int egraph_rel_compact_delta_chain_v5(
+    const uint8_t *base_bytes,
+    size_t base_len,
+    const uint8_t *const *delta_ptrs,
+    const size_t *delta_lens,
+    size_t num_deltas,
+    int merkle_sha256,
+    size_t num_threads,
+    uint8_t **out_bytes,
+    size_t *out_len);
+
 /* Standalone S-Expression DSL Evaluator (returns 0 on success, non-zero on error) */
 int egraph_dsl_eval(
     const char *src,

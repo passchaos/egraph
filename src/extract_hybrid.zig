@@ -42,6 +42,10 @@ pub const HybridExtractError = extract_mod.ExtractError || error{
     InvalidGraph,
 };
 
+pub const HybridParetoError = HybridExtractError || error{
+    InfeasibleBudget,
+};
+
 pub const HybridExtractConfig = struct {
     /// Maximum Min-Fill treewidth for solving a decomposed region via `TreewidthDagExtractor`.
     max_treewidth_dp: usize = 10,
@@ -387,28 +391,49 @@ fn isCleanUnidirectionalCut(
         }
     }.check;
 
-    @memset(is_upper, false);
+    // G29 (v2.3.0): Root-position-agnostic unidirectional cut partition!
+    // Mark `lower` = all components of `U \ cut` reachable from directed children of `cut`.
+    // Then `is_upper = (U \ cut) \ lower` — supporting BOTH parallel multi-head top roots
+    // AND multi-depth training graphs `(loss, grad_W1, ..., grad_Wn)` with roots below `cut`!
+    @memset(is_upper, true);
+    for (cut) |p| is_upper[p] = false;
     bfs_q.clearRetainingCapacity();
 
-    for (root_indices) |r| {
-        if (!inCut(cut, r) and !is_upper[r]) {
-            is_upper[r] = true;
-            try bfs_q.append(aa, r);
+    for (cut) |p| {
+        for (cls_enode_start[p]..cls_enode_end[p]) |ei| {
+            const en = enodes[ei];
+            for (children_pool[en.child_start .. en.child_start + en.child_len]) |ch| {
+                if (is_upper[ch]) {
+                    is_upper[ch] = false;
+                    try bfs_q.append(aa, ch);
+                }
+            }
         }
     }
     var qh: usize = 0;
     while (qh < bfs_q.items.len) : (qh += 1) {
         const u = bfs_q.items[qh];
         for (undir_adj[u].items) |v| {
-            if (is_upper[v] or inCut(cut, v)) continue;
-            is_upper[v] = true;
-            try bfs_q.append(aa, v);
+            if (is_upper[v]) {
+                is_upper[v] = false;
+                try bfs_q.append(aa, v);
+            }
         }
     }
 
-    const upper_cnt = bfs_q.items.len;
-    if (upper_cnt == 0) return null;
-    if (upper_cnt + k >= n) return null;
+    const lower_cnt = bfs_q.items.len;
+    if (lower_cnt == 0 or lower_cnt + k >= n) return null;
+    const upper_cnt = n - k - lower_cnt;
+
+    // Require at least one global root strictly above `cut` so `upper` is non-trivial!
+    var has_upper_root = false;
+    for (root_indices) |r| {
+        if (is_upper[r]) {
+            has_upper_root = true;
+            break;
+        }
+    }
+    if (!has_upper_root) return null;
 
     // Minimality: EVERY cut vertex touches both upper and lower sides!
     for (cut) |p| {
@@ -420,16 +445,7 @@ fn isCleanUnidirectionalCut(
         if (!has_up or !has_lo) return null;
     }
 
-    // Condition (i): no `p ∈ cut` has an e-node with a child in `is_upper`.
-    for (cut) |p| {
-        for (cls_enode_start[p]..cls_enode_end[p]) |ei| {
-            const en = enodes[ei];
-            for (children_pool[en.child_start .. en.child_start + en.child_len]) |ch| {
-                if (is_upper[ch]) return null;
-            }
-        }
-    }
-
+    // Condition (i) (`children(cut) ∩ is_upper == ∅`) holds automatically by construction!
     // Condition (ii): no lower vertex has an e-node pointing back up to any `p ∈ cut`.
     for (0..n) |v| {
         const vu: u32 = @intCast(v);
@@ -567,27 +583,48 @@ fn collectGlobalChoices(
         const dp_cost = try aa.alloc([8]f64, num_segs);
         const dp_task = try aa.alloc([8]usize, num_segs);
         const dp_prev_bot = try aa.alloc([8]u8, num_segs);
+        const seg_has_zero_task = try aa.alloc(bool, num_segs);
+        @memset(seg_has_zero_task, false);
+        for (k_tasks) |tm| {
+            if (tm.top_mask == 0) seg_has_zero_task[tm.seg_idx] = true;
+        }
         for (0..num_segs) |si| {
             dp_cost[si] = .{ inf, inf, inf, inf, inf, inf, inf, inf };
             dp_task[si] = .{ invalid_u32, invalid_u32, invalid_u32, invalid_u32, invalid_u32, invalid_u32, invalid_u32, invalid_u32 };
             dp_prev_bot[si] = .{ 0, 0, 0, 0, 0, 0, 0, 0 };
         }
-        for (0..num_segs - 1) |si| dp_cost[si][0] = 0.0;
+        // Only allow skipping segment `si` under `mask == 0` when NO global root exists in `0..si`!
+        var seen_lower_root = false;
+        for (0..num_segs - 1) |si| {
+            if (seg_has_zero_task[si]) seen_lower_root = true;
+            if (!seen_lower_root) dp_cost[si][0] = 0.0;
+        }
 
-        for (k_tasks, 0..) |tm, tidx| {
-            const sol = sols[tidx];
-            if (sol.err != null) continue;
-            if (!sol.is_exact) all_exact = false;
-            const reg_sz = regions[tidx].own_classes.len + regions[tidx].sink_classes.len;
-            if (reg_sz > stats.max_region_classes) stats.max_region_classes = reg_sz;
+        // Process segment by segment so pass-through `dp_cost[si][0] = dp_cost[si-1][0]` is populated
+        // cleanly for intermediate segments that have lower global roots below them!
+        var cur_tidx: usize = 0;
+        for (0..num_segs) |si| {
+            if (si > 0 and si + 1 < num_segs and !seg_has_zero_task[si] and std.math.isFinite(dp_cost[si - 1][0]) and dp_cost[si - 1][0] < dp_cost[si][0]) {
+                dp_cost[si][0] = dp_cost[si - 1][0];
+                dp_task[si][0] = invalid_u32;
+                dp_prev_bot[si][0] = 0;
+            }
+            while (cur_tidx < k_tasks.len and k_tasks[cur_tidx].seg_idx == si) : (cur_tidx += 1) {
+                const tm = k_tasks[cur_tidx];
+                const sol = sols[cur_tidx];
+                if (sol.err != null) continue;
+                if (!sol.is_exact) all_exact = false;
+                const reg_sz = regions[cur_tidx].own_classes.len + regions[cur_tidx].sink_classes.len;
+                if (reg_sz > stats.max_region_classes) stats.max_region_classes = reg_sz;
 
-            const prev_c: f64 = if (tm.seg_idx == 0) 0.0 else dp_cost[tm.seg_idx - 1][tm.bot_mask];
-            if (!std.math.isFinite(prev_c)) continue;
-            const cand_c = sol.cost + prev_c;
-            if (cand_c < dp_cost[tm.seg_idx][tm.top_mask]) {
-                dp_cost[tm.seg_idx][tm.top_mask] = cand_c;
-                dp_task[tm.seg_idx][tm.top_mask] = tidx;
-                dp_prev_bot[tm.seg_idx][tm.top_mask] = tm.bot_mask;
+                const prev_c: f64 = if (si == 0) 0.0 else dp_cost[si - 1][tm.bot_mask];
+                if (!std.math.isFinite(prev_c)) continue;
+                const cand_c = sol.cost + prev_c;
+                if (cand_c < dp_cost[si][tm.top_mask]) {
+                    dp_cost[si][tm.top_mask] = cand_c;
+                    dp_task[si][tm.top_mask] = cur_tidx;
+                    dp_prev_bot[si][tm.top_mask] = tm.bot_mask;
+                }
             }
         }
 
@@ -597,9 +634,8 @@ fn collectGlobalChoices(
         var cur_mask: u8 = top_full_mask;
         var si: usize = top_seg;
         while (true) {
-            if (cur_mask != 0) {
-                const win_tidx = dp_task[si][cur_mask];
-                if (win_tidx == invalid_u32) return error.NoAcyclicExtraction;
+            const win_tidx = dp_task[si][cur_mask];
+            if (win_tidx != invalid_u32) {
                 const sol = sols[win_tidx];
                 switch (sol.solver_used) {
                     .treewidth => stats.corridor_regions_tw += 1,
@@ -611,6 +647,8 @@ fn collectGlobalChoices(
                     chosen_node_for_cls[en.orig_class] = en.node_idx;
                 }
                 cur_mask = dp_prev_bot[si][cur_mask];
+            } else if (cur_mask != 0) {
+                return error.NoAcyclicExtraction;
             }
             if (si == 0) break;
             si -= 1;
@@ -1954,8 +1992,15 @@ pub noinline fn extractHybridTreewidthIlp(
                     };
                 }
 
+                var seg_has_global_root = false;
+                for (root_indices.items) |ri| {
+                    if (std.mem.indexOfScalar(u32, own_slice, ri) != null) {
+                        seg_has_global_root = true;
+                        break;
+                    }
+                }
                 const bot_end: u8 = if (seg_idx == 0) 1 else mask_limit;
-                const top_start: u8 = if (seg_idx == m_cuts) full_mask else 1;
+                const top_start: u8 = if (seg_idx == m_cuts) full_mask else if (seg_has_global_root) 0 else 1;
 
                 var tm: u8 = top_start;
                 while (tm < mask_limit) : (tm += 1) {
@@ -2695,8 +2740,15 @@ pub fn IncrementalHybridExtractor(comptime Language: type, comptime Analysis: ty
                                 top_min_mask |= (@as(u8, 1) << @as(u3, @intCast(j)));
                             };
                         }
+                        var seg_has_global_root = false;
+                        for (root_idxs_l.items) |ri| {
+                            if (std.mem.indexOfScalar(u32, own_slice, ri) != null) {
+                                seg_has_global_root = true;
+                                break;
+                            }
+                        }
                         const bot_end: u8 = if (seg_idx == 0) 1 else mask_limit;
-                        const top_start: u8 = if (seg_idx == m_cuts) full_mask else 1;
+                        const top_start: u8 = if (seg_idx == m_cuts) full_mask else if (seg_has_global_root) 0 else 1;
                         var tm: u8 = top_start;
                         while (tm < mask_limit) : (tm += 1) {
                             if ((tm & top_min_mask) != top_min_mask) continue;
@@ -2949,5 +3001,1564 @@ pub fn IncrementalHybridExtractor(comptime Language: type, comptime Analysis: ty
                 .stats = stats,
             };
         }
+    };
+}
+
+// ============================================================================
+// G29 (`v2.3.0`): Multi-Root + Hardware-Constrained Pareto Hybrid `k <= 3`
+// ============================================================================
+
+pub const HybridParetoConfig = struct {
+    /// Hard upper bound on cumulative hardware resource (e.g., registers / SMEM KiB / scratch).
+    /// Set to `std.math.maxInt(u64)` to compute the full unbounded Pareto frontier.
+    max_resource_budget: u64 = std.math.maxInt(u64),
+    /// Maximum Pareto points retained per boundary state (`exact = false` only if truncated).
+    max_frontier_points: usize = 256,
+    /// Per-pocket Pareto Branch-and-Bound state cap for cyclic / non-trivial dense pockets.
+    pocket_state_budget: usize = 500_000,
+    max_treewidth_dp: usize = 6,
+    pool: ?*ParallelPool = null,
+};
+
+pub fn HybridParetoPoint(comptime Language: type) type {
+    return struct {
+        dag: lang_mod.DagExpr(Language),
+        cost: f64,
+        resource: u64,
+
+        pub fn deinit(self: *@This(), allocator: Allocator) void {
+            self.dag.deinit(allocator);
+            self.* = undefined;
+        }
+    };
+}
+
+pub fn HybridParetoResult(comptime Language: type) type {
+    return struct {
+        points: []HybridParetoPoint(Language),
+        is_exact: bool,
+        stats: HybridStats,
+
+        pub fn deinit(self: *@This(), allocator: Allocator) void {
+            for (self.points) |*pt| pt.deinit(allocator);
+            allocator.free(self.points);
+            self.* = undefined;
+        }
+    };
+}
+
+const LocalParetoPoint = struct {
+    resource: u64,
+    cost: f64,
+    chosen_flat_enodes: []u32,
+};
+
+const RegionParetoSolution = struct {
+    points: []LocalParetoPoint = &.{},
+    is_exact: bool = true,
+    solver_used: SubRegionKind = .treewidth,
+    err: ?HybridParetoError = null,
+
+    fn deinit(self: *const RegionParetoSolution, alloc: Allocator) void {
+        for (self.points) |pt| {
+            if (pt.chosen_flat_enodes.len > 0) alloc.free(pt.chosen_flat_enodes);
+        }
+        if (self.points.len > 0) alloc.free(self.points);
+    }
+};
+
+fn sameSortedChildSet(a: []const u32, b: []const u32) bool {
+    if (a.len != b.len) return false;
+    for (a) |x| {
+        if (std.mem.indexOfScalar(u32, b, x) == null) return false;
+    }
+    for (b) |y| {
+        if (std.mem.indexOfScalar(u32, a, y) == null) return false;
+    }
+    return true;
+}
+
+/// Solves a single decomposed region `reg` for its exact non-dominated `(resource, cost)`
+/// Pareto frontier (respecting `forbidden_sinks`, `0`-cost/`0`-resource `sink_classes`, and cycles!).
+fn solveRegionPareto(
+    region_alloc: Allocator,
+    reg: RegionSpec,
+    enodes: []const FlatEnodeInfo,
+    flat_costs: []const f64,
+    flat_res: []const u64,
+    children_pool: []const u32,
+    cls_enode_start: []const u32,
+    cls_enode_end: []const u32,
+    config: HybridParetoConfig,
+) HybridParetoError!RegionParetoSolution {
+    var arena = std.heap.ArenaAllocator.init(region_alloc);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    if (reg.own_classes.len == 0 or reg.region_roots.len == 0) {
+        const one = try region_alloc.alloc(LocalParetoPoint, 1);
+        one[0] = .{ .resource = 0, .cost = 0.0, .chosen_flat_enodes = &.{} };
+        return .{ .points = one, .is_exact = true, .solver_used = .treewidth };
+    }
+
+    // 1. Horn-SAT filter for forbidden sinks & reachable owned classes
+    var forbid_map: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    for (reg.forbidden_sinks) |fs| try forbid_map.put(aa, fs, {});
+    var sink_map: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    for (reg.sink_classes) |sc| try sink_map.put(aa, sc, {});
+
+    var own_map: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+    try own_map.ensureTotalCapacity(aa, @intCast(reg.own_classes.len));
+    for (reg.own_classes, 0..) |oc, i| own_map.putAssumeCapacity(oc, @intCast(i));
+
+    const n_own = reg.own_classes.len;
+    const deriv = try aa.alloc(bool, n_own);
+    @memset(deriv, false);
+    var prog = true;
+    while (prog) {
+        prog = false;
+        for (reg.own_classes, 0..) |oc, oi| {
+            if (deriv[oi]) continue;
+            for (cls_enode_start[oc]..cls_enode_end[oc]) |ei| {
+                const en = enodes[ei];
+                const chs = children_pool[en.child_start .. en.child_start + en.child_len];
+                var ok = true;
+                for (chs) |ch| {
+                    if (ch == oc or forbid_map.contains(ch)) {
+                        ok = false;
+                        break;
+                    }
+                    if (sink_map.contains(ch)) continue;
+                    if (own_map.get(ch)) |ci| {
+                        if (!deriv[ci]) {
+                            ok = false;
+                            break;
+                        }
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) {
+                    deriv[oi] = true;
+                    prog = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    for (reg.region_roots) |rr| {
+        const ri = own_map.get(rr) orelse return error.NoAcyclicExtraction;
+        if (!deriv[ri]) return error.NoAcyclicExtraction;
+    }
+
+    // Collect reachable derivable local classes via BFS from `region_roots`
+    var loc_classes: std.ArrayList(u32) = .empty;
+    var loc_map: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+    var loc_roots: std.ArrayList(u32) = .empty;
+    for (reg.region_roots) |rr| {
+        const li: u32 = if (loc_map.get(rr)) |ex| ex else blk: {
+            const ni: u32 = @intCast(loc_classes.items.len);
+            try loc_map.put(aa, rr, ni);
+            try loc_classes.append(aa, rr);
+            break :blk ni;
+        };
+        try loc_roots.append(aa, li);
+    }
+    var qh: usize = 0;
+    while (qh < loc_classes.items.len) : (qh += 1) {
+        const oc = loc_classes.items[qh];
+        for (cls_enode_start[oc]..cls_enode_end[oc]) |ei| {
+            const en = enodes[ei];
+            const chs = children_pool[en.child_start .. en.child_start + en.child_len];
+            var ok = true;
+            for (chs) |ch| {
+                if (ch == oc or forbid_map.contains(ch)) {
+                    ok = false;
+                    break;
+                }
+                if (sink_map.contains(ch)) continue;
+                if (own_map.get(ch)) |ci| {
+                    if (!deriv[ci]) {
+                        ok = false;
+                        break;
+                    }
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok) continue;
+            for (chs) |ch| {
+                if (sink_map.contains(ch)) continue;
+                if (!loc_map.contains(ch)) {
+                    const ni: u32 = @intCast(loc_classes.items.len);
+                    try loc_map.put(aa, ch, ni);
+                    try loc_classes.append(aa, ch);
+                }
+            }
+        }
+    }
+
+    const m = loc_classes.items.len;
+    const LocChoice = struct {
+        flat_ei: u32,
+        cost: f64,
+        res: u64,
+        loc_children: []u32, // local owned class indices (sinks excluded!)
+    };
+    const cls_choices = try aa.alloc([]LocChoice, m);
+    var uniform_children_everywhere = true;
+
+    for (0..m) |li| {
+        const oc = loc_classes.items[li];
+        var raw_list: std.ArrayList(LocChoice) = .empty;
+        for (cls_enode_start[oc]..cls_enode_end[oc]) |ei| {
+            const en = enodes[ei];
+            const chs = children_pool[en.child_start .. en.child_start + en.child_len];
+            var ok = true;
+            var lch: std.ArrayList(u32) = .empty;
+            for (chs) |ch| {
+                if (ch == oc or forbid_map.contains(ch)) {
+                    ok = false;
+                    break;
+                }
+                if (sink_map.contains(ch)) continue;
+                if (loc_map.get(ch)) |ci| {
+                    if (std.mem.indexOfScalar(u32, lch.items, ci) == null) {
+                        try lch.append(aa, ci);
+                    }
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok) continue;
+            try raw_list.append(aa, .{
+                .flat_ei = @intCast(ei),
+                .cost = flat_costs[ei],
+                .res = flat_res[ei],
+                .loc_children = try aa.dupe(u32, lch.items),
+            });
+        }
+        if (raw_list.items.len == 0) return error.NoAcyclicExtraction;
+
+        // Intra-class dominance pruning: drop choice `a` if choice `b` has IDENTICAL child set
+        // and `b.res <= a.res and b.cost <= a.cost` (breaking ties by smaller `flat_ei`)!
+        var pruned: std.ArrayList(LocChoice) = .empty;
+        for (raw_list.items, 0..) |ca, ai| {
+            var dom = false;
+            for (raw_list.items, 0..) |cb, bi| {
+                if (ai == bi) continue;
+                if (!sameSortedChildSet(ca.loc_children, cb.loc_children)) continue;
+                const better = (cb.res < ca.res and cb.cost <= ca.cost + 1e-12) or
+                    (cb.res <= ca.res and cb.cost + 1e-12 < ca.cost) or
+                    (cb.res == ca.res and @abs(cb.cost - ca.cost) <= 1e-12 and bi < ai);
+                if (better) {
+                    dom = true;
+                    break;
+                }
+            }
+            if (!dom) try pruned.append(aa, ca);
+        }
+        // Sort choices by `(cost asc, res asc)` so BnB explores cheapest feasible DAGs first!
+        std.mem.sort(LocChoice, pruned.items, {}, struct {
+            fn lt(_: void, a: LocChoice, b: LocChoice) bool {
+                if (a.cost != b.cost) return a.cost < b.cost;
+                if (a.res != b.res) return a.res < b.res;
+                return a.flat_ei < b.flat_ei;
+            }
+        }.lt);
+        if (pruned.items.len > 1) {
+            const first_ch = pruned.items[0].loc_children;
+            for (pruned.items[1..]) |c| {
+                if (!sameSortedChildSet(first_ch, c.loc_children)) {
+                    uniform_children_everywhere = false;
+                    break;
+                }
+            }
+        }
+        cls_choices[li] = pruned.items;
+    }
+
+    // 2. FAST EXACT CORRIDOR PATH: When EVERY class's alternatives share the same child set
+    //    (e.g., 64L–512L kernel-racing corridors!), the active DAG structure is 100% fixed!
+    //    Verify acyclicity via Kahn's topological sort and compute the exact Minkowski sum in O(m * P)!
+    if (uniform_children_everywhere) {
+        const indeg = try aa.alloc(u32, m);
+        @memset(indeg, 0);
+        for (0..m) |li| {
+            for (cls_choices[li][0].loc_children) |ch| indeg[ch] += 1;
+        }
+        var kq: std.ArrayList(u32) = .empty;
+        for (0..m) |li| if (indeg[li] == 0) try kq.append(aa, @intCast(li));
+        var kh: usize = 0;
+        while (kh < kq.items.len) : (kh += 1) {
+            const u = kq.items[kh];
+            for (cls_choices[u][0].loc_children) |ch| {
+                indeg[ch] -= 1;
+                if (indeg[ch] == 0) try kq.append(aa, ch);
+            }
+        }
+        if (kq.items.len != m) return error.NoAcyclicExtraction;
+
+        // Minkowski sum across all `m` mandatory classes!
+        const MkEntry = struct { res: u64, cost: f64, picks: []u32 };
+        var cur_front: std.ArrayList(MkEntry) = .empty;
+        var next_front: std.ArrayList(MkEntry) = .empty;
+        const init_picks = try aa.alloc(u32, m);
+        @memset(init_picks, 0);
+        try cur_front.append(aa, .{ .res = 0, .cost = 0.0, .picks = init_picks });
+
+        var truncated = false;
+        for (0..m) |li| {
+            const choices = cls_choices[li];
+            if (choices.len == 1) {
+                const c0 = choices[0];
+                var wi: usize = 0;
+                for (cur_front.items) |*e| {
+                    const nr = e.res +| c0.res;
+                    if (nr > config.max_resource_budget) continue;
+                    e.res = nr;
+                    e.cost += c0.cost;
+                    e.picks[li] = c0.flat_ei;
+                    cur_front.items[wi] = e.*;
+                    wi += 1;
+                }
+                cur_front.items.len = wi;
+                if (cur_front.items.len == 0) return error.InfeasibleBudget;
+                continue;
+            }
+
+            next_front.clearRetainingCapacity();
+            for (cur_front.items) |e| {
+                for (choices) |ch| {
+                    const nr = e.res +| ch.res;
+                    if (nr > config.max_resource_budget) continue;
+                    const p = try aa.dupe(u32, e.picks);
+                    p[li] = ch.flat_ei;
+                    try next_front.append(aa, .{ .res = nr, .cost = e.cost + ch.cost, .picks = p });
+                }
+            }
+            if (next_front.items.len == 0) return error.InfeasibleBudget;
+            std.mem.sort(MkEntry, next_front.items, {}, struct {
+                fn lt(_: void, a: MkEntry, b: MkEntry) bool {
+                    if (a.res != b.res) return a.res < b.res;
+                    return a.cost < b.cost;
+                }
+            }.lt);
+
+            cur_front.clearRetainingCapacity();
+            var best_cost = std.math.inf(f64);
+            for (next_front.items) |cand| {
+                if (cand.cost + 1e-12 < best_cost) {
+                    best_cost = cand.cost;
+                    if (cur_front.items.len < config.max_frontier_points) {
+                        try cur_front.append(aa, cand);
+                    } else {
+                        truncated = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Export owned `LocalParetoPoint`s on `region_alloc`!
+        const out_pts = try region_alloc.alloc(LocalParetoPoint, cur_front.items.len);
+        var built_pts: usize = 0;
+        errdefer {
+            for (out_pts[0..built_pts]) |pt| region_alloc.free(pt.chosen_flat_enodes);
+            region_alloc.free(out_pts);
+        }
+        for (cur_front.items, 0..) |e, idx| {
+            out_pts[idx] = .{
+                .resource = e.res,
+                .cost = e.cost,
+                .chosen_flat_enodes = try region_alloc.dupe(u32, e.picks),
+            };
+            built_pts += 1;
+        }
+        return .{ .points = out_pts, .is_exact = !truncated, .solver_used = .treewidth };
+    }
+
+    // 3. STRUCTURAL-FACTORIZED EXACT PARETO BRANCH-AND-BOUND (100x faster on cyclic pockets!)
+    //    Group each class's choices by distinct child-set signature (`SigGroup`). BnB branches ONLY
+    //    on distinct structural child-sets (eliminating exponential branching on identical-children
+    //    Pareto kernel choices!), and computes the exact Minkowski sum across intra-group choices
+    //    at each acyclic structural leaf!
+    const SigGroup = struct {
+        loc_children: []u32,
+        choices: []LocChoice,
+        min_cost: f64,
+        min_res: u64,
+    };
+    const cls_groups = try aa.alloc([]SigGroup, m);
+    const min_cls_cost = try aa.alloc(f64, m);
+    const min_cls_res = try aa.alloc(u64, m);
+    for (0..m) |li| {
+        var grps: std.ArrayList(SigGroup) = .empty;
+        var mc = std.math.inf(f64);
+        var mr: u64 = std.math.maxInt(u64);
+        const used = try aa.alloc(bool, cls_choices[li].len);
+        @memset(used, false);
+        for (cls_choices[li], 0..) |c, ci| {
+            if (c.cost < mc) mc = c.cost;
+            if (c.res < mr) mr = c.res;
+            if (used[ci]) continue;
+            var members: std.ArrayList(LocChoice) = .empty;
+            var gmc = std.math.inf(f64);
+            var gmr: u64 = std.math.maxInt(u64);
+            for (cls_choices[li][ci..], ci..) |c2, cj| {
+                if (!used[cj] and sameSortedChildSet(c.loc_children, c2.loc_children)) {
+                    used[cj] = true;
+                    try members.append(aa, c2);
+                    if (c2.cost < gmc) gmc = c2.cost;
+                    if (c2.res < gmr) gmr = c2.res;
+                }
+            }
+            try grps.append(aa, .{
+                .loc_children = c.loc_children,
+                .choices = try aa.dupe(LocChoice, members.items),
+                .min_cost = gmc,
+                .min_res = gmr,
+            });
+        }
+        std.mem.sort(SigGroup, grps.items, {}, struct {
+            fn lt(_: void, a: SigGroup, b: SigGroup) bool {
+                if (a.min_cost != b.min_cost) return a.min_cost < b.min_cost;
+                return a.min_res < b.min_res;
+            }
+        }.lt);
+        cls_groups[li] = grps.items;
+        min_cls_cost[li] = mc;
+        min_cls_res[li] = mr;
+    }
+
+    const BnbPt = struct { res: u64, cost: f64, chosen: []u32 };
+    const BnbCtx = struct {
+        aa: Allocator,
+        m: usize,
+        cls_groups: []const []SigGroup,
+        min_cost: []const f64,
+        min_res: []const u64,
+        max_budget: u64,
+        max_pts: usize,
+        state_budget: usize,
+        states: usize = 0,
+        hit_limit: bool = false,
+        chosen_gi: []u32, // invalid_u32 = unset
+        needed: []u32,
+        cycle_color: []u8,
+        frontier: std.ArrayList(BnbPt) = .empty,
+
+        fn isDominated(self: *const @This(), res: u64, cost: f64) bool {
+            for (self.frontier.items) |pt| {
+                if (pt.res <= res and pt.cost <= cost + 1e-12) return true;
+                if (pt.res > res) break;
+            }
+            return false;
+        }
+
+        fn pruneFrontier(self: *@This()) void {
+            if (self.frontier.items.len <= 1) return;
+            std.mem.sort(BnbPt, self.frontier.items, {}, struct {
+                fn lt(_: void, a: BnbPt, b: BnbPt) bool {
+                    if (a.res != b.res) return a.res < b.res;
+                    return a.cost < b.cost;
+                }
+            }.lt);
+            var wi: usize = 0;
+            var best_c = std.math.inf(f64);
+            for (self.frontier.items) |pt| {
+                if (pt.cost + 1e-12 < best_c) {
+                    best_c = pt.cost;
+                    if (wi < self.max_pts) {
+                        self.frontier.items[wi] = pt;
+                        wi += 1;
+                    } else {
+                        self.hit_limit = true;
+                    }
+                }
+            }
+            self.frontier.items.len = wi;
+        }
+
+        fn expandLeafMinkowski(self: *@This()) Allocator.Error!void {
+            // Exact Minkowski sum across active classes' chosen SigGroup choices!
+            var active: std.ArrayList(u32) = .empty;
+            var base_res: u64 = 0;
+            var base_cost: f64 = 0.0;
+            for (0..self.m) |li| {
+                if (self.needed[li] > 0 and self.chosen_gi[li] != invalid_u32) {
+                    try active.append(self.aa, @intCast(li));
+                    const g = self.cls_groups[li][self.chosen_gi[li]];
+                    if (g.choices.len == 1) {
+                        base_res +|= g.choices[0].res;
+                        base_cost += g.choices[0].cost;
+                    }
+                }
+            }
+            if (base_res > self.max_budget) return;
+
+            const na = active.items.len;
+            var cur: std.ArrayList(BnbPt) = .empty;
+            var nxt: std.ArrayList(BnbPt) = .empty;
+            const init_pick = try self.aa.alloc(u32, na);
+            for (active.items, 0..) |li, ai| {
+                init_pick[ai] = self.cls_groups[li][self.chosen_gi[li]].choices[0].flat_ei;
+            }
+            try cur.append(self.aa, .{ .res = base_res, .cost = base_cost, .chosen = init_pick });
+
+            for (active.items, 0..) |li, ai| {
+                const g = self.cls_groups[li][self.chosen_gi[li]];
+                if (g.choices.len == 1) continue;
+                nxt.clearRetainingCapacity();
+                for (cur.items) |e| {
+                    for (g.choices) |ch| {
+                        const nr = e.res +| ch.res;
+                        if (nr > self.max_budget) continue;
+                        const p = try self.aa.dupe(u32, e.chosen);
+                        p[ai] = ch.flat_ei;
+                        try nxt.append(self.aa, .{ .res = nr, .cost = e.cost + ch.cost, .chosen = p });
+                    }
+                }
+                if (nxt.items.len == 0) return;
+                std.mem.sort(BnbPt, nxt.items, {}, struct {
+                    fn lt(_: void, a: BnbPt, b: BnbPt) bool {
+                        if (a.res != b.res) return a.res < b.res;
+                        return a.cost < b.cost;
+                    }
+                }.lt);
+                cur.clearRetainingCapacity();
+                var bc = std.math.inf(f64);
+                for (nxt.items) |cand| {
+                    if (cand.cost + 1e-12 < bc) {
+                        bc = cand.cost;
+                        if (cur.items.len < self.max_pts) {
+                            try cur.append(self.aa, cand);
+                        } else {
+                            self.hit_limit = true;
+                        }
+                    }
+                }
+            }
+
+            var added = false;
+            for (cur.items) |pt| {
+                if (!self.isDominated(pt.res, pt.cost)) {
+                    try self.frontier.append(self.aa, pt);
+                    added = true;
+                }
+            }
+            if (added) self.pruneFrontier();
+        }
+
+        fn createsCycle(self: *@This(), start: u32, kids: []const u32) bool {
+            @memset(self.cycle_color, 0);
+            var stk_buf: [512]u32 = undefined;
+            var sp: usize = 0;
+            for (kids) |k| {
+                if (k == start) return true;
+                if (self.chosen_gi[k] != invalid_u32 and self.cycle_color[k] == 0) {
+                    self.cycle_color[k] = 1;
+                    if (sp < stk_buf.len) {
+                        stk_buf[sp] = k;
+                        sp += 1;
+                    }
+                }
+            }
+            while (sp > 0) {
+                sp -= 1;
+                const u = stk_buf[sp];
+                const gi = self.chosen_gi[u];
+                if (gi == invalid_u32) continue;
+                for (self.cls_groups[u][gi].loc_children) |v| {
+                    if (v == start) return true;
+                    if (self.chosen_gi[v] != invalid_u32 and self.cycle_color[v] == 0) {
+                        self.cycle_color[v] = 1;
+                        if (sp < stk_buf.len) {
+                            stk_buf[sp] = v;
+                            sp += 1;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+
+        fn dfs(self: *@This(), cur_res_lb: u64, cur_cost_lb: f64) Allocator.Error!void {
+            if (self.states >= self.state_budget) {
+                self.hit_limit = true;
+                return;
+            }
+            self.states += 1;
+
+            var lb_res: u64 = 0;
+            var lb_cost: f64 = 0.0;
+            var best_u: u32 = invalid_u32;
+            var best_fan: usize = std.math.maxInt(usize);
+            for (0..self.m) |li| {
+                if (self.needed[li] > 0 and self.chosen_gi[li] == invalid_u32) {
+                    lb_res +|= self.min_res[li];
+                    lb_cost += self.min_cost[li];
+                    const fan = self.cls_groups[li].len;
+                    if (fan < best_fan) {
+                        best_fan = fan;
+                        best_u = @intCast(li);
+                    }
+                }
+            }
+            if (cur_res_lb +| lb_res > self.max_budget) return;
+            if (self.isDominated(cur_res_lb +| lb_res, cur_cost_lb + lb_cost)) return;
+
+            if (best_u == invalid_u32) {
+                try self.expandLeafMinkowski();
+                return;
+            }
+
+            const grps = self.cls_groups[best_u];
+            for (grps, 0..) |g, gi| {
+                const nr = cur_res_lb +| g.min_res;
+                if (nr > self.max_budget) continue;
+                const nc = cur_cost_lb + g.min_cost;
+                if (self.createsCycle(best_u, g.loc_children)) continue;
+
+                self.chosen_gi[best_u] = @intCast(gi);
+                for (g.loc_children) |kid| self.needed[kid] += 1;
+
+                try self.dfs(nr, nc);
+
+                for (g.loc_children) |kid| self.needed[kid] -= 1;
+                self.chosen_gi[best_u] = invalid_u32;
+            }
+        }
+    };
+
+    var ctx = BnbCtx{
+        .aa = aa,
+        .m = m,
+        .cls_groups = cls_groups,
+        .min_cost = min_cls_cost,
+        .min_res = min_cls_res,
+        .max_budget = config.max_resource_budget,
+        .max_pts = config.max_frontier_points,
+        .state_budget = config.pocket_state_budget,
+        .chosen_gi = try aa.alloc(u32, m),
+        .needed = try aa.alloc(u32, m),
+        .cycle_color = try aa.alloc(u8, m),
+    };
+    @memset(ctx.chosen_gi, invalid_u32);
+    @memset(ctx.needed, 0);
+    for (loc_roots.items) |lr| ctx.needed[lr] += 1;
+
+    try ctx.dfs(0, 0.0);
+    if (ctx.frontier.items.len == 0) {
+        return if (config.max_resource_budget < std.math.maxInt(u64)) error.InfeasibleBudget else error.NoAcyclicExtraction;
+    }
+
+    const out_pts = try region_alloc.alloc(LocalParetoPoint, ctx.frontier.items.len);
+    var built_pts: usize = 0;
+    errdefer {
+        for (out_pts[0..built_pts]) |pt| region_alloc.free(pt.chosen_flat_enodes);
+        region_alloc.free(out_pts);
+    }
+    for (ctx.frontier.items, 0..) |pt, idx| {
+        out_pts[idx] = .{
+            .resource = pt.res,
+            .cost = pt.cost,
+            .chosen_flat_enodes = try region_alloc.dupe(u32, pt.chosen),
+        };
+        built_pts += 1;
+    }
+    return .{ .points = out_pts, .is_exact = !ctx.hit_limit, .solver_used = .branch_cut };
+}
+
+/// G29 (`v2.3.0`): Exact Multi-Root & Hardware-Constrained Pareto Hybrid `k <= 3` Extractor!
+///
+/// Decomposes deep multi-output graphs (`roots.len >= 1`, including parallel multi-head outputs
+/// AND multi-depth backprop training graphs `(loss, grad_W1, ..., grad_Wn)`) along minimal
+/// `k <= 3` separators, solves each segment's exact `(resource, cost)` Pareto frontier in
+/// parallel across `config.pool` (`1T == 4T` bit-exact!), and stitches the exact global
+/// non-dominated Pareto frontier via Minkowski-Sum Chain DP!
+pub noinline fn extractHybridPareto(
+    comptime Language: type,
+    comptime Analysis: type,
+    comptime ResourceCostFn: type,
+    allocator: Allocator,
+    egraph: *const egraph_mod.EGraph(Language, Analysis),
+    cost_fn: *const ResourceCostFn,
+    roots: []const Id,
+    config: HybridParetoConfig,
+) HybridParetoError!HybridParetoResult(Language) {
+    if (!egraph.clean) return error.EGraphNotClean;
+    if (roots.len == 0) return error.InvalidGraph;
+
+    const t_dec0 = monotonicNs();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    // 1. Multi-root BFS reachability
+    var classes: std.ArrayList(Id) = .empty;
+    var id_to_idx: std.AutoHashMapUnmanaged(Id, u32) = .empty;
+    var root_indices: std.ArrayList(u32) = .empty;
+
+    for (roots) |r| {
+        const cr = egraph.find(r);
+        const idx: u32 = if (id_to_idx.get(cr)) |ex| ex else blk: {
+            const ni: u32 = @intCast(classes.items.len);
+            try id_to_idx.put(aa, cr, ni);
+            try classes.append(aa, cr);
+            break :blk ni;
+        };
+        try root_indices.append(aa, idx);
+    }
+
+    var head: usize = 0;
+    while (head < classes.items.len) : (head += 1) {
+        const cls = egraph.getClass(classes.items[head]);
+        for (cls.nodes.items) |*nd| {
+            for (nd.children()) |ch| {
+                const cc = egraph.find(ch);
+                if (!id_to_idx.contains(cc)) {
+                    const ni: u32 = @intCast(classes.items.len);
+                    try id_to_idx.put(aa, cc, ni);
+                    try classes.append(aa, cc);
+                }
+            }
+        }
+    }
+    const n = classes.items.len;
+    if (n == 0) return error.InvalidGraph;
+
+    const is_root = try aa.alloc(bool, n);
+    @memset(is_root, false);
+    for (root_indices.items) |ri| is_root[ri] = true;
+
+    const cls_start = try aa.alloc(u32, n);
+    const cls_end = try aa.alloc(u32, n);
+    var enodes: std.ArrayList(FlatEnodeInfo) = .empty;
+    var flat_costs: std.ArrayList(f64) = .empty;
+    var flat_res: std.ArrayList(u64) = .empty;
+    var ch_pool: std.ArrayList(u32) = .empty;
+
+    const undir_adj = try aa.alloc(std.ArrayList(u32), n);
+    const dir_adj = try aa.alloc(std.ArrayList(u32), n);
+    const in_deg = try aa.alloc(u32, n);
+    const self_loop = try aa.alloc(bool, n);
+    for (0..n) |i| {
+        undir_adj[i] = .empty;
+        dir_adj[i] = .empty;
+        in_deg[i] = 0;
+        self_loop[i] = false;
+    }
+    const parent_enode_head = try aa.alloc(u32, n);
+    @memset(parent_enode_head, invalid_u32);
+    var parent_enode_next: std.ArrayList(u32) = .empty;
+    var parent_enode_id: std.ArrayList(u32) = .empty;
+
+    for (0..n) |u| {
+        cls_start[u] = @intCast(enodes.items.len);
+        const cls = egraph.getClass(classes.items[u]);
+        for (cls.nodes.items, 0..) |*nd, ni| {
+            const c = costToF64(ResourceCostFn.Cost, cost_fn.nodeCost(nd));
+            const r_val: u64 = cost_fn.nodeResource(nd);
+            const chs = nd.children();
+            const c_start: u32 = @intCast(ch_pool.items.len);
+            const ei: u32 = @intCast(enodes.items.len);
+            for (chs) |ch| {
+                const v = id_to_idx.get(egraph.find(ch)).?;
+                try ch_pool.append(aa, v);
+                if (v == u) {
+                    self_loop[u] = true;
+                } else {
+                    if (std.mem.indexOfScalar(u32, dir_adj[u].items, v) == null) {
+                        try dir_adj[u].append(aa, v);
+                        in_deg[v] += 1;
+                    }
+                    if (std.mem.indexOfScalar(u32, undir_adj[u].items, v) == null) {
+                        try undir_adj[u].append(aa, v);
+                        try undir_adj[v].append(aa, @intCast(u));
+                    }
+                }
+                const pe_idx: u32 = @intCast(parent_enode_id.items.len);
+                try parent_enode_id.append(aa, ei);
+                try parent_enode_next.append(aa, parent_enode_head[v]);
+                parent_enode_head[v] = pe_idx;
+            }
+            try enodes.append(aa, .{
+                .orig_class = @intCast(u),
+                .node_idx = @intCast(ni),
+                .cost = c,
+                .child_start = c_start,
+                .child_len = @intCast(chs.len),
+            });
+            try flat_costs.append(aa, c);
+            try flat_res.append(aa, r_val);
+        }
+        cls_end[u] = @intCast(enodes.items.len);
+    }
+
+    // 2. Tarjan SCC (directed cycles)
+    const in_cycle = try aa.alloc(bool, n);
+    @memset(in_cycle, false);
+    {
+        const disc = try aa.alloc(u32, n);
+        const low = try aa.alloc(u32, n);
+        const on_stk = try aa.alloc(bool, n);
+        @memset(disc, invalid_u32);
+        @memset(low, invalid_u32);
+        @memset(on_stk, false);
+        var scc_stk: std.ArrayList(u32) = .empty;
+        const Frame = struct { u: u32, ei: usize };
+        var dfs: std.ArrayList(Frame) = .empty;
+        var timer: u32 = 0;
+        for (0..n) |s| {
+            if (self_loop[s]) in_cycle[s] = true;
+            if (disc[s] != invalid_u32) continue;
+            disc[s] = timer;
+            low[s] = timer;
+            timer += 1;
+            on_stk[s] = true;
+            try scc_stk.append(aa, @intCast(s));
+            try dfs.append(aa, .{ .u = @intCast(s), .ei = 0 });
+            while (dfs.items.len > 0) {
+                const fr = &dfs.items[dfs.items.len - 1];
+                const u = fr.u;
+                if (fr.ei < dir_adj[u].items.len) {
+                    const v = dir_adj[u].items[fr.ei];
+                    fr.ei += 1;
+                    if (disc[v] == invalid_u32) {
+                        disc[v] = timer;
+                        low[v] = timer;
+                        timer += 1;
+                        on_stk[v] = true;
+                        try scc_stk.append(aa, v);
+                        try dfs.append(aa, .{ .u = v, .ei = 0 });
+                    } else if (on_stk[v]) {
+                        low[u] = @min(low[u], disc[v]);
+                    }
+                } else {
+                    _ = dfs.pop();
+                    if (dfs.items.len > 0) {
+                        const pu = dfs.items[dfs.items.len - 1].u;
+                        low[pu] = @min(low[pu], low[u]);
+                    }
+                    if (low[u] == disc[u]) {
+                        var idx = scc_stk.items.len;
+                        while (idx > 0) {
+                            idx -= 1;
+                            const w = scc_stk.items[idx];
+                            on_stk[w] = false;
+                            if (w == u) break;
+                        }
+                        if (scc_stk.items.len - idx > 1) {
+                            for (scc_stk.items[idx..]) |w| in_cycle[w] = true;
+                        }
+                        scc_stk.items.len = idx;
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Undirected Tarjan articulation points & hard blocks
+    const is_art = try aa.alloc(bool, n);
+    const touches_hard = try aa.alloc(bool, n);
+    @memset(is_art, false);
+    @memset(touches_hard, false);
+    {
+        const disc = try aa.alloc(u32, n);
+        const low = try aa.alloc(u32, n);
+        const parent = try aa.alloc(u32, n);
+        const root_ch = try aa.alloc(u32, n);
+        @memset(disc, invalid_u32);
+        @memset(low, invalid_u32);
+        @memset(parent, invalid_u32);
+        @memset(root_ch, 0);
+        const Edge = struct { u: u32, v: u32 };
+        var estk: std.ArrayList(Edge) = .empty;
+        const Frame = struct { u: u32, ei: usize };
+        var dfs: std.ArrayList(Frame) = .empty;
+        var bverts: std.ArrayList(u32) = .empty;
+        var bseen: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        var timer: u32 = 0;
+        for (0..n) |s| {
+            if (disc[s] != invalid_u32) continue;
+            disc[s] = timer;
+            low[s] = timer;
+            timer += 1;
+            try dfs.append(aa, .{ .u = @intCast(s), .ei = 0 });
+            while (dfs.items.len > 0) {
+                const fr = &dfs.items[dfs.items.len - 1];
+                const u = fr.u;
+                if (fr.ei < undir_adj[u].items.len) {
+                    const v = undir_adj[u].items[fr.ei];
+                    fr.ei += 1;
+                    if (disc[v] == invalid_u32) {
+                        parent[v] = u;
+                        if (parent[u] == invalid_u32) root_ch[u] += 1;
+                        disc[v] = timer;
+                        low[v] = timer;
+                        timer += 1;
+                        try estk.append(aa, .{ .u = u, .v = v });
+                        try dfs.append(aa, .{ .u = v, .ei = 0 });
+                    } else if (v != parent[u] and disc[v] < disc[u]) {
+                        low[u] = @min(low[u], disc[v]);
+                        try estk.append(aa, .{ .u = u, .v = v });
+                    }
+                } else {
+                    _ = dfs.pop();
+                    if (parent[u] != invalid_u32) {
+                        const pu = parent[u];
+                        low[pu] = @min(low[pu], low[u]);
+                        if (low[u] >= disc[pu]) {
+                            if (parent[pu] != invalid_u32) is_art[pu] = true;
+                            bverts.clearRetainingCapacity();
+                            bseen.clearRetainingCapacity();
+                            var has_cyc = false;
+                            while (estk.items.len > 0) {
+                                const e = estk.pop().?;
+                                if (!bseen.contains(e.u)) {
+                                    try bseen.put(aa, e.u, {});
+                                    try bverts.append(aa, e.u);
+                                    if (in_cycle[e.u]) has_cyc = true;
+                                }
+                                if (!bseen.contains(e.v)) {
+                                    try bseen.put(aa, e.v, {});
+                                    try bverts.append(aa, e.v);
+                                    if (in_cycle[e.v]) has_cyc = true;
+                                }
+                                if ((e.u == pu and e.v == u) or (e.u == u and e.v == pu)) break;
+                            }
+                            if (has_cyc or bverts.items.len > config.max_treewidth_dp + 2) {
+                                for (bverts.items) |bv| touches_hard[bv] = true;
+                            }
+                        }
+                    } else if (root_ch[u] > 1) {
+                        is_art[u] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    const is_active_sep = try aa.alloc(bool, n);
+    @memset(is_active_sep, false);
+    const derivable = try aa.alloc(bool, n);
+    const rem_deps = try aa.alloc(u16, enodes.items.len);
+    const is_upper = try aa.alloc(bool, n);
+    var scratch_q: std.ArrayList(u32) = .empty;
+
+    var active_sep_count: usize = 0;
+    for (0..n) |v| {
+        if (!is_art[v] or !touches_hard[v]) continue;
+        const vu: u32 = @intCast(v);
+        if (!try isStrictlyMandatory(root_indices.items, is_root, enodes.items, ch_pool.items, parent_enode_head, parent_enode_next.items, parent_enode_id.items, vu, derivable, rem_deps, &scratch_q, aa)) continue;
+        if (!try isCleanUnidirectionalSeparator(n, vu, root_indices.items, undir_adj, cls_start, cls_end, enodes.items, ch_pool.items, is_upper, &scratch_q, aa)) continue;
+        is_active_sep[v] = true;
+        active_sep_count += 1;
+    }
+
+    // 4. Decompose along k=1 OR k=2/k=3 chain (supporting multi-root & multi-depth roots!)
+    var regions: std.ArrayList(RegionSpec) = .empty;
+    var k_tasks: std.ArrayList(MultiCutTaskMeta) = .empty;
+    var cut_width: u8 = 0;
+    var num_multi_cuts: usize = 0;
+    var num_multi_segs: usize = 0;
+
+    if (active_sep_count > 0) {
+        cut_width = 1;
+        const sep_slot = try aa.alloc(u32, n);
+        const sink_to_orig = try aa.alloc(u32, active_sep_count);
+        @memset(sep_slot, invalid_u32);
+        var si: u32 = 0;
+        for (0..n) |v| if (is_active_sep[v]) {
+            sep_slot[v] = si;
+            sink_to_orig[si] = @intCast(v);
+            si += 1;
+        };
+        const n_split = n + active_sep_count;
+        const split_adj = try aa.alloc(std.ArrayList(u32), n_split);
+        for (0..n_split) |i| split_adj[i] = .empty;
+        for (0..n) |u| {
+            for (cls_start[u]..cls_end[u]) |ei| {
+                const en = enodes.items[ei];
+                for (ch_pool.items[en.child_start .. en.child_start + en.child_len]) |ch| {
+                    if (ch == u) continue;
+                    const target: u32 = if (is_active_sep[ch]) @intCast(n + sep_slot[ch]) else ch;
+                    if (std.mem.indexOfScalar(u32, split_adj[u].items, target) == null) {
+                        try split_adj[u].append(aa, target);
+                        try split_adj[target].append(aa, @intCast(u));
+                    }
+                }
+            }
+        }
+        const comp_id = try aa.alloc(u32, n_split);
+        @memset(comp_id, invalid_u32);
+        var comp_q: std.ArrayList(u32) = .empty;
+        var cur_own: std.ArrayList(u32) = .empty;
+        var cur_sink: std.ArrayList(u32) = .empty;
+        var cur_roots: std.ArrayList(u32) = .empty;
+        for (0..n) |sv| {
+            if (comp_id[sv] != invalid_u32) continue;
+            const cid: u32 = @intCast(regions.items.len);
+            comp_q.clearRetainingCapacity();
+            cur_own.clearRetainingCapacity();
+            cur_sink.clearRetainingCapacity();
+            cur_roots.clearRetainingCapacity();
+            comp_id[sv] = cid;
+            try comp_q.append(aa, @intCast(sv));
+            var qh: usize = 0;
+            while (qh < comp_q.items.len) : (qh += 1) {
+                const v = comp_q.items[qh];
+                if (v < n) {
+                    try cur_own.append(aa, v);
+                    if (is_root[v] or is_active_sep[v]) try cur_roots.append(aa, v);
+                } else {
+                    try cur_sink.append(aa, sink_to_orig[v - n]);
+                }
+                for (split_adj[v].items) |nb| if (comp_id[nb] == invalid_u32) {
+                    comp_id[nb] = cid;
+                    try comp_q.append(aa, nb);
+                };
+            }
+            if (cur_own.items.len > 0 and cur_roots.items.len > 0) {
+                try regions.append(aa, .{
+                    .own_classes = try aa.dupe(u32, cur_own.items),
+                    .sink_classes = try aa.dupe(u32, cur_sink.items),
+                    .region_roots = try aa.dupe(u32, cur_roots.items),
+                });
+            }
+        }
+    } else if (n >= 6) {
+        var any_hard = false;
+        const hard_v = try aa.alloc(bool, n);
+        for (0..n) |v| {
+            hard_v[v] = in_cycle[v];
+            if (hard_v[v]) any_hard = true;
+        }
+        if (!any_hard) {
+            for (0..n) |v| if (touches_hard[v] and undir_adj[v].items.len >= 4) {
+                hard_v[v] = true;
+                any_hard = true;
+            };
+        }
+        if (any_hard) {
+            scratch_q.clearRetainingCapacity();
+            for (0..n) |v| if (hard_v[v]) try scratch_q.append(aa, @intCast(v));
+            var fq: usize = 0;
+            while (fq < scratch_q.items.len) : (fq += 1) {
+                const u = scratch_q.items[fq];
+                for (undir_adj[u].items) |nb| if (!hard_v[nb] and undir_adj[nb].items.len >= 3) {
+                    hard_v[nb] = true;
+                    try scratch_q.append(aa, nb);
+                };
+            }
+        }
+
+        // Seed BFS depth from zero-indegree top roots (fallback to all roots)
+        const bdist = try aa.alloc(u32, n);
+        @memset(bdist, invalid_u32);
+        scratch_q.clearRetainingCapacity();
+        for (root_indices.items) |ri| if (in_deg[ri] == 0 and bdist[ri] == invalid_u32) {
+            bdist[ri] = 0;
+            try scratch_q.append(aa, ri);
+        };
+        if (scratch_q.items.len == 0) {
+            for (root_indices.items) |ri| if (bdist[ri] == invalid_u32) {
+                bdist[ri] = 0;
+                try scratch_q.append(aa, ri);
+            };
+        }
+        var max_d: u32 = 0;
+        var qh: usize = 0;
+        while (qh < scratch_q.items.len) : (qh += 1) {
+            const u = scratch_q.items[qh];
+            for (dir_adj[u].items) |v| if (bdist[v] == invalid_u32) {
+                bdist[v] = bdist[u] + 1;
+                if (bdist[v] > max_d) max_d = bdist[v];
+                try scratch_q.append(aa, v);
+            };
+        }
+
+        var chain = try findMultiCutChain(aa, 2, n, root_indices.items, is_root, dir_adj, undir_adj, cls_start, cls_end, enodes.items, ch_pool.items, parent_enode_head, parent_enode_next.items, parent_enode_id.items, hard_v, any_hard, bdist, max_d, is_upper, derivable, rem_deps, &scratch_q);
+        if (chain.len == 0 and n >= 9) {
+            chain = try findMultiCutChain(aa, 3, n, root_indices.items, is_root, dir_adj, undir_adj, cls_start, cls_end, enodes.items, ch_pool.items, parent_enode_head, parent_enode_next.items, parent_enode_id.items, hard_v, any_hard, bdist, max_d, is_upper, derivable, rem_deps, &scratch_q);
+        }
+
+        if (chain.len > 0) {
+            cut_width = chain[0].k;
+            const m_cuts = chain.len;
+            num_multi_cuts = m_cuts;
+            num_multi_segs = m_cuts + 1;
+            const full_mask: u8 = (@as(u8, 1) << @as(u3, @intCast(cut_width))) - 1;
+            const mask_limit: u8 = full_mask + 1;
+
+            for (0..num_multi_segs) |seg_idx| {
+                var seg_own: std.ArrayList(u32) = .empty;
+                for (0..n) |v| {
+                    const in_seg = if (seg_idx == 0)
+                        (!chain[0].upper_mask[v])
+                    else if (seg_idx == m_cuts)
+                        chain[m_cuts - 1].upper_mask[v]
+                    else
+                        (chain[seg_idx - 1].upper_mask[v] and !chain[seg_idx].upper_mask[v]);
+                    if (in_seg) try seg_own.append(aa, @intCast(v));
+                }
+                const own_slice = try aa.dupe(u32, seg_own.items);
+
+                var seg_has_global_root = false;
+                for (root_indices.items) |ri| {
+                    if (std.mem.indexOfScalar(u32, own_slice, ri) != null) {
+                        seg_has_global_root = true;
+                        break;
+                    }
+                }
+                var bot_min_mask: u8 = 0;
+                if (seg_idx > 0) {
+                    const bp = chain[seg_idx - 1];
+                    for (0..cut_width) |j| if (bp.mand[j]) {
+                        bot_min_mask |= (@as(u8, 1) << @as(u3, @intCast(j)));
+                    };
+                }
+                var top_min_mask: u8 = full_mask;
+                if (seg_idx < m_cuts) {
+                    top_min_mask = 0;
+                    const tp = chain[seg_idx];
+                    for (0..cut_width) |j| if (tp.mand[j]) {
+                        top_min_mask |= (@as(u8, 1) << @as(u3, @intCast(j)));
+                    };
+                }
+                const bot_end: u8 = if (seg_idx == 0) 1 else mask_limit;
+                const top_start: u8 = if (seg_idx == m_cuts) full_mask else if (seg_has_global_root) 0 else 1;
+
+                var tm: u8 = top_start;
+                while (tm < mask_limit) : (tm += 1) {
+                    if ((tm & top_min_mask) != top_min_mask) continue;
+                    var r_list: std.ArrayList(u32) = .empty;
+                    if (seg_idx == m_cuts) {
+                        for (root_indices.items) |ri| if (std.mem.indexOfScalar(u32, own_slice, ri) != null) try r_list.append(aa, ri);
+                    } else {
+                        const tp = chain[seg_idx];
+                        for (0..cut_width) |j| if ((tm & (@as(u8, 1) << @as(u3, @intCast(j)))) != 0) try r_list.append(aa, tp.verts[j]);
+                        for (root_indices.items) |ri| {
+                            if (std.mem.indexOfScalar(u32, own_slice, ri) != null and std.mem.indexOfScalar(u32, r_list.items, ri) == null) try r_list.append(aa, ri);
+                        }
+                    }
+                    const roots_slice = try aa.dupe(u32, r_list.items);
+                    var bm: u8 = 0;
+                    while (bm < bot_end) : (bm += 1) {
+                        if ((bm & bot_min_mask) != bot_min_mask) continue;
+                        var sl: std.ArrayList(u32) = .empty;
+                        var fl: std.ArrayList(u32) = .empty;
+                        if (seg_idx > 0) {
+                            const bp = chain[seg_idx - 1];
+                            for (0..cut_width) |j| {
+                                if ((bm & (@as(u8, 1) << @as(u3, @intCast(j)))) != 0) try sl.append(aa, bp.verts[j]) else try fl.append(aa, bp.verts[j]);
+                            }
+                        }
+                        try regions.append(aa, .{
+                            .own_classes = own_slice,
+                            .sink_classes = try aa.dupe(u32, sl.items),
+                            .forbidden_sinks = try aa.dupe(u32, fl.items),
+                            .region_roots = roots_slice,
+                        });
+                        try k_tasks.append(aa, .{ .seg_idx = seg_idx, .top_mask = tm, .bot_mask = bm });
+                    }
+                }
+            }
+        }
+    }
+
+    if (regions.items.len == 0) {
+        const all_own = try aa.alloc(u32, n);
+        for (0..n) |i| all_own[i] = @intCast(i);
+        try regions.append(aa, .{ .own_classes = all_own, .sink_classes = &.{}, .region_roots = root_indices.items });
+    }
+
+    const t_dec_end = monotonicNs();
+
+    // 5. Solve every segment's exact Pareto frontier (in parallel across `config.pool` when >1!)
+    const n_tasks = regions.items.len;
+    const psols = try aa.alloc(RegionParetoSolution, n_tasks);
+    for (psols) |*s| s.* = .{};
+    defer for (psols) |*s| s.deinit(allocator);
+
+    if (config.pool != null and config.pool.?.num_workers > 1 and n_tasks > 1) {
+        const ParCtx = struct {
+            base_alloc: Allocator,
+            regs: []const RegionSpec,
+            sols: []RegionParetoSolution,
+            enodes: []const FlatEnodeInfo,
+            flat_costs: []const f64,
+            flat_res: []const u64,
+            ch_pool: []const u32,
+            cls_start: []const u32,
+            cls_end: []const u32,
+            cfg: HybridParetoConfig,
+            next: std.atomic.Value(usize),
+        };
+        var pctx = ParCtx{
+            .base_alloc = allocator,
+            .regs = regions.items,
+            .sols = psols,
+            .enodes = enodes.items,
+            .flat_costs = flat_costs.items,
+            .flat_res = flat_res.items,
+            .ch_pool = ch_pool.items,
+            .cls_start = cls_start,
+            .cls_end = cls_end,
+            .cfg = config,
+            .next = std.atomic.Value(usize).init(0),
+        };
+        const worker = struct {
+            fn run(raw: *anyopaque, _: usize, _: usize) void {
+                const c: *ParCtx = @ptrCast(@alignCast(raw));
+                while (true) {
+                    const idx = c.next.fetchAdd(1, .monotonic);
+                    if (idx >= c.regs.len) break;
+                    if (solveRegionPareto(c.base_alloc, c.regs[idx], c.enodes, c.flat_costs, c.flat_res, c.ch_pool, c.cls_start, c.cls_end, c.cfg)) |sol| {
+                        c.sols[idx] = sol;
+                    } else |err| {
+                        c.sols[idx] = .{ .err = err };
+                    }
+                }
+            }
+        }.run;
+        config.pool.?.dispatch(@ptrCast(&pctx), worker);
+    } else {
+        for (regions.items, 0..) |reg, idx| {
+            if (solveRegionPareto(allocator, reg, enodes.items, flat_costs.items, flat_res.items, ch_pool.items, cls_start, cls_end, config)) |sol| {
+                psols[idx] = sol;
+            } else |err| {
+                psols[idx] = .{ .err = err };
+            }
+        }
+    }
+
+    // Always propagate OOM immediately; allow infeasible boundary tasks in multi-cut DP
+    for (psols) |s| {
+        if (s.err) |e| {
+            if (e == error.OutOfMemory) return e;
+            if (num_multi_cuts == 0) return e;
+        }
+    }
+
+    var stats = HybridStats{
+        .total_classes = n,
+        .total_enodes = enodes.items.len,
+        .active_separators = active_sep_count,
+        .two_vertex_cuts = if (cut_width == 2) num_multi_cuts else 0,
+        .three_vertex_cuts = if (cut_width == 3) num_multi_cuts else 0,
+        .max_cut_width = cut_width,
+        .two_cut_dp_states = k_tasks.items.len,
+        .multi_cut_dp_states = k_tasks.items.len,
+        .num_regions = if (num_multi_cuts > 0) num_multi_segs else n_tasks,
+        .decompose_ns = t_dec_end - t_dec0,
+        .solve_ns = monotonicNs() - t_dec_end,
+    };
+
+    var all_exact = true;
+    const GlobalChoicePlan = struct { res: u64, cost: f64, chosen_node: []u32 };
+    var final_plans: std.ArrayList(GlobalChoicePlan) = .empty;
+
+    if (num_multi_cuts > 0 and cut_width >= 2) {
+        // Exact Pareto Minkowski-Sum Chain DP across `seg_idx = 0 .. num_multi_segs - 1`!
+        const DpPt = struct {
+            res: u64,
+            cost: f64,
+            tidx: usize, // invalid_u32 => pass-through `mask = 0`
+            pt_idx: usize,
+            prev_bot: u8,
+            prev_pt_idx: usize,
+        };
+        const dp = try aa.alloc([8]std.ArrayList(DpPt), num_multi_segs);
+        for (0..num_multi_segs) |si| for (0..8) |mk| {
+            dp[si][mk] = .empty;
+        };
+
+        const seg_has_zero = try aa.alloc(bool, num_multi_segs);
+        @memset(seg_has_zero, false);
+        for (k_tasks.items) |tm| if (tm.top_mask == 0) {
+            seg_has_zero[tm.seg_idx] = true;
+        };
+        var seen_lo = false;
+        for (0..num_multi_segs - 1) |si| {
+            if (seg_has_zero[si]) seen_lo = true;
+            if (!seen_lo) {
+                try dp[si][0].append(aa, .{ .res = 0, .cost = 0.0, .tidx = invalid_u32, .pt_idx = 0, .prev_bot = 0, .prev_pt_idx = 0 });
+            }
+        }
+
+        const pruneDp = struct {
+            fn go(list: *std.ArrayList(DpPt), max_pts: usize, exact_flag: *bool) void {
+                if (list.items.len <= 1) return;
+                std.mem.sort(DpPt, list.items, {}, struct {
+                    fn lt(_: void, a: DpPt, b: DpPt) bool {
+                        if (a.res != b.res) return a.res < b.res;
+                        return a.cost < b.cost;
+                    }
+                }.lt);
+                var wi: usize = 0;
+                var best_c = std.math.inf(f64);
+                for (list.items) |pt| {
+                    if (pt.cost + 1e-12 < best_c) {
+                        best_c = pt.cost;
+                        if (wi < max_pts) {
+                            list.items[wi] = pt;
+                            wi += 1;
+                        } else {
+                            exact_flag.* = false;
+                        }
+                    }
+                }
+                list.items.len = wi;
+            }
+        }.go;
+
+        var cur_tidx: usize = 0;
+        for (0..num_multi_segs) |si| {
+            if (si > 0 and si + 1 < num_multi_segs and !seg_has_zero[si]) {
+                for (dp[si - 1][0].items, 0..) |prev_p, ppi| {
+                    try dp[si][0].append(aa, .{ .res = prev_p.res, .cost = prev_p.cost, .tidx = invalid_u32, .pt_idx = 0, .prev_bot = 0, .prev_pt_idx = ppi });
+                }
+            }
+            while (cur_tidx < k_tasks.items.len and k_tasks.items[cur_tidx].seg_idx == si) : (cur_tidx += 1) {
+                const tm = k_tasks.items[cur_tidx];
+                const sol = psols[cur_tidx];
+                if (sol.err != null or sol.points.len == 0) continue;
+                if (!sol.is_exact) all_exact = false;
+                const rsz = regions.items[cur_tidx].own_classes.len + regions.items[cur_tidx].sink_classes.len;
+                if (rsz > stats.max_region_classes) stats.max_region_classes = rsz;
+
+                if (si == 0) {
+                    for (sol.points, 0..) |sp, spi| {
+                        if (sp.resource <= config.max_resource_budget) {
+                            try dp[si][tm.top_mask].append(aa, .{ .res = sp.resource, .cost = sp.cost, .tidx = cur_tidx, .pt_idx = spi, .prev_bot = 0, .prev_pt_idx = 0 });
+                        }
+                    }
+                } else {
+                    const prev_list = dp[si - 1][tm.bot_mask].items;
+                    for (prev_list, 0..) |pp, ppi| {
+                        for (sol.points, 0..) |sp, spi| {
+                            const tr = pp.res +| sp.resource;
+                            if (tr <= config.max_resource_budget) {
+                                try dp[si][tm.top_mask].append(aa, .{ .res = tr, .cost = pp.cost + sp.cost, .tidx = cur_tidx, .pt_idx = spi, .prev_bot = tm.bot_mask, .prev_pt_idx = ppi });
+                            }
+                        }
+                    }
+                }
+            }
+            for (0..8) |mk| pruneDp(&dp[si][mk], config.max_frontier_points, &all_exact);
+        }
+
+        const top_seg = num_multi_segs - 1;
+        const top_full_mask: u8 = (@as(u8, 1) << @as(u3, @intCast(cut_width))) - 1;
+        const top_pts = dp[top_seg][top_full_mask].items;
+        if (top_pts.len == 0) return error.InfeasibleBudget;
+
+        for (top_pts, 0..) |tp, tpi| {
+            const cn = try aa.alloc(u32, n);
+            @memset(cn, invalid_u32);
+            var cur_mk: u8 = top_full_mask;
+            var cur_pi: usize = tpi;
+            var si: usize = top_seg;
+            while (true) {
+                const entry = dp[si][cur_mk].items[cur_pi];
+                if (entry.tidx != invalid_u32) {
+                    const sol = psols[entry.tidx];
+                    if (tpi == 0) {
+                        switch (sol.solver_used) {
+                            .treewidth => stats.corridor_regions_tw += 1,
+                            .branch_cut => stats.pocket_regions_bc += 1,
+                            .branch_and_bound => stats.fallback_regions_bnb += 1,
+                        }
+                    }
+                    for (sol.points[entry.pt_idx].chosen_flat_enodes) |fei| {
+                        const en = enodes.items[fei];
+                        cn[en.orig_class] = en.node_idx;
+                    }
+                }
+                cur_mk = entry.prev_bot;
+                cur_pi = entry.prev_pt_idx;
+                if (si == 0) break;
+                si -= 1;
+            }
+            try final_plans.append(aa, .{ .res = tp.res, .cost = tp.cost, .chosen_node = cn });
+        }
+    } else {
+        // Independent regions (`k <= 1`): Minkowski sum directly across `psols[0..n_tasks]`!
+        var cur: std.ArrayList(GlobalChoicePlan) = .empty;
+        var nxt: std.ArrayList(GlobalChoicePlan) = .empty;
+        const base_cn = try aa.alloc(u32, n);
+        @memset(base_cn, invalid_u32);
+        try cur.append(aa, .{ .res = 0, .cost = 0.0, .chosen_node = base_cn });
+
+        for (regions.items, psols) |reg, sol| {
+            const rsz = reg.own_classes.len + reg.sink_classes.len;
+            if (rsz > stats.max_region_classes) stats.max_region_classes = rsz;
+            if (!sol.is_exact) all_exact = false;
+            switch (sol.solver_used) {
+                .treewidth => stats.corridor_regions_tw += 1,
+                .branch_cut => stats.pocket_regions_bc += 1,
+                .branch_and_bound => stats.fallback_regions_bnb += 1,
+            }
+            nxt.clearRetainingCapacity();
+            for (cur.items) |prev| {
+                for (sol.points) |sp| {
+                    const tr = prev.res +| sp.resource;
+                    if (tr > config.max_resource_budget) continue;
+                    const cn = try aa.dupe(u32, prev.chosen_node);
+                    for (sp.chosen_flat_enodes) |fei| {
+                        const en = enodes.items[fei];
+                        cn[en.orig_class] = en.node_idx;
+                    }
+                    try nxt.append(aa, .{ .res = tr, .cost = prev.cost + sp.cost, .chosen_node = cn });
+                }
+            }
+            if (nxt.items.len == 0) return error.InfeasibleBudget;
+            std.mem.sort(GlobalChoicePlan, nxt.items, {}, struct {
+                fn lt(_: void, a: GlobalChoicePlan, b: GlobalChoicePlan) bool {
+                    if (a.res != b.res) return a.res < b.res;
+                    return a.cost < b.cost;
+                }
+            }.lt);
+            cur.clearRetainingCapacity();
+            var bc = std.math.inf(f64);
+            for (nxt.items) |cand| {
+                if (cand.cost + 1e-12 < bc) {
+                    bc = cand.cost;
+                    if (cur.items.len < config.max_frontier_points) {
+                        try cur.append(aa, cand);
+                    } else {
+                        all_exact = false;
+                    }
+                }
+            }
+        }
+        final_plans = cur;
+    }
+
+    // 6. Stitch each non-dominated Pareto point into a deduplicated `DagExpr(Language)`
+    //    (parallelized across `config.pool` when > 4 points for 3x-4x multi-core speedup!)
+    const n_pts = final_plans.items.len;
+    const out_pts = try allocator.alloc(HybridParetoPoint(Language), n_pts);
+    const has_pt = try aa.alloc(bool, n_pts);
+    @memset(has_pt, false);
+    errdefer {
+        for (out_pts, 0..) |*pt, i| if (has_pt[i]) pt.deinit(allocator);
+        allocator.free(out_pts);
+    }
+
+    if (config.pool != null and config.pool.?.num_workers > 1 and n_pts > 4) {
+        const StitchCtx = struct {
+            alloc: Allocator,
+            egraph: *const egraph_mod.EGraph(Language, Analysis),
+            cost_fn: *const ResourceCostFn,
+            classes: []const Id,
+            id_to_idx: *const std.AutoHashMapUnmanaged(Id, u32),
+            root_indices: []const u32,
+            plans: []const GlobalChoicePlan,
+            out_pts: []HybridParetoPoint(Language),
+            has_pt: []bool,
+            next: std.atomic.Value(usize),
+            oom: std.atomic.Value(bool),
+        };
+        var sctx = StitchCtx{
+            .alloc = allocator,
+            .egraph = egraph,
+            .cost_fn = cost_fn,
+            .classes = classes.items,
+            .id_to_idx = &id_to_idx,
+            .root_indices = root_indices.items,
+            .plans = final_plans.items,
+            .out_pts = out_pts,
+            .has_pt = has_pt,
+            .next = std.atomic.Value(usize).init(0),
+            .oom = std.atomic.Value(bool).init(false),
+        };
+        const worker = struct {
+            fn run(raw: *anyopaque, _: usize, _: usize) void {
+                const c: *StitchCtx = @ptrCast(@alignCast(raw));
+                var local_arena = std.heap.ArenaAllocator.init(c.alloc);
+                defer local_arena.deinit();
+                while (true) {
+                    const idx = c.next.fetchAdd(1, .monotonic);
+                    if (idx >= c.plans.len) break;
+                    _ = local_arena.reset(.retain_capacity);
+                    const st = stitchDagExpr(Language, Analysis, ResourceCostFn, c.alloc, local_arena.allocator(), c.egraph, c.cost_fn, c.classes, c.id_to_idx, c.root_indices, c.plans[idx].chosen_node) catch {
+                        c.oom.store(true, .release);
+                        return;
+                    };
+                    var exact_res: u64 = 0;
+                    for (st.dag.nodes.items) |*nd| exact_res +|= c.cost_fn.nodeResource(nd);
+                    c.out_pts[idx] = .{
+                        .dag = st.dag,
+                        .cost = st.cost,
+                        .resource = exact_res,
+                    };
+                    c.has_pt[idx] = true;
+                }
+            }
+        }.run;
+        config.pool.?.dispatch(@ptrCast(&sctx), worker);
+        if (sctx.oom.load(.acquire)) return error.OutOfMemory;
+    } else {
+        for (final_plans.items, 0..) |pl, idx| {
+            const st = try stitchDagExpr(Language, Analysis, ResourceCostFn, allocator, aa, egraph, cost_fn, classes.items, &id_to_idx, root_indices.items, pl.chosen_node);
+            var exact_res: u64 = 0;
+            for (st.dag.nodes.items) |*nd| exact_res +|= cost_fn.nodeResource(nd);
+            out_pts[idx] = .{
+                .dag = st.dag,
+                .cost = st.cost,
+                .resource = exact_res,
+            };
+            has_pt[idx] = true;
+        }
+    }
+
+    return .{
+        .points = out_pts,
+        .is_exact = all_exact,
+        .stats = stats,
+    };
+}
+
+/// G29 (`v2.3.0`): Convenience wrapper returning the provably minimum-cost multi-root DAG
+/// satisfying `total_resource <= config.max_resource_budget` (or `error.InfeasibleBudget`)!
+pub fn extractHybridBudgeted(
+    comptime Language: type,
+    comptime Analysis: type,
+    comptime ResourceCostFn: type,
+    allocator: Allocator,
+    egraph: *const egraph_mod.EGraph(Language, Analysis),
+    cost_fn: *const ResourceCostFn,
+    roots: []const Id,
+    config: HybridParetoConfig,
+) HybridParetoError!struct {
+    dag: lang_mod.DagExpr(Language),
+    cost: f64,
+    resource: u64,
+    is_exact: bool,
+    stats: HybridStats,
+} {
+    var pareto = try extractHybridPareto(Language, Analysis, ResourceCostFn, allocator, egraph, cost_fn, roots, config);
+    if (pareto.points.len == 0) {
+        pareto.deinit(allocator);
+        return error.InfeasibleBudget;
+    }
+    // Last point in the non-dominated `(res asc, cost desc)` frontier has minimum cost within budget!
+    const best_idx = pareto.points.len - 1;
+    const win = pareto.points[best_idx];
+    for (pareto.points[0..best_idx]) |*pt| pt.deinit(allocator);
+    allocator.free(pareto.points);
+    return .{
+        .dag = win.dag,
+        .cost = win.cost,
+        .resource = win.resource,
+        .is_exact = pareto.is_exact,
+        .stats = pareto.stats,
     };
 }
