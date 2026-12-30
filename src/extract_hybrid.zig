@@ -7112,3 +7112,1153 @@ pub noinline fn refineHybridHwSchedule(
         .witness_validated = true,
     };
 }
+
+// ============================================================================
+// G33: Opt-In Bounded Multi-Choice E-Graph + Async Hardware-Schedule Co-Selection
+// ============================================================================
+
+pub const HybridHwCoSelectError = HybridHwRefineError || error{
+    EGraphNotClean,
+};
+
+pub const HybridHwCoSelectConfig = struct {
+    /// Number of concurrent non-preemptive hardware streams (`1` or `2`).
+    num_streams: u8 = 2,
+    /// Hard ceiling on peak live SRAM/VRAM bytes (`outputBytes + active scratchBytes`).
+    memory_budget: u64 = std.math.maxInt(u64),
+    /// Hard ceiling on peak live registers (`outputRegs + active scratchRegs`).
+    register_budget: u32 = std.math.maxInt(u32),
+    /// Hard ceiling on simultaneous live values.
+    max_live_values: u32 = std.math.maxInt(u32),
+    /// Hard ceiling on dual-stream makespan.
+    makespan_budget: f64 = std.math.inf(f64),
+    /// When true, tighten effective peak budgets to `min(config_budget, baseline_peak)`.
+    /// Defaults to `false` so co-selection can trade within `config` budgets (e.g., unlocking a
+    /// slightly higher-scratch parallelizable alternative while preserving the lower-peak baseline
+    /// on the returned Pareto frontier).
+    cap_to_incumbent_peaks: bool = false,
+    /// Maximum number of reachable decision e-classes (`>= 2` valid acyclic e-nodes) actively varied
+    /// (`0` = unbounded across all reachable decision e-classes in the e-graph).
+    max_choice_classes: usize = 6,
+    /// Maximum number of distinct valid acyclic DAG candidates evaluated, including the baseline
+    /// (`0` = unbounded exhaustive enumeration of the active choice space).
+    max_candidates: usize = 32,
+    /// Frontier memo state budget per candidate fixed-DAG async schedule refinement
+    /// (`> 0` = bounded heuristic; `0` = unbounded exact fixed-DAG search).
+    max_states_per_candidate: usize = 512,
+    /// Maximum non-dominated Pareto schedules retained in `result.points` (`0` = unbounded).
+    max_frontier_points: usize = 32,
+    /// Maximum supported DAG vertex count per candidate.
+    max_vertices: usize = 4096,
+};
+
+pub fn HybridHwCoSelectPoint(comptime Language: type) type {
+    return struct {
+        point: HybridHwParetoPoint(Language),
+        metrics: hw_sched.HwScheduleMetrics,
+        /// Deterministic structural/dataflow Wyhash digest across all `point.dag.roots`.
+        semantic_digest: u64,
+        /// True when this point uses a different e-node selection than the input baseline DAG.
+        switched_choice: bool,
+        /// True ONLY when this candidate's fixed-DAG schedule search ran unbounded and completed
+        /// without state limit or `f64` precision fallback.
+        fixed_dag_exact: bool,
+        /// Always true on returned points (strictly verified for acyclicity, e-graph root equivalence,
+        /// and `verifyDagScheduleStrictOrdered`).
+        witness_validated: bool,
+
+        pub fn deinit(self: *@This(), allocator: Allocator) void {
+            self.point.deinit(allocator);
+            self.* = undefined;
+        }
+    };
+}
+
+pub fn HybridHwCoSelectResult(comptime Language: type) type {
+    return struct {
+        /// Strictly verified non-dominated Pareto schedules across evaluated candidate DAGs
+        /// (plus the G32 single-DAG baseline), sorted lexicographically by
+        /// `(makespan, cost, peak_bytes, peak_regs, peak_live_values)` ascending.
+        /// `points[0]` is always the best-makespan verified schedule (`best_metrics`).
+        points: []HybridHwCoSelectPoint(Language),
+        /// Verified metrics of the raw input baseline schedule prior to refinement.
+        baseline_metrics: hw_sched.HwScheduleMetrics,
+        /// Verified metrics of the G32 single-DAG refined baseline schedule under the same effective budgets.
+        g32_baseline_metrics: hw_sched.HwScheduleMetrics,
+        /// Verified metrics of the winning schedule (`points[0].metrics`).
+        best_metrics: hw_sched.HwScheduleMetrics,
+        /// Number of e-classes reachable from `roots` in `egraph`.
+        reachable_classes: usize,
+        /// Total reachable decision e-classes (`>= 2` valid acyclic e-nodes).
+        total_choice_classes: usize,
+        /// Number of decision e-classes actively varied during co-selection.
+        active_choice_classes: usize,
+        /// Number of valid acyclic DAG candidates evaluated (including baseline DAG).
+        candidates_evaluated: usize,
+        /// Total frontier memo states expanded across all candidate schedule refinements.
+        total_search_states: usize,
+        /// True ONLY when the ENTIRE reachable shared-DAG acyclic choice space of `egraph` was
+        /// exhaustively enumerated (no choice-class, candidate, vertex, alias, or frontier truncation)
+        /// AND EVERY candidate's fixed-DAG schedule search ran unbounded (`max_states_per_candidate == 0`)
+        /// without hitting a state limit or `f64` precision fallback.
+        /// When true, `points[0]` (`best_metrics`) is certified globally optimal over all reachable
+        /// shared acyclic DAG × `1..2`-stream non-preemptive out-of-place schedules under the effective
+        /// hard resource budgets.
+        is_exact: bool,
+        /// Same strict global completeness guarantee as `is_exact`.
+        search_complete: bool,
+        /// True when any search budget (`max_choice_classes`, `max_candidates`,
+        /// `max_states_per_candidate`, `max_frontier_points`, or `max_vertices`) truncated exploration.
+        hit_limit: bool,
+        /// True when no alternative candidate strictly improved over the G32 single-DAG baseline.
+        kept_incumbent: bool,
+        /// True when `best_metrics` strictly beats `g32_baseline_metrics` (`betterMetrics`).
+        improved_over_g32: bool,
+        /// True when `best_metrics` strictly beats raw `baseline_metrics` (`betterMetrics`).
+        improved: bool,
+        /// True when `points[0]` uses a different e-node selection than the input baseline DAG.
+        switched_choice: bool,
+        /// Always true on returned results (fail-closed verification on baseline and every emitted point).
+        witness_validated: bool,
+
+        pub fn deinit(self: *@This(), allocator: Allocator) void {
+            for (self.points) |*pt| pt.deinit(allocator);
+            allocator.free(self.points);
+            self.* = undefined;
+        }
+    };
+}
+
+fn hwMetricsWeaklyDominates(a: hw_sched.HwScheduleMetrics, b: hw_sched.HwScheduleMetrics) bool {
+    return a.makespan <= b.makespan and
+        a.peak_bytes <= b.peak_bytes and
+        a.peak_regs <= b.peak_regs and
+        a.peak_live_values <= b.peak_live_values and
+        a.cost <= b.cost;
+}
+
+fn hwMetricsBetter(a: hw_sched.HwScheduleMetrics, b: hw_sched.HwScheduleMetrics) bool {
+    if (a.makespan != b.makespan) return a.makespan < b.makespan;
+    if (a.cost != b.cost) return a.cost < b.cost;
+    if (a.peak_bytes != b.peak_bytes) return a.peak_bytes < b.peak_bytes;
+    if (a.peak_regs != b.peak_regs) return a.peak_regs < b.peak_regs;
+    return a.peak_live_values < b.peak_live_values;
+}
+
+/// Zero-trust fail-closed verifier proving that `dag` is acyclic and evaluates bottom-up inside
+/// `egraph` so that every `dag.roots[i]` resides in the exact canonical e-class `egraph.find(roots[i])`.
+pub fn verifyDagEGraphEquivalence(
+    comptime Language: type,
+    comptime Analysis: type,
+    allocator: Allocator,
+    egraph: *const egraph_mod.EGraph(Language, Analysis),
+    roots: []const Id,
+    dag: *const lang_mod.DagExpr(Language),
+) (Allocator.Error || error{ EGraphNotClean, InvalidGraph, CycleDetected, SemanticEquivalenceMismatch })!void {
+    _ = try verifyDagEGraphEquivalenceAndMap(Language, Analysis, allocator, egraph, roots, dag, null, null);
+}
+
+fn verifyDagEGraphEquivalenceAndMap(
+    comptime Language: type,
+    comptime Analysis: type,
+    allocator: Allocator,
+    egraph: *const egraph_mod.EGraph(Language, Analysis),
+    roots: []const Id,
+    dag: *const lang_mod.DagExpr(Language),
+    out_node_classes: ?[]Id,
+    out_node_enode_pos: ?[]u32,
+) (Allocator.Error || error{ EGraphNotClean, InvalidGraph, CycleDetected, SemanticEquivalenceMismatch })!void {
+    if (!egraph.clean) return error.EGraphNotClean;
+    const n = dag.nodes.items.len;
+    if (n == 0 or roots.len == 0 or dag.roots.items.len == 0) return error.InvalidGraph;
+    if (dag.roots.items.len != roots.len) return error.SemanticEquivalenceMismatch;
+    if (out_node_classes) |oc| {
+        if (oc.len != n) return error.InvalidGraph;
+    }
+    if (out_node_enode_pos) |op| {
+        if (op.len != n) return error.InvalidGraph;
+    }
+    const id_bound = if (egraph.has_unions) egraph.unionfind.len() else egraph.slab_len;
+    for (roots) |r| {
+        if (!r.isValid() or r.index() >= id_bound or egraph.classSlot(r) == null) return error.InvalidGraph;
+    }
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const indeg = try a.alloc(u32, n);
+    @memset(indeg, 0);
+    const parents = try a.alloc(std.ArrayList(u32), n);
+    for (parents) |*p| p.* = .empty;
+
+    for (dag.nodes.items, 0..) |*nd, u| {
+        const ch = nd.children();
+        for (ch, 0..) |c, ci| {
+            if (!c.isValid() or c.index() >= n) return error.InvalidGraph;
+            if (c.index() == u) return error.CycleDetected;
+            if (std.mem.indexOfScalar(Id, ch[0..ci], c) == null) {
+                indeg[u] += 1;
+                try parents[c.index()].append(a, @intCast(u));
+            }
+        }
+    }
+    for (dag.roots.items) |r| {
+        if (!r.isValid() or r.index() >= n) return error.InvalidGraph;
+    }
+
+    const topo = try a.alloc(u32, n);
+    var head: usize = 0;
+    var tail: usize = 0;
+    for (0..n) |u| {
+        if (indeg[u] == 0) {
+            topo[tail] = @intCast(u);
+            tail += 1;
+        }
+    }
+    while (head < tail) : (head += 1) {
+        const u = topo[head];
+        for (parents[u].items) |p| {
+            indeg[p] -= 1;
+            if (indeg[p] == 0) {
+                topo[tail] = p;
+                tail += 1;
+            }
+        }
+    }
+    if (tail != n) return error.CycleDetected;
+
+    const node_cls = try a.alloc(Id, n);
+    @memset(node_cls, Id.invalid);
+
+    for (topo) |u| {
+        var cloned = try lang_mod.cloneNode(Language, dag.nodes.items[u], allocator);
+        defer lang_mod.deinitNode(Language, &cloned, allocator);
+        for (cloned.childrenMut()) |*c| {
+            c.* = node_cls[c.index()];
+        }
+        const found = egraph.lookupCanonical(cloned) orelse return error.SemanticEquivalenceMismatch;
+        node_cls[u] = found;
+        if (out_node_classes) |oc| oc[u] = found;
+        if (out_node_enode_pos) |op| {
+            const cls = egraph.getClass(found);
+            var matched: u32 = invalid_u32;
+            for (cls.nodes.items, 0..) |en, ni| {
+                if (lang_mod.eqlNode(Language, en, cloned)) {
+                    matched = @intCast(ni);
+                    break;
+                }
+            }
+            if (matched == invalid_u32) return error.SemanticEquivalenceMismatch;
+            op[u] = matched;
+        }
+    }
+
+    for (dag.roots.items, 0..) |dr, ri| {
+        if (node_cls[dr.index()] != egraph.find(roots[ri])) {
+            return error.SemanticEquivalenceMismatch;
+        }
+    }
+}
+
+/// Opt-in bounded multi-choice E-Graph + async hardware-schedule co-selection.
+///
+/// Starting from a caller-selected `baseline` `HybridHwParetoPoint(Language)` and its source
+/// `egraph` + `roots`, strictly verifies baseline acyclicity, schedule validity, and e-graph
+/// root equivalence, computes the G32 single-DAG refined baseline, identifies bounded decision
+/// e-classes (`>= 2` valid acyclic e-nodes), enumerates alternative valid acyclic DAGs via
+/// demand-driven cycle-free search, races each candidate through `extract_schedule.solveFixedDagSchedule`
+/// + `verifyDagScheduleStrictOrdered`, and returns the strictly verified non-dominated Pareto
+/// schedules (guaranteed never worse than the G32 single-DAG baseline).
+///
+/// `is_exact = true` and `search_complete = true` are reported ONLY when the entire reachable
+/// shared-DAG acyclic choice space of `egraph` was exhaustively enumerated without truncation
+/// and every candidate's fixed-DAG schedule search completed unbounded without limit or `f64` fallback.
+pub noinline fn refineHybridHwCoSelect(
+    comptime Language: type,
+    comptime Analysis: type,
+    comptime HwCostFn: type,
+    allocator: Allocator,
+    egraph: *const egraph_mod.EGraph(Language, Analysis),
+    roots: []const Id,
+    baseline: *const HybridHwParetoPoint(Language),
+    cost_fn: *const HwCostFn,
+    config: HybridHwCoSelectConfig,
+) HybridHwCoSelectError!HybridHwCoSelectResult(Language) {
+    if (!egraph.clean) return error.EGraphNotClean;
+    if (config.num_streams == 0 or config.num_streams > 2) return error.InvalidStreams;
+    if (roots.len == 0) return error.InvalidGraph;
+    if (config.max_vertices == 0) return error.GraphTooLarge;
+    if (std.math.isNan(config.makespan_budget) or config.makespan_budget == -std.math.inf(f64)) return error.InvalidCost;
+    if (config.makespan_budget < 0.0) return error.InfeasibleBudget;
+
+    const id_bound = if (egraph.has_unions) egraph.unionfind.len() else egraph.slab_len;
+    for (roots) |r| {
+        if (!r.isValid() or r.index() >= id_bound or egraph.classSlot(r) == null) return error.InvalidGraph;
+    }
+    const base_n = baseline.dag.nodes.items.len;
+    if (base_n == 0 or baseline.dag.roots.items.len == 0) return error.InvalidGraph;
+    if (base_n > config.max_vertices) return error.GraphTooLarge;
+    if (baseline.dag.roots.items.len != roots.len) return error.SemanticEquivalenceMismatch;
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    // 1. Fail-closed verification that `baseline.dag` is acyclic and evaluates to `roots` in `egraph`.
+    const base_node_cls = try aa.alloc(Id, base_n);
+    const base_node_enode_pos = try aa.alloc(u32, base_n);
+    try verifyDagEGraphEquivalenceAndMap(
+        Language,
+        Analysis,
+        allocator,
+        egraph,
+        roots,
+        &baseline.dag,
+        base_node_cls,
+        base_node_enode_pos,
+    );
+
+    // 2. Strictly verify & refine the single-DAG baseline via G32 under the exact same budgets.
+    var g32_base = try refineHybridHwSchedule(Language, HwCostFn, allocator, baseline, cost_fn, .{
+        .num_streams = config.num_streams,
+        .memory_budget = config.memory_budget,
+        .register_budget = config.register_budget,
+        .max_live_values = config.max_live_values,
+        .makespan_budget = config.makespan_budget,
+        .cap_to_incumbent_peaks = config.cap_to_incumbent_peaks,
+        .max_states = config.max_states_per_candidate,
+        .max_vertices = config.max_vertices,
+    });
+    var g32_base_owned = true;
+    errdefer if (g32_base_owned) g32_base.deinit(allocator);
+
+    const baseline_metrics = g32_base.baseline_metrics;
+    const g32_baseline_metrics = g32_base.refined_metrics;
+    const eff_mem = if (config.cap_to_incumbent_peaks) @min(config.memory_budget, baseline_metrics.peak_bytes) else config.memory_budget;
+    const eff_reg = if (config.cap_to_incumbent_peaks) @min(config.register_budget, baseline_metrics.peak_regs) else config.register_budget;
+    const eff_val = if (config.cap_to_incumbent_peaks) @min(config.max_live_values, baseline_metrics.peak_live_values) else config.max_live_values;
+
+    // 3. Multi-root BFS reachability over `egraph` from `roots`.
+    var classes: std.ArrayList(Id) = .empty;
+    var id_to_cls: std.AutoHashMapUnmanaged(Id, u32) = .empty;
+    const root_cls = try aa.alloc(u32, roots.len);
+    for (roots, 0..) |r, ri| {
+        const cr = egraph.find(r);
+        const ci: u32 = if (id_to_cls.get(cr)) |ex| ex else blk: {
+            const ni: u32 = @intCast(classes.items.len);
+            try id_to_cls.put(aa, cr, ni);
+            try classes.append(aa, cr);
+            break :blk ni;
+        };
+        root_cls[ri] = ci;
+    }
+    var bfs_head: usize = 0;
+    while (bfs_head < classes.items.len) : (bfs_head += 1) {
+        const cls = egraph.getClass(classes.items[bfs_head]);
+        for (cls.nodes.items) |*nd| {
+            for (nd.children()) |ch| {
+                const cc = egraph.find(ch);
+                if (!id_to_cls.contains(cc)) {
+                    const ni: u32 = @intCast(classes.items.len);
+                    try id_to_cls.put(aa, cc, ni);
+                    try classes.append(aa, cc);
+                }
+            }
+        }
+    }
+    const num_classes = classes.items.len;
+    if (num_classes == 0) return error.InvalidGraph;
+
+    // 4. Flatten reachable e-nodes and validate hardware models fail-closed.
+    const FlatNode = struct {
+        cls: u32,
+        node_idx_in_cls: u32,
+        children: []const u32, // deduplicated canonical child class indices
+        raw_children: []const u32, // exact child class indices matching node arity
+        dur: f64,
+        out_b: u64,
+        scr_b: u64,
+        stream_mask: u8,
+        usable: bool,
+        acyclic_feasible: bool,
+    };
+
+    const cls_start = try aa.alloc(u32, num_classes);
+    const cls_end = try aa.alloc(u32, num_classes);
+    var flat_nodes: std.ArrayList(FlatNode) = .empty;
+    var skipped_alias_enode = false;
+
+    for (0..num_classes) |ci| {
+        cls_start[ci] = @intCast(flat_nodes.items.len);
+        const cls = egraph.getClass(classes.items[ci]);
+        for (cls.nodes.items, 0..) |*nd, ni| {
+            const raw_ch = try aa.alloc(u32, nd.children().len);
+            var uniq_ch: std.ArrayList(u32) = .empty;
+            var is_self_loop = false;
+            for (nd.children(), 0..) |ch, chi| {
+                const v = id_to_cls.get(egraph.find(ch)).?;
+                raw_ch[chi] = v;
+                if (v == ci) is_self_loop = true;
+                if (std.mem.indexOfScalar(u32, uniq_ch.items, v) == null) {
+                    try uniq_ch.append(aa, v);
+                }
+            }
+
+            var usable = !is_self_loop;
+            var dur: f64 = 0.0;
+            var out_b: u64 = 0;
+            var scr_b: u64 = 0;
+            var mask: u8 = 0;
+            const hw_res = hw_sched.readStrictNodeHwModel(HwCostFn, cost_fn, nd, config.num_streams);
+            if (hw_res) |m| {
+                dur = m.duration;
+                out_b = m.out_bytes;
+                scr_b = m.scr_bytes;
+                mask = m.stream_mask;
+            } else |err| switch (err) {
+                error.UnsupportedAlias => {
+                    usable = false;
+                    skipped_alias_enode = true;
+                },
+                error.StreamMaskViolation => {
+                    // Provably infeasible on `config.num_streams` lanes; excluding preserves exactness.
+                    usable = false;
+                },
+                else => return err,
+            }
+
+            try flat_nodes.append(aa, .{
+                .cls = @intCast(ci),
+                .node_idx_in_cls = @intCast(ni),
+                .children = uniq_ch.items,
+                .raw_children = raw_ch,
+                .dur = dur,
+                .out_b = out_b,
+                .scr_b = scr_b,
+                .stream_mask = mask,
+                .usable = usable,
+                .acyclic_feasible = false,
+            });
+        }
+        cls_end[ci] = @intCast(flat_nodes.items.len);
+    }
+
+    // 5. Map baseline DAG choices onto reachable classes and measure baseline node durations/timing.
+    const base_choice = try aa.alloc(u32, num_classes);
+    @memset(base_choice, invalid_u32);
+    const base_weight = try aa.alloc(f64, num_classes);
+    @memset(base_weight, 0.0);
+    var baseline_is_canonical = true;
+
+    const base_node_dur = try aa.alloc(f64, base_n);
+    @memset(base_node_dur, 0.0);
+    for (g32_base.point.schedule) |op| {
+        base_node_dur[op.node_idx] = op.end_time - op.start_time;
+    }
+
+    for (0..base_n) |u| {
+        const ci_opt = id_to_cls.get(base_node_cls[u]);
+        if (ci_opt == null) {
+            baseline_is_canonical = false;
+            continue;
+        }
+        const ci = ci_opt.?;
+        const flat_ei = cls_start[ci] + base_node_enode_pos[u];
+        if (base_choice[ci] != invalid_u32) {
+            baseline_is_canonical = false;
+        } else {
+            base_choice[ci] = flat_ei;
+            base_weight[ci] = base_node_dur[u];
+        }
+    }
+
+    // 6. Exact bottom-up acyclic feasibility and minimum-height default choice per e-class.
+    const acyclic_ok = try aa.alloc(bool, num_classes);
+    @memset(acyclic_ok, false);
+    const cls_height = try aa.alloc(u32, num_classes);
+    @memset(cls_height, std.math.maxInt(u32));
+    const cls_min_cost = try aa.alloc(f64, num_classes);
+    @memset(cls_min_cost, std.math.inf(f64));
+    const default_enode = try aa.alloc(u32, num_classes);
+    @memset(default_enode, invalid_u32);
+
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (0..num_classes) |ci| {
+            for (cls_start[ci]..cls_end[ci]) |ei| {
+                const fn_nd = &flat_nodes.items[ei];
+                if (!fn_nd.usable) continue;
+                var all_ok = true;
+                var max_ch_h: u32 = 0;
+                var sum_ch_c: f64 = fn_nd.dur;
+                for (fn_nd.children) |v| {
+                    if (!acyclic_ok[v]) {
+                        all_ok = false;
+                        break;
+                    }
+                    if (cls_height[v] > max_ch_h) max_ch_h = cls_height[v];
+                    sum_ch_c += cls_min_cost[v];
+                }
+                if (!all_ok) continue;
+                fn_nd.acyclic_feasible = true;
+                const cand_h: u32 = if (fn_nd.children.len == 0) 0 else max_ch_h + 1;
+                const better = !acyclic_ok[ci] or
+                    cand_h < cls_height[ci] or
+                    (cand_h == cls_height[ci] and sum_ch_c < cls_min_cost[ci]);
+                if (better) {
+                    acyclic_ok[ci] = true;
+                    cls_height[ci] = cand_h;
+                    cls_min_cost[ci] = sum_ch_c;
+                    default_enode[ci] = @intCast(ei);
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    // 7. Collect valid acyclic options per class and select bounded active decision e-classes.
+    const opts = try aa.alloc([]u32, num_classes);
+    const is_active_choice = try aa.alloc(bool, num_classes);
+    @memset(is_active_choice, false);
+
+    const DecisionMeta = struct {
+        cls: u32,
+        in_base: bool,
+        diverse: bool,
+        impact: f64,
+    };
+    var decisions: std.ArrayList(DecisionMeta) = .empty;
+
+    for (0..num_classes) |ci| {
+        var list: std.ArrayList(u32) = .empty;
+        var mask_union: u8 = 0;
+        var first_mask: ?u8 = null;
+        var mask_diff = false;
+        var first_arity: ?usize = null;
+        var arity_diff = false;
+        var min_d = std.math.inf(f64);
+        var max_d: f64 = 0.0;
+        var min_m: u128 = std.math.maxInt(u128);
+        var max_m: u128 = 0;
+
+        for (cls_start[ci]..cls_end[ci]) |ei| {
+            const fn_nd = flat_nodes.items[ei];
+            if (!fn_nd.usable or !fn_nd.acyclic_feasible) continue;
+            try list.append(aa, @intCast(ei));
+            mask_union |= fn_nd.stream_mask;
+            if (first_mask) |fm| {
+                if (fm != fn_nd.stream_mask) mask_diff = true;
+            } else first_mask = fn_nd.stream_mask;
+            if (first_arity) |fa| {
+                if (fa != fn_nd.children.len) arity_diff = true;
+            } else first_arity = fn_nd.children.len;
+            min_d = @min(min_d, fn_nd.dur);
+            max_d = @max(max_d, fn_nd.dur);
+            const tot_m = @as(u128, fn_nd.out_b) + fn_nd.scr_b;
+            min_m = @min(min_m, tot_m);
+            max_m = @max(max_m, tot_m);
+        }
+
+        // Order class options deterministically: baseline choice first, then stream/arity diversity, then duration/footprint.
+        if (list.items.len >= 2) {
+            const base_ei = base_choice[ci];
+            const base_mask: u8 = if (base_ei != invalid_u32) flat_nodes.items[base_ei].stream_mask else 0;
+            const base_arity: usize = if (base_ei != invalid_u32) flat_nodes.items[base_ei].children.len else 0;
+            const OptSort = struct {
+                nodes: []const FlatNode,
+                b_ei: u32,
+                b_mask: u8,
+                b_arity: usize,
+                fn lt(ctx: @This(), x: u32, y: u32) bool {
+                    const xb = (x == ctx.b_ei);
+                    const yb = (y == ctx.b_ei);
+                    if (xb != yb) return xb;
+                    const nx = ctx.nodes[x];
+                    const ny = ctx.nodes[y];
+                    if (ctx.b_ei != invalid_u32) {
+                        const x_mdiv = nx.stream_mask != ctx.b_mask;
+                        const y_mdiv = ny.stream_mask != ctx.b_mask;
+                        if (x_mdiv != y_mdiv) return x_mdiv;
+                        const x_adiv = nx.children.len != ctx.b_arity;
+                        const y_adiv = ny.children.len != ctx.b_arity;
+                        if (x_adiv != y_adiv) return x_adiv;
+                    }
+                    if (nx.dur != ny.dur) return nx.dur < ny.dur;
+                    const mx = @as(u128, nx.out_b) + nx.scr_b;
+                    const my = @as(u128, ny.out_b) + ny.scr_b;
+                    if (mx != my) return mx < my;
+                    return x < y;
+                }
+            };
+            std.mem.sort(u32, list.items, OptSort{ .nodes = flat_nodes.items, .b_ei = base_ei, .b_mask = base_mask, .b_arity = base_arity }, OptSort.lt);
+
+            try decisions.append(aa, .{
+                .cls = @intCast(ci),
+                .in_base = base_ei != invalid_u32,
+                .diverse = mask_diff or arity_diff,
+                .impact = base_weight[ci] + (max_d - min_d) + (if (max_m > min_m) @as(f64, 1.0) else @as(f64, 0.0)),
+            });
+        }
+        opts[ci] = list.items;
+    }
+
+    const total_choice_classes = decisions.items.len;
+    std.mem.sort(DecisionMeta, decisions.items, {}, struct {
+        fn lt(_: void, x: DecisionMeta, y: DecisionMeta) bool {
+            if (x.in_base != y.in_base) return x.in_base;
+            if (x.diverse != y.diverse) return x.diverse;
+            if (x.impact != y.impact) return x.impact > y.impact;
+            return x.cls < y.cls;
+        }
+    }.lt);
+
+    const choice_classes_truncated = (config.max_choice_classes != 0) and (total_choice_classes > config.max_choice_classes);
+    const active_choice_classes: usize = if (choice_classes_truncated) config.max_choice_classes else total_choice_classes;
+    for (decisions.items[0..active_choice_classes]) |dm| {
+        is_active_choice[dm.cls] = true;
+    }
+
+    // 8. Seed verified Pareto frontier with `g32_base` (transfers ownership of `g32_base.point`).
+    var frontier: std.ArrayList(HybridHwCoSelectPoint(Language)) = .empty;
+    errdefer {
+        for (frontier.items) |*pt| pt.deinit(allocator);
+        frontier.deinit(allocator);
+    }
+    try frontier.ensureTotalCapacity(allocator, 4);
+    frontier.appendAssumeCapacity(.{
+        .point = g32_base.point,
+        .metrics = g32_base.refined_metrics,
+        .semantic_digest = g32_base.semantic_digest,
+        .switched_choice = false,
+        .fixed_dag_exact = g32_base.fixed_dag_exact,
+        .witness_validated = true,
+    });
+    // Ownership moved into `frontier[0]`; prevent double-free by `errdefer g32_base.deinit`.
+    g32_base_owned = false;
+
+    const SigCtx = struct {
+        pub fn hash(_: @This(), k: []const u64) u64 {
+            return std.hash.Wyhash.hash(0x6733_c05e_1ec7_0001, std.mem.sliceAsBytes(k));
+        }
+        pub fn eql(_: @This(), a: []const u64, b: []const u64) bool {
+            return std.mem.eql(u64, a, b);
+        }
+    };
+
+    const CoRunner = struct {
+        allocator: Allocator,
+        aa: Allocator,
+        egraph: *const egraph_mod.EGraph(Language, Analysis),
+        roots: []const Id,
+        root_cls: []const u32,
+        classes: []const Id,
+        flat_nodes: []const FlatNode,
+        opts: []const []u32,
+        is_active_choice: []const bool,
+        base_choice: []const u32,
+        default_enode: []const u32,
+        base_n: usize,
+        baseline_is_canonical: bool,
+        cost_fn: *const HwCostFn,
+        config: HybridHwCoSelectConfig,
+        solve_cfg: hw_sched.HwDagRefineConfig,
+
+        // Mutable search state
+        chosen: []u32,
+        demanded: []bool,
+        demand: std.ArrayList(u32),
+        visit_mark: []u32,
+        visit_epoch: u32 = 0,
+        cyc_stack: std.ArrayList(u32),
+        sig_scratch: std.ArrayList(u64),
+        seen_sigs: std.HashMapUnmanaged([]const u64, void, SigCtx, 80) = .empty,
+        use_dedup: bool,
+
+        // Owned Pareto frontier & stats
+        frontier: *std.ArrayList(HybridHwCoSelectPoint(Language)),
+        candidates_evaluated: usize = 1, // baseline DAG already evaluated via `g32_base`
+        total_search_states: usize,
+        all_candidates_exact: bool,
+        any_hit_limit: bool,
+        candidates_truncated: bool = false,
+        skipped_too_large: bool = false,
+        frontier_truncated: bool = false,
+
+        fn lockedChoice(self: *const @This(), ci: u32) u32 {
+            const b = self.base_choice[ci];
+            if (b != invalid_u32 and self.flat_nodes[b].usable and self.flat_nodes[b].acyclic_feasible) return b;
+            return self.default_enode[ci];
+        }
+
+        fn createsCycle(self: *@This(), c: u32, ei: u32) bool {
+            const ch = self.flat_nodes[ei].children;
+            if (ch.len == 0) return false;
+            self.visit_epoch +%= 1;
+            if (self.visit_epoch == 0) {
+                @memset(self.visit_mark, 0);
+                self.visit_epoch = 1;
+            }
+            const epoch = self.visit_epoch;
+            self.cyc_stack.clearRetainingCapacity();
+            for (ch) |v| {
+                if (v == c) return true;
+                if (self.chosen[v] != invalid_u32 and self.visit_mark[v] != epoch) {
+                    self.visit_mark[v] = epoch;
+                    self.cyc_stack.appendAssumeCapacity(v);
+                }
+            }
+            while (self.cyc_stack.items.len > 0) {
+                const w = self.cyc_stack.pop().?;
+                const w_ch = self.flat_nodes[self.chosen[w]].children;
+                for (w_ch) |nxt| {
+                    if (nxt == c) return true;
+                    if (self.chosen[nxt] != invalid_u32 and self.visit_mark[nxt] != epoch) {
+                        self.visit_mark[nxt] = epoch;
+                        self.cyc_stack.appendAssumeCapacity(nxt);
+                    }
+                }
+            }
+            return false;
+        }
+
+        fn evaluateCurrentChoice(self: *@This()) HybridHwCoSelectError!void {
+            const active_cls = self.demand.items;
+            const k = active_cls.len;
+
+            // Skip if identical to already-evaluated canonical baseline DAG.
+            if (self.baseline_is_canonical and k == self.base_n) {
+                var same = true;
+                for (active_cls) |ci| {
+                    if (self.chosen[ci] != self.base_choice[ci]) {
+                        same = false;
+                        break;
+                    }
+                }
+                if (same) return;
+            }
+
+            // Dedup across Wave 1 + Wave 2 in bounded mode.
+            if (self.use_dedup) {
+                self.sig_scratch.clearRetainingCapacity();
+                for (active_cls) |ci| {
+                    self.sig_scratch.appendAssumeCapacity((@as(u64, ci) << 32) | @as(u64, self.chosen[ci]));
+                }
+                std.mem.sort(u64, self.sig_scratch.items, {}, std.sort.asc(u64));
+                if (self.seen_sigs.contains(self.sig_scratch.items)) return;
+            }
+
+            if (self.config.max_candidates != 0 and self.candidates_evaluated >= self.config.max_candidates) {
+                self.candidates_truncated = true;
+                return;
+            }
+            if (k > self.config.max_vertices) {
+                self.skipped_too_large = true;
+                return;
+            }
+
+            if (self.use_dedup) {
+                const owned_sig = try self.aa.dupe(u64, self.sig_scratch.items);
+                try self.seen_sigs.put(self.aa, owned_sig, {});
+            }
+
+            self.candidates_evaluated += 1;
+
+            // Build candidate `DagExpr(Language)` in topological order (children before parents)
+            // using a per-candidate arena so scratch memory stays O(V) regardless of candidate count.
+            var cand_arena = std.heap.ArenaAllocator.init(self.allocator);
+            defer cand_arena.deinit();
+            const ca = cand_arena.allocator();
+
+            const num_c = self.classes.len;
+            const cls_to_local = try ca.alloc(u32, num_c);
+            @memset(cls_to_local, invalid_u32);
+            for (active_cls, 0..) |ci, li| cls_to_local[ci] = @intCast(li);
+
+            const indeg = try ca.alloc(u32, k);
+            @memset(indeg, 0);
+            const loc_parents = try ca.alloc(std.ArrayList(u32), k);
+            for (loc_parents) |*p| p.* = .empty;
+
+            for (active_cls, 0..) |ci, li| {
+                const fn_nd = self.flat_nodes[self.chosen[ci]];
+                for (fn_nd.children) |v| {
+                    const lv = cls_to_local[v];
+                    indeg[li] += 1;
+                    try loc_parents[lv].append(ca, @intCast(li));
+                }
+            }
+
+            const topo_loc = try ca.alloc(u32, k);
+            var head: usize = 0;
+            var tail: usize = 0;
+            for (0..k) |li| {
+                if (indeg[li] == 0) {
+                    topo_loc[tail] = @intCast(li);
+                    tail += 1;
+                }
+            }
+            while (head < tail) : (head += 1) {
+                const u = topo_loc[head];
+                for (loc_parents[u].items) |p| {
+                    indeg[p] -= 1;
+                    if (indeg[p] == 0) {
+                        topo_loc[tail] = p;
+                        tail += 1;
+                    }
+                }
+            }
+            if (tail != k) return error.CycleDetected;
+
+            const cls_to_dag = try ca.alloc(u32, num_c);
+            @memset(cls_to_dag, invalid_u32);
+
+            var cand_dag = lang_mod.DagExpr(Language){};
+            var cand_dag_owned = true;
+            errdefer if (cand_dag_owned) cand_dag.deinit(self.allocator);
+            try cand_dag.nodes.ensureTotalCapacity(self.allocator, k);
+            try cand_dag.roots.ensureTotalCapacity(self.allocator, self.root_cls.len);
+
+            for (topo_loc, 0..) |li, dag_u| {
+                const ci = active_cls[li];
+                const fn_nd = self.flat_nodes[self.chosen[ci]];
+                const orig_nd = self.egraph.getClass(self.classes[ci]).nodes.items[fn_nd.node_idx_in_cls];
+                var cloned = try lang_mod.cloneNode(Language, orig_nd, self.allocator);
+                errdefer lang_mod.deinitNode(Language, &cloned, self.allocator);
+                for (cloned.childrenMut(), 0..) |*ch_slot, chi| {
+                    const child_dag_u = cls_to_dag[fn_nd.raw_children[chi]];
+                    ch_slot.* = Id.fromIndex(child_dag_u);
+                }
+                cand_dag.nodes.appendAssumeCapacity(cloned);
+                cls_to_dag[ci] = @intCast(dag_u);
+            }
+            for (self.root_cls) |rc| {
+                cand_dag.roots.appendAssumeCapacity(Id.fromIndex(cls_to_dag[rc]));
+            }
+
+            // Fail-closed zero-trust e-graph root-equivalence check on candidate DAG.
+            try verifyDagEGraphEquivalence(Language, Analysis, self.allocator, self.egraph, self.roots, &cand_dag);
+
+            // Solve async hardware schedule for this candidate DAG under the effective hard budgets.
+            var sol = try hw_sched.solveFixedDagSchedule(
+                Language,
+                HwCostFn,
+                self.allocator,
+                &cand_dag,
+                self.cost_fn,
+                self.solve_cfg,
+                self.config.makespan_budget,
+            );
+            defer sol.deinit(self.allocator);
+
+            self.total_search_states += sol.search_states;
+            if (sol.hit_limit) self.any_hit_limit = true;
+            if (!sol.is_exact) self.all_candidates_exact = false;
+
+            if (!sol.found) {
+                cand_dag_owned = false;
+                cand_dag.deinit(self.allocator);
+                return;
+            }
+
+            // Fast-path Pareto dominance check against existing frontier (exact ties keep incumbent/earlier point).
+            for (self.frontier.items) |*ex| {
+                if (hwMetricsWeaklyDominates(ex.metrics, sol.metrics)) {
+                    cand_dag_owned = false;
+                    cand_dag.deinit(self.allocator);
+                    return;
+                }
+            }
+
+            // Emit owned `HybridHwOp` schedule in verified canonical causal order and re-verify fail-closed.
+            const out_sched = try self.allocator.alloc(HybridHwOp, k);
+            var out_sched_owned = true;
+            errdefer if (out_sched_owned) self.allocator.free(out_sched);
+            for (sol.order, 0..) |u, pos| {
+                out_sched[pos] = .{
+                    .node_idx = u,
+                    .stream = sol.streams[u],
+                    .start_time = sol.starts[u],
+                    .end_time = sol.finishes[u],
+                };
+            }
+
+            const strict_vm = try hw_sched.verifyDagScheduleStrictOrdered(
+                Language,
+                HwCostFn,
+                self.allocator,
+                self.cost_fn,
+                &cand_dag,
+                sol.starts,
+                sol.finishes,
+                sol.streams,
+                sol.order,
+                self.config.num_streams,
+            );
+            if (strict_vm.semantic_digest != sol.semantic_digest or
+                strict_vm.metrics.makespan != sol.metrics.makespan or
+                strict_vm.metrics.peak_bytes != sol.metrics.peak_bytes or
+                strict_vm.metrics.peak_regs != sol.metrics.peak_regs or
+                strict_vm.metrics.peak_live_values != sol.metrics.peak_live_values)
+            {
+                return error.InvalidSchedule;
+            }
+
+            // Reserve capacity BEFORE mutating `frontier` so OOM never drops existing verified points!
+            try self.frontier.ensureUnusedCapacity(self.allocator, 1);
+
+            var keep: usize = 0;
+            for (self.frontier.items) |*ex| {
+                if (hwMetricsWeaklyDominates(strict_vm.metrics, ex.metrics)) {
+                    ex.deinit(self.allocator);
+                } else {
+                    self.frontier.items[keep] = ex.*;
+                    keep += 1;
+                }
+            }
+            self.frontier.items.len = keep;
+
+            cand_dag_owned = false;
+            out_sched_owned = false;
+            self.frontier.appendAssumeCapacity(.{
+                .point = .{
+                    .dag = cand_dag,
+                    .schedule = out_sched,
+                    .cost = strict_vm.metrics.cost,
+                    .peak_bytes = strict_vm.metrics.peak_bytes,
+                    .makespan = strict_vm.metrics.makespan,
+                },
+                .metrics = strict_vm.metrics,
+                .semantic_digest = strict_vm.semantic_digest,
+                .switched_choice = true,
+                .fixed_dag_exact = sol.is_exact,
+                .witness_validated = true,
+            });
+            // Ownership of `cand_dag` and `out_sched` transferred to `self.frontier`.
+
+            if (self.config.max_frontier_points != 0 and self.frontier.items.len > self.config.max_frontier_points) {
+                self.frontier_truncated = true;
+                std.mem.sort(HybridHwCoSelectPoint(Language), self.frontier.items, {}, struct {
+                    fn lt(_: void, x: HybridHwCoSelectPoint(Language), y: HybridHwCoSelectPoint(Language)) bool {
+                        return hwMetricsBetter(x.metrics, y.metrics);
+                    }
+                }.lt);
+                for (self.frontier.items[self.config.max_frontier_points..]) |*dropped| {
+                    dropped.deinit(self.allocator);
+                }
+                self.frontier.items.len = self.config.max_frontier_points;
+            }
+        }
+
+        fn runSingleFlip(self: *@This(), flip_cls: u32, flip_ei: u32) HybridHwCoSelectError!void {
+            @memset(self.chosen, invalid_u32);
+            @memset(self.demanded, false);
+            self.demand.clearRetainingCapacity();
+            for (self.root_cls) |rc| {
+                if (!self.demanded[rc]) {
+                    self.demanded[rc] = true;
+                    self.demand.appendAssumeCapacity(rc);
+                }
+            }
+            var q: usize = 0;
+            while (q < self.demand.items.len) : (q += 1) {
+                const c = self.demand.items[q];
+                var ei = if (c == flip_cls) flip_ei else self.lockedChoice(c);
+                if (ei == invalid_u32) return;
+                if (self.createsCycle(c, ei)) {
+                    if (c != flip_cls) {
+                        const def_ei = self.default_enode[c];
+                        if (def_ei != invalid_u32 and def_ei != ei and !self.createsCycle(c, def_ei)) {
+                            ei = def_ei;
+                        } else return;
+                    } else return;
+                }
+                self.chosen[c] = ei;
+                for (self.flat_nodes[ei].children) |v| {
+                    if (!self.demanded[v]) {
+                        self.demanded[v] = true;
+                        self.demand.appendAssumeCapacity(v);
+                    }
+                }
+            }
+            try self.evaluateCurrentChoice();
+        }
+
+        fn dfs(self: *@This(), q_pos: usize) HybridHwCoSelectError!void {
+            if (self.candidates_truncated) return;
+            if (q_pos == self.demand.items.len) {
+                return self.evaluateCurrentChoice();
+            }
+            const c = self.demand.items[q_pos];
+            if (self.is_active_choice[c]) {
+                for (self.opts[c]) |ei| {
+                    if (self.candidates_truncated) break;
+                    if (self.createsCycle(c, ei)) continue;
+                    self.chosen[c] = ei;
+                    const prev_len = self.demand.items.len;
+                    for (self.flat_nodes[ei].children) |v| {
+                        if (!self.demanded[v]) {
+                            self.demanded[v] = true;
+                            self.demand.appendAssumeCapacity(v);
+                        }
+                    }
+                    try self.dfs(q_pos + 1);
+                    while (self.demand.items.len > prev_len) {
+                        const popped = self.demand.pop().?;
+                        self.demanded[popped] = false;
+                    }
+                    self.chosen[c] = invalid_u32;
+                }
+            } else {
+                const ei = self.lockedChoice(c);
+                if (ei == invalid_u32) return;
+                if (self.createsCycle(c, ei)) return;
+                self.chosen[c] = ei;
+                const prev_len = self.demand.items.len;
+                for (self.flat_nodes[ei].children) |v| {
+                    if (!self.demanded[v]) {
+                        self.demanded[v] = true;
+                        self.demand.appendAssumeCapacity(v);
+                    }
+                }
+                try self.dfs(q_pos + 1);
+                while (self.demand.items.len > prev_len) {
+                    const popped = self.demand.pop().?;
+                    self.demanded[popped] = false;
+                }
+                self.chosen[c] = invalid_u32;
+            }
+        }
+    };
+
+    const chosen = try aa.alloc(u32, num_classes);
+    @memset(chosen, invalid_u32);
+    const demanded = try aa.alloc(bool, num_classes);
+    @memset(demanded, false);
+    const visit_mark = try aa.alloc(u32, num_classes);
+    @memset(visit_mark, 0);
+
+    var demand_list: std.ArrayList(u32) = .empty;
+    try demand_list.ensureTotalCapacity(aa, num_classes);
+    var cyc_stack: std.ArrayList(u32) = .empty;
+    try cyc_stack.ensureTotalCapacity(aa, num_classes);
+    var sig_scratch: std.ArrayList(u64) = .empty;
+    try sig_scratch.ensureTotalCapacity(aa, num_classes);
+
+    var runner = CoRunner{
+        .allocator = allocator,
+        .aa = aa,
+        .egraph = egraph,
+        .roots = roots,
+        .root_cls = root_cls,
+        .classes = classes.items,
+        .flat_nodes = flat_nodes.items,
+        .opts = opts,
+        .is_active_choice = is_active_choice,
+        .base_choice = base_choice,
+        .default_enode = default_enode,
+        .base_n = base_n,
+        .baseline_is_canonical = baseline_is_canonical,
+        .cost_fn = cost_fn,
+        .config = config,
+        .solve_cfg = .{
+            .num_streams = config.num_streams,
+            .memory_budget = eff_mem,
+            .register_budget = eff_reg,
+            .max_live_values = eff_val,
+            .makespan_budget = config.makespan_budget,
+            .cap_to_incumbent_peaks = false,
+            .max_states = config.max_states_per_candidate,
+            .max_vertices = config.max_vertices,
+        },
+        .chosen = chosen,
+        .demanded = demanded,
+        .demand = demand_list,
+        .visit_mark = visit_mark,
+        .cyc_stack = cyc_stack,
+        .sig_scratch = sig_scratch,
+        .use_dedup = (config.max_candidates != 0),
+        .frontier = &frontier,
+        .total_search_states = g32_base.search_states,
+        .all_candidates_exact = g32_base.fixed_dag_exact,
+        .any_hit_limit = g32_base.hit_limit,
+    };
+
+    // Wave 1 (bounded mode): evaluate single-class alternatives in priority order first so large
+    // graphs test every high-impact local fusion/split choice before deep multi-class combinations.
+    if (config.max_candidates != 0) {
+        for (decisions.items[0..active_choice_classes]) |dm| {
+            if (runner.candidates_truncated) break;
+            if (!dm.in_base) continue;
+            const b_ei = base_choice[dm.cls];
+            for (opts[dm.cls]) |alt_ei| {
+                if (runner.candidates_truncated) break;
+                if (alt_ei == b_ei) continue;
+                try runner.runSingleFlip(dm.cls, alt_ei);
+            }
+        }
+    }
+
+    // Wave 2: systematic demand-driven cycle-free DFS over all active choice combinations.
+    if (!runner.candidates_truncated) {
+        @memset(runner.chosen, invalid_u32);
+        @memset(runner.demanded, false);
+        runner.demand.clearRetainingCapacity();
+        for (root_cls) |rc| {
+            if (!runner.demanded[rc]) {
+                runner.demanded[rc] = true;
+                runner.demand.appendAssumeCapacity(rc);
+            }
+        }
+        try runner.dfs(0);
+    }
+
+    // Sort verified Pareto frontier ascending by `(makespan, cost, peak_bytes, peak_regs, peak_live_values)`.
+    std.mem.sort(HybridHwCoSelectPoint(Language), frontier.items, {}, struct {
+        fn lt(_: void, x: HybridHwCoSelectPoint(Language), y: HybridHwCoSelectPoint(Language)) bool {
+            return hwMetricsBetter(x.metrics, y.metrics);
+        }
+    }.lt);
+
+    const best_metrics = frontier.items[0].metrics;
+    const improved_over_g32 = hwMetricsBetter(best_metrics, g32_baseline_metrics);
+    const improved_over_raw = hwMetricsBetter(best_metrics, baseline_metrics);
+    const switched_choice = frontier.items[0].switched_choice;
+
+    const hit_limit = runner.any_hit_limit or
+        choice_classes_truncated or
+        runner.candidates_truncated or
+        runner.skipped_too_large or
+        runner.frontier_truncated;
+    const peaks_capped_below_budget = config.cap_to_incumbent_peaks and
+        (eff_mem < config.memory_budget or eff_reg < config.register_budget or eff_val < config.max_live_values);
+    const exact_global = (config.max_states_per_candidate == 0) and
+        !hit_limit and
+        !skipped_alias_enode and
+        !peaks_capped_below_budget and
+        runner.all_candidates_exact and
+        config.num_streams <= 2;
+
+    const owned_points = try frontier.toOwnedSlice(allocator);
+
+    return .{
+        .points = owned_points,
+        .baseline_metrics = baseline_metrics,
+        .g32_baseline_metrics = g32_baseline_metrics,
+        .best_metrics = best_metrics,
+        .reachable_classes = num_classes,
+        .total_choice_classes = total_choice_classes,
+        .active_choice_classes = active_choice_classes,
+        .candidates_evaluated = runner.candidates_evaluated,
+        .total_search_states = runner.total_search_states,
+        .is_exact = exact_global,
+        .search_complete = exact_global,
+        .hit_limit = hit_limit,
+        .kept_incumbent = !improved_over_g32,
+        .improved_over_g32 = improved_over_g32,
+        .improved = improved_over_raw,
+        .switched_choice = switched_choice,
+        .witness_validated = true,
+    };
+}
