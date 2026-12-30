@@ -1,14 +1,12 @@
 //! G19 (v1.3.0) Benchmarks:
 //! - G19a: Low-RSS CompactMatchBuf Multi-Core Saturation (104k & 588k nodes, 1T/4T/8T vs Rust egg)
 //! - G19b: Algebraic Semilattice Compiler Dataflow Fixpoints & DRed Retraction (bit_or, min, interval_join vs Rust egglog)
-//! - G19c: Zero-Dependency C99 Relational FreeJoin ABI (70k-row skewed 5-way join via libegraph symbols)
 const std = @import("std");
 const eg = @import("egraph");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Id = eg.Id;
 const rel = eg.relational;
-const c = eg.c_abi;
 
 fn elapsedNs(start: Io.Timestamp, end: Io.Timestamp) u64 {
     return @intCast(start.durationTo(end).nanoseconds);
@@ -245,60 +243,9 @@ fn latticeBench(allocator: Allocator, io: Io, out: *Io.Writer) !void {
     }
 }
 
-// ============================================================================
-// G19c: Zero-Dependency C99 Relational FreeJoin ABI Benchmark (70k rows -> 64)
-// ============================================================================
-
-fn cabiRelBench(allocator: Allocator, io: Io, out: *Io.Writer) !void {
-    const runs: usize = 5;
-    const db = try c.createRelDb(allocator);
-    defer c.destroyRelDb(db);
-    const t_tensor = try c.relAddTableWithAllocator(db, "Tensor", 2, 2, 0, c.EGRAPH_REL_MERGE_OVERWRITE, null, null);
-    const t_layout = try c.relAddTableWithAllocator(db, "Layout", 2, 2, 0, c.EGRAPH_REL_MERGE_OVERWRITE, null, null);
-    const t_dim = try c.relAddTableWithAllocator(db, "Dim", 2, 2, 0, c.EGRAPH_REL_MERGE_OVERWRITE, null, null);
-    const t_func = try c.relAddTableWithAllocator(db, "FuncTarget", 2, 1, 0, c.EGRAPH_REL_MERGE_OVERWRITE, null, null);
-    const t_hot = try c.relAddTableWithAllocator(db, "HotKernel", 2, 2, 0, c.EGRAPH_REL_MERGE_OVERWRITE, null, null);
-    for (0..20_000) |i| {
-        const u: u32 = @intCast(i);
-        _ = try db.db.insert(@enumFromInt(t_tensor), &.{ u, (u * 3) % 5000 });
-        _ = try db.db.insert(@enumFromInt(t_layout), &.{ u % 5000, (u * 7) % 2500 });
-    }
-    for (0..10_000) |i| {
-        const u: u32 = @intCast(i);
-        _ = try db.db.insert(@enumFromInt(t_dim), &.{ u % 2500, u });
-        _ = try db.db.insert(@enumFromInt(t_func), &.{ u + 100, u });
-        _ = try db.db.insert(@enumFromInt(t_hot), &.{ if (i < 8) 999 else @as(u32, @intCast(1 + (i % 500))), u + 100 });
-    }
-    const qt0 = [_]c.EGraphRelTerm{ .{ .var_idx = 4 }, .{ .var_idx = 3 } };
-    const qt1 = [_]c.EGraphRelTerm{ .{ .var_idx = 3 }, .{ .var_idx = 2 } };
-    const qt2 = [_]c.EGraphRelTerm{ .{ .var_idx = 2 }, .{ .var_idx = 1 } };
-    const qt3 = [_]c.EGraphRelTerm{ .{ .var_idx = 0 }, .{ .var_idx = 1 } };
-    const qt4 = [_]c.EGraphRelTerm{ .{ .is_const = 1, .const_val = 999 }, .{ .var_idx = 0 } };
-    const atoms = [_]c.EGraphRelAtom{
-        .{ .table_id = t_tensor, .num_terms = 2, .terms = &qt0 },
-        .{ .table_id = t_layout, .num_terms = 2, .terms = &qt1 },
-        .{ .table_id = t_dim, .num_terms = 2, .terms = &qt2 },
-        .{ .table_id = t_func, .num_terms = 2, .terms = &qt3 },
-        .{ .table_id = t_hot, .num_terms = 2, .terms = &qt4 },
-    };
-    var total_ns: u64 = 0;
-    var cnt: usize = 0;
-    for (0..runs) |_| {
-        const t0 = Io.Clock.awake.now(io);
-        cnt = try c.relQueryFreeJoinWithAllocator(db, &atoms, &.{}, &.{}, null, null);
-        total_ns += elapsedNs(t0, Io.Clock.awake.now(io));
-        if (cnt != 64) return error.G19CabiRegression;
-    }
-    try out.print("G19c.C99 egraph_rel_query_free_join (5-way 70k):   {d:6.3} ms  (matches={})\n", .{
-        avgDiv(total_ns, runs, 1e6),
-        cnt,
-    });
-}
-
 pub fn run(allocator: Allocator, io: Io, out: *Io.Writer) !void {
-    try out.print("\n--- G19 (v1.3.0) Low-RSS Compact Saturation, Algebraic Semilattice DRed & C99 FreeJoin ABI ---\n", .{});
+    try out.print("\n--- G19 (v1.3.0) Low-RSS Compact Saturation & Algebraic Semilattice DRed ---\n", .{});
     try latticeBench(allocator, io, out);
-    try cabiRelBench(allocator, io, out);
     try out.flush();
 }
 
@@ -311,8 +258,6 @@ pub fn main(init: std.process.Init) !void {
     if (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--lattice-only")) {
             try latticeBench(init.gpa, init.io, &stdout_writer.interface);
-        } else if (std.mem.eql(u8, arg, "--cabi-only")) {
-            try cabiRelBench(init.gpa, init.io, &stdout_writer.interface);
         } else return error.InvalidArgument;
     } else {
         try run(init.gpa, init.io, &stdout_writer.interface);

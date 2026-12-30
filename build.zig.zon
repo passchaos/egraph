@@ -1,6 +1,6 @@
 .{
     .name = .egraph,
-    .version = "2.3.0",
+    .version = "2.4.0",
     .minimum_zig_version = "0.16.0",
     .fingerprint = 0x269ccd8b755e4bc3,
     .dependencies = .{},

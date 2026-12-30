@@ -558,7 +558,7 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--parallel-only")) {
             try parallelScaleBench(init.gpa, init.io, &stdout_writer.interface);
         } else if (std.mem.eql(u8, arg, "--emit-cert")) {
-            // Helper emitting a real EGPRF02 binary certificate for live C99 verification!
+            // Helper emitting a real EGPRF02 binary certificate for independent proof verification!
             const path = args.next() orelse return error.InvalidArgument;
             var ac_eg = ac.AcEGraph.init(init.gpa);
             defer ac_eg.deinit();

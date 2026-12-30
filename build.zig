@@ -84,27 +84,4 @@ pub fn build(b: *std.Build) void {
     }
     const cli_step = b.step("cli", "Run standalone zero-dependency egraph S-expression CLI");
     cli_step.dependOn(&run_cli.step);
-
-    const c_abi_mod = b.createModule(.{
-        .root_source_file = b.path("src/c_abi.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-
-    const static_lib = b.addLibrary(.{
-        .linkage = .static,
-        .name = "egraph",
-        .root_module = c_abi_mod,
-    });
-    b.installArtifact(static_lib);
-
-    const shared_lib = b.addLibrary(.{
-        .linkage = .dynamic,
-        .name = "egraph",
-        .root_module = c_abi_mod,
-    });
-    b.installArtifact(shared_lib);
-
-    b.installFile("include/egraph.h", "include/egraph.h");
 }

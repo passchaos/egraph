@@ -161,82 +161,10 @@ fn guidedShape15(allocator: Allocator) !void {
 test "G15 GuidedRunner live analysis feasibility and composable cost policy" {
     try guidedShape15(testing.allocator);
 }
-fn cAbiPeakFixture15(allocator: Allocator) !void {
-    const c = eg.c_abi;
-    const h = try c.createHandle(allocator);
-    defer c.destroyHandle(h);
-    const input = try h.egraph.add(node15(0, 0, &.{}));
-    const a = try h.egraph.add(node15(1, 0, &.{input}));
-    const b = try h.egraph.add(node15(2, 0, &.{input}));
-    const root = try h.egraph.add(node15(3, 0, &.{ a, b }));
-    _ = try h.egraph.rebuild();
-
-    const costs = [_]f64{ 0, 3, 4, 2 };
-    const outputs = [_]u64{ 64, 64, 64, 64 };
-    const scratches = [_]u64{ 0, 0, 32, 0 };
-    const aliases = [_]i32{ -1, 0, 0, 0 };
-
-    // 1-stream in-place peak memory extraction
-    var serial = try c.extractPeakMemoryWithAllocator(
-        allocator,
-        h,
-        &.{@intFromEnum(root)},
-        &costs,
-        &outputs,
-        &scratches,
-        &aliases,
-        .{ .memory_budget = 256, .num_streams = 1, .allow_in_place = 1 },
-    );
-    defer c.freePeakMemoryResultWithAllocator(allocator, &serial);
-    try testing.expect(serial.is_exact == 1);
-    try testing.expectEqual(@as(f64, 9.0), serial.makespan);
-    try testing.expectEqual(@as(u64, 160), serial.peak_bytes);
-
-    // 2-stream concurrent fork/join extraction
-    var concurrent = try c.extractPeakMemoryWithAllocator(
-        allocator,
-        h,
-        &.{@intFromEnum(root)},
-        &costs,
-        &outputs,
-        &scratches,
-        &aliases,
-        .{ .memory_budget = 256, .num_streams = 2, .allow_in_place = 1 },
-    );
-    defer c.freePeakMemoryResultWithAllocator(allocator, &concurrent);
-    try testing.expect(concurrent.is_exact == 1);
-    try testing.expectEqual(@as(f64, 6.0), concurrent.makespan);
-    try testing.expectEqual(@as(u64, 224), concurrent.peak_bytes);
-
-    // Tight budget forces infeasible status (never misreported)
-    if (c.extractPeakMemoryWithAllocator(
-        allocator,
-        h,
-        &.{@intFromEnum(root)},
-        &costs,
-        &outputs,
-        &scratches,
-        &aliases,
-        .{ .memory_budget = 64, .num_streams = 2, .allow_in_place = 1 },
-    )) |unexpected| {
-        var owned = unexpected;
-        c.freePeakMemoryResultWithAllocator(allocator, &owned);
-        return error.TestExpectedError;
-    } else |err| {
-        if (err == error.OutOfMemory) return err;
-        try testing.expectEqual(error.InfeasibleBudget, err);
-    }
-}
-
-test "G15 C99 ABI exposes exact in-place and concurrent peak-memory extraction" {
-    try cAbiPeakFixture15(testing.allocator);
-}
-
 fn oomCore15(allocator: Allocator) !void {
     try aliasFixture15(allocator);
     try guidedShape15(allocator);
-    try cAbiPeakFixture15(allocator);
 }
-test "OOM safety: G15 in-place extraction, live-domain guided plugins, and C99 peak ABI" {
+test "OOM safety: G15 in-place extraction and live-domain guided plugins" {
     try testing.checkAllAllocationFailures(testing.allocator, oomCore15, .{});
 }

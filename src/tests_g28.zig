@@ -4,8 +4,7 @@
 //!   - Pillar 2: Compressed Columnar Bit-Packed / Dictionary / RLE-Sorted `EGRPH05` Persistence
 //!               + Parallel Merkle-SHA-256 + Zero-Copy SIMD `ReadOnlyView` Direct Scan
 //!               (`src/snapshot.zig`, `src/readonly_view.zig`)
-//!   - Pillar 3: Full C99 `ScopedHybridEngine` & `IncrementalHybridExtractor` & `EGRPH05` ABI
-//!               + CLI `v2.2.0` (`src/c_abi.zig`, `src/cli_dsl.zig`, `src/cli.zig`)
+//!   - Pillar 3: `ScopedHybridEngine` & `IncrementalHybridExtractor` & `EGRPH05` + CLI `v2.2.0`
 
 const std = @import("std");
 const testing = std.testing;
@@ -23,7 +22,6 @@ const ro_mod = @import("readonly_view.zig");
 const ParallelPool = @import("parallel.zig").ParallelPool;
 const cli_dsl = @import("cli_dsl.zig");
 const proof_verifier = @import("proof_verifier.zig");
-const c_abi = @import("c_abi.zig");
 
 const K3Lang = union(enum) {
     leaf: u32,
@@ -515,48 +513,4 @@ test "G28 Pillar 2: EGRPH05 Save/Load & CLI v2.2.0 exhaustive OOM safety" {
             try sess.evalSource(c.src, &out);
         }
     }.run, .{Ctx{ .db = &built.db, .v5 = v5_ref, .src = script }});
-}
-
-test "G28 Pillar 3: C99 ABI ScopedHybridEngine, IncrementalHybridExtractor, EGRPH05 & CLI v2.2.0" {
-
-    // Exercise C99 ScopedHybridEngine ABI (including invalid-arg safety + EGPRF02 proof export!)
-    try testing.expectEqual(c_abi.EGRAPH_ERR_INVALID_ARGS, c_abi.egraph_hybrid_scope_pop(null));
-
-    const sh = c_abi.egraph_hybrid_scope_new().?;
-    defer c_abi.egraph_hybrid_scope_free(sh);
-
-    var x: u32 = 0;
-    var zero: u32 = 0;
-    var mul_xz: u32 = 0;
-    try testing.expectEqual(c_abi.EGRAPH_OK, c_abi.egraph_hybrid_scope_add_node(sh, 0, 7, null, 0, &x));
-    try testing.expectEqual(c_abi.EGRAPH_OK, c_abi.egraph_hybrid_scope_add_node(sh, 0, 0, null, 0, &zero));
-    const ch = [2]u32{ x, zero };
-    try testing.expectEqual(c_abi.EGRAPH_OK, c_abi.egraph_hybrid_scope_add_node(sh, 1, 0, &ch, 2, &mul_xz));
-
-    var tid: u32 = 0;
-    try testing.expectEqual(c_abi.EGRAPH_OK, c_abi.egraph_hybrid_scope_add_table(sh, "align".ptr, 5, 2, 1, 1, c_abi.EGRAPH_REL_MERGE_MAX, &tid));
-    const r0 = [2]u32{ x, 16 };
-    try testing.expectEqual(c_abi.EGRAPH_OK, c_abi.egraph_hybrid_scope_insert_fact(sh, tid, &r0, 2));
-    try testing.expectEqual(c_abi.EGRAPH_OK, c_abi.egraph_hybrid_scope_sync_bidirectional(sh));
-
-    var depth: usize = 0;
-    try testing.expectEqual(c_abi.EGRAPH_OK, c_abi.egraph_hybrid_scope_push(sh, 10, &depth));
-    try testing.expectEqual(@as(usize, 1), depth);
-    try testing.expectEqual(c_abi.EGRAPH_OK, c_abi.egraph_hybrid_scope_assume(sh, mul_xz, zero, "mul0".ptr, 4));
-
-    var p_bytes: ?[*]u8 = null;
-    var p_len: usize = 0;
-    try testing.expectEqual(c_abi.EGRAPH_OK, c_abi.egraph_hybrid_scope_export_proof(sh, mul_xz, zero, &p_bytes, &p_len));
-    defer c_abi.egraph_bytes_free(p_bytes, p_len);
-    const vr = try proof_verifier.verifyProofBytes(testing.allocator, p_bytes.?[0..p_len], &.{});
-    try testing.expect(vr.steps_checked >= 1);
-
-    try testing.expectEqual(c_abi.EGRAPH_OK, c_abi.egraph_hybrid_scope_pop(sh));
-    var f_m: u32 = 0;
-    var f_z: u32 = 0;
-    try testing.expectEqual(c_abi.EGRAPH_OK, c_abi.egraph_hybrid_scope_find(sh, mul_xz, &f_m));
-    try testing.expectEqual(c_abi.EGRAPH_OK, c_abi.egraph_hybrid_scope_find(sh, zero, &f_z));
-    try testing.expect(f_m != f_z);
-    // Pop on empty scope cleanly returns EGRAPH_ERR_INVALID_ARGS
-    try testing.expectEqual(c_abi.EGRAPH_ERR_INVALID_ARGS, c_abi.egraph_hybrid_scope_pop(sh));
 }

@@ -9,7 +9,7 @@
 //!   3. Pillar 3: `SharedBatchCache` + `compileBatchAdaptive` + `runRulesBatchAdaptive`
 //!      on 32-rule skewed compiler batches (exact parity vs `runRules`, `1T == 4T` determinism,
 //!      `not_in` anti-joins, cross-epoch trie cache hits, NEON SIMD inverted prefix dispatch)!
-//!   4. Exhaustive `std.testing.checkAllAllocationFailures` OOM across ALL 3 pillars + C99 ABI!
+//!   4. Exhaustive `std.testing.checkAllAllocationFailures` OOM across ALL 3 pillars!
 
 const std = @import("std");
 const testing = std.testing;
@@ -17,7 +17,6 @@ const Allocator = std.mem.Allocator;
 const eg = @import("root.zig");
 const Id = eg.Id;
 const rel = eg.relational;
-const c_abi = eg.c_abi;
 
 // ============================================================================
 // Pillar 1 Tests: Cross-Boundary Bidirectional HybridEngine + AC & Slotted Bridges
@@ -630,7 +629,7 @@ test "G22 Adaptive Shared-Index Batch Matcher (32 rules, not_in, SIMD prefix CSR
 }
 
 // ============================================================================
-// Exhaustive OOM Safety Tests Across ALL 3 G22 Pillars + C99 ABI
+// Exhaustive OOM Safety Tests Across ALL 3 G22 Pillars
 // ============================================================================
 
 fn oomHybrid(allocator: Allocator) !void {
@@ -650,31 +649,68 @@ fn oomHybrid(allocator: Allocator) !void {
     try hyb.rollback(cp);
 }
 
-fn oomHwScheduleAndC99(allocator: Allocator) !void {
-    var h = c_abi.EGraphHandle{ .allocator = allocator, .egraph = eg.EGraph(eg.dsl.DynNode, eg.NoAnalysis).init(allocator) };
-    defer h.egraph.deinit();
-    const x = try h.egraph.add(.{ .op = 0, .payload = 0 });
-    const t = try h.egraph.add(.{ .op = 1, .payload = 0, .children_buf = .{ x, .invalid, .invalid, .invalid }, .arity = 1 });
-    const c1 = try h.egraph.add(.{ .op = 2, .payload = 0, .children_buf = .{ t, x, .invalid, .invalid }, .arity = 2 });
-    const c2 = try h.egraph.add(.{ .op = 3, .payload = 0, .children_buf = .{ t, x, .invalid, .invalid }, .arity = 2 });
-    _ = try h.egraph.union_(c1, c2);
-    _ = try h.egraph.rebuild();
+fn oomHwSchedule(allocator: Allocator) !void {
+    const DynNode = eg.dsl.DynNode;
+    var g = eg.EGraph(DynNode, eg.NoAnalysis).init(allocator);
+    defer g.deinit();
+    const x = try g.add(.{ .op = 0, .payload = 0 });
+    const t = try g.add(.{ .op = 1, .payload = 0, .children_buf = .{ x, .invalid, .invalid, .invalid }, .arity = 1 });
+    const c1 = try g.add(.{ .op = 2, .payload = 0, .children_buf = .{ t, x, .invalid, .invalid }, .arity = 2 });
+    const c2 = try g.add(.{ .op = 3, .payload = 0, .children_buf = .{ t, x, .invalid, .invalid }, .arity = 2 });
+    _ = try g.union_(c1, c2);
+    _ = try g.rebuild();
 
-    var res = try c_abi.extractHwScheduleWithAllocator(
-        allocator,
-        &h,
-        &.{h.egraph.find(c1).raw()},
-        &.{ 0.0, 6.0, 8.0, 10.0 },
-        &.{ 64, 64, 64, 64 },
-        &.{ 0, 0, 128, 64 },
-        &.{ 16, 8, 32, 32 },
-        &.{ 0, 8, 128, 64 },
-        &.{ 0b11, 0b01, 0b10, 0b10 },
-        &.{ -1, -1, -1, -1 },
-        .{ .num_streams = 2, .memory_budget = 384, .register_budget = 128 },
-    );
-    defer c_abi.freeHwScheduleResultWithAllocator(allocator, &res);
-    try testing.expectEqual(@as(c_int, 1), res.is_exact);
+    const CostModel = struct {
+        pub const Cost = f64;
+        pub fn nodeCost(_: *const @This(), n: *const DynNode) f64 {
+            return switch (n.op) {
+                0 => 0.0,
+                1 => 6.0,
+                2 => 8.0,
+                else => 10.0,
+            };
+        }
+        pub fn outputBytes(_: *const @This(), _: *const DynNode) u64 {
+            return 64;
+        }
+        pub fn scratchBytes(_: *const @This(), n: *const DynNode) u64 {
+            return switch (n.op) {
+                2 => 128,
+                3 => 64,
+                else => 0,
+            };
+        }
+        pub fn outputRegs(_: *const @This(), n: *const DynNode) u32 {
+            return switch (n.op) {
+                0 => 16,
+                1 => 8,
+                else => 32,
+            };
+        }
+        pub fn scratchRegs(_: *const @This(), n: *const DynNode) u32 {
+            return switch (n.op) {
+                1 => 8,
+                2 => 128,
+                3 => 64,
+                else => 0,
+            };
+        }
+        pub fn streamMask(_: *const @This(), n: *const DynNode) u8 {
+            return switch (n.op) {
+                0 => 0b11,
+                1 => 0b01,
+                else => 0b10,
+            };
+        }
+    };
+    const cm = CostModel{};
+    var res = try eg.extractHardwareScheduleOptimal(DynNode, eg.NoAnalysis, CostModel, allocator, &g, &cm, &.{g.find(c1)}, .{
+        .num_streams = 2,
+        .memory_budget = 384,
+        .register_budget = 128,
+    });
+    defer res.deinit(allocator);
+    try testing.expect(res.is_exact);
     try testing.expect(res.peak_regs <= 128);
 }
 
@@ -714,8 +750,8 @@ fn oomAdaptiveBatch(allocator: Allocator) !void {
     try testing.expectEqual(@as(usize, 2), db.getTable(to).rowCount());
 }
 
-test "OOM safety: G22 HybridEngine, HardwareScheduleExtractor C99 & Adaptive Shared-Index Batch" {
+test "OOM safety: G22 HybridEngine, HardwareScheduleExtractor & Adaptive Shared-Index Batch" {
     try testing.checkAllAllocationFailures(testing.allocator, oomHybrid, .{});
-    try testing.checkAllAllocationFailures(testing.allocator, oomHwScheduleAndC99, .{});
+    try testing.checkAllAllocationFailures(testing.allocator, oomHwSchedule, .{});
     try testing.checkAllAllocationFailures(testing.allocator, oomAdaptiveBatch, .{});
 }

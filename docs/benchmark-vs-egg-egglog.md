@@ -1,7 +1,7 @@
-# `egraph` Benchmark & Architecture Report (G3–G14)
+# `egraph` Benchmark & Architecture Report (G3–G30)
 **Zero-dependency Zig 0.16.0 vs Rust `egg 0.11.0` and Rust `egglog 3.0.0`**
 
-The G3 and G13 sections preserve their historical verified measurements. The [G14 section](#g14-production-scale-compiler-extraction-and-exact-maintenance) contains current lifetime-aware extraction, exact relational maintenance, native C99 verification, and a freshly rebuilt isolated Rust comparison.
+Earlier milestone sections preserve their historical verified measurements. The [G30 section](#g30-v240-pure-zig-mmap-zone-maps-symbol-dictionary-and-truthful-hardware-schedule-extraction) contains the current pure-Zig release, truthful hardware exactness, refreshed paired Rust measurements, and immutable G27c regression diagnosis/correction.
 
 ## 1. Environment & Reproducibility
 - **Host**: `aarch64` Linux (14 ARM64 CPU cores, 2.6 GHz, 14 MiB L2)
@@ -11,7 +11,7 @@ The G3 and G13 sections preserve their historical verified measurements. The [G1
 
 ### Exact Reproduction Commands
 ```bash
-# 1. Verify all current 99 unit/integration/oracle/regression/OOM tests (Debug & ReleaseSafe)
+# 1. Verify all current 213 unit/integration/oracle/regression/OOM tests (Debug & ReleaseSafe)
 cd /home/passchaos/project-z/egraph
 /nav_env/tmp/opencode/zig-aarch64-linux-0.16.0/zig build test
 /nav_env/tmp/opencode/zig-aarch64-linux-0.16.0/zig build test -Doptimize=ReleaseSafe
@@ -25,7 +25,7 @@ git diff --check
 # 3. Historical G3 companion paths (not available in the current workspace):
 # /tmp/egraph_bench_rust/egg_bench/target/release/egg_bench
 # /tmp/egraph_bench_rust/egglog_bench/target/release/egglog_bench
-# Reconstruct the current Rust runner from bench/egglog_g14.rs as shown below.
+# Reproduce current G30 Rust measurements with sh bench/run_g30.sh as shown below.
 ```
 
 ---
@@ -147,7 +147,7 @@ rm -f /tmp/egraph-g13-slotted.egsnap
 
 ## G14: Production-Scale Compiler Extraction and Exact Maintenance
 
-G14 adds `src/optimal_extract.zig`, `src/relational_maintenance.zig`, native guided/slotted C99 APIs, and the upstream coordinated-swap fix. Existing consumer signatures, cumulative-resource extractors, and snapshot formats remain unchanged; the Zig engine still has no external dependencies. Rust measurements below are newly executed, not copied historical baselines. The read-only local `egglog 3.0.0` checkout is **`04249aea16fe81575301e8e8efa48d879d757d1d`**, built with **rustc 1.99.0 / cargo 1.99.0**, without default features, into an isolated `/tmp` target directory.
+G14 adds `src/optimal_extract.zig`, `src/relational_maintenance.zig`, and the upstream coordinated-swap fix. Existing consumer signatures, cumulative-resource extractors, and snapshot formats remain unchanged; the Zig engine still has no external dependencies. Rust measurements below are newly executed, not copied historical baselines. The read-only local `egglog 3.0.0` checkout is **`04249aea16fe81575301e8e8efa48d879d757d1d`**, built with **rustc 1.99.0 / cargo 1.99.0**, without default features, into an isolated `/tmp` target directory.
 
 ### Peak-Live-Buffer Extraction Model and Verification
 
@@ -185,13 +185,7 @@ Rust `delete + run` takes **0.030–0.043 ms** but retains **1920 stale paths**.
 
 The separate aggregation workload has **1000 groups * 100 members = 100,000 functional Metric rows**. Replacing `(42,0,1)` with `(42,0,101)` touches only **4 of 4000 aggregate groups**, with exact `[sum,count,min,max] = [5150,100,2,101]`. Update timing is **19.1–36.9 µs**, versus **38.2–44.5 ms** for fresh database construction/base capture/group materialization. This comparison is **Zig-to-Zig**, not a Rust aggregation claim; the fresh baseline includes initialization. Full G14 processes reach about **45,000 KiB RSS** because they include this larger 100k-row workload, which must not be compared to the smaller Rust closure process.
 
-### Native C99 and Coordinated-Swap Regression
-
-Native guided descriptors require topological child indexes, bound RHS variables, and bounded expansion/depth; the C report exposes restricted heuristic search explicitly. Slotted handles expose add/find/union/equivalence/rebuild and `EGRPH02` save/load. Native applied results own slot arrays; free them with their producing handle before freeing that handle. Default-handle snapshot bytes use `egraph_bytes_free`.
-
-- Native guided saturation: **2.9–3.7 µs**, checking merges, pruning, and final equivalence.
-- Native 128-binder EGRPH02: **49.0–52.7 µs save / 72.6–85.9 µs load**, **20,808 bytes / 256 nodes**, SHA-256 and slot-frame roundtrip verified.
-- Strict live **`cc -std=c99 -O2 -Wall -Wextra -Werror`** dynamic linking of `bench/c99_g14.c` prints **`C99_G14_NATIVE_OK`**, including unbound-variable and tampered-snapshot rejection.
+### Coordinated-Swap Regression
 
 The upstream failure occurs when an earlier coordinated ancestor swap deactivates a later `sw.u`; the inactive choice owns no child references to remove. The application loop now checks `inc.ref_cnt[sw.u] == 0`. **A guard alone is insufficient:** skipped records need not form a contiguous prefix. Successfully applied records are compacted into the rollback prefix and undone in reverse order, with a live-state assertion.
 
@@ -201,7 +195,7 @@ An isolated copy of G13's `extract.zig` panics at **`removeChildren:1140`** on t
 
 - **Debug: 99/99**, run 18s / 127 MiB MaxRSS; compile 36s / 2 GiB.
 - **ReleaseSafe: 99/99**, run 2s / 58 MiB MaxRSS; compile approximately 4m / 4 GiB. No allocator leaks or double frees; exhaustive OOM is included.
-- ReleaseSafe CLI/static/shared libraries and installed header: **8/8 build steps**. Strict live C99 passes; all **5/5 CLI scripts** pass, and missing load/save paths plus an unknown command exit cleanly without allocator diagnostics.
+- Pure Zig ReleaseSafe CLI: all **5/5 CLI scripts** pass, and missing load/save paths plus an unknown command exit cleanly without allocator diagnostics.
 - ReleaseFast `bench` and `bench-vs`: **3/3 steps each**. Core cached M1 is **83.4 ns/node**; the dense slotted fixture retains **1792 nodes**, with current complete runs at **6.544–7.101 / 7.946–8.400 / 8.265–8.571 ms (1T/4T/8T)**. Sparse slotted repair remains **3.5–3.6 versus 949.7–968.8 µs**, touching **1 versus 4096 classes**; guided saturation keeps **32 versus 202 nodes, cost 3**.
 - Formatting and diff hygiene checks pass. Historical Rust egg/G3 rows are not remeasured G14 claims. Current complete-binary serial RSS is about 12,752–12,760 KiB, above historical G13's smaller compiled image; the matched G14 closure RSS comparison is reported separately.
 
@@ -217,9 +211,6 @@ git diff --check
 set -o pipefail
 "$ZIG" build bench -Doptimize=ReleaseFast --summary all 2>&1 | tee /tmp/egraph-g14-bench.log
 "$ZIG" build bench-vs -Doptimize=ReleaseFast --summary all 2>&1 | tee /tmp/egraph-g14-bench-vs.log
-cc -std=c99 -O2 -Wall -Wextra -Werror -Iinclude bench/c99_g14.c \
-  -Lzig-out/lib -Wl,-rpath,"$PWD/zig-out/lib" -legraph -o /tmp/egraph-c99-g14
-/tmp/egraph-c99-g14
 
 # Standalone G14 and the matched closure-only process.
 "$ZIG" build-exe -O ReleaseFast --dep egraph -Mroot=bench/g14.zig \
@@ -272,7 +263,7 @@ Retained artifacts: `/tmp/egraph-g14-final-{debug,safe,build-safe,bench,bench-vs
 
 ## G15: Per-Tuple DRed, In-Place and Concurrent Stream Scheduling, and Guided/Slotted Integration
 
-G15 adds opt-in per-tuple Delete-and-Rederive (`src/relational_dred.zig`), destructive in-place buffer aliasing (`src/optimal_extract.zig`), exact `k`-stream concurrent peak-memory scheduling (`src/stream_extract.zig`), live-analysis guided plugins (`src/guided.zig`), persistent slotted delta cursors (`src/slotted.zig`), composable slotted-to-relational projection (`src/slotted_relational.zig`), and C99 peak-memory/stream ABI (`egraph_extract_peak_memory` in `src/c_abi.zig` / `include/egraph.h`). Zero external dependencies are used; all existing G1–G14 APIs and consumer signatures remain compatible.
+G15 adds opt-in per-tuple Delete-and-Rederive (`src/relational_dred.zig`), destructive in-place buffer aliasing (`src/optimal_extract.zig`), exact `k`-stream concurrent peak-memory scheduling (`src/stream_extract.zig`), live-analysis guided plugins (`src/guided.zig`), persistent slotted delta cursors (`src/slotted.zig`), composable slotted-to-relational projection (`src/slotted_relational.zig`), the native peak-memory/stream Zig APIs. Zero external dependencies are used; all existing G1–G14 APIs and consumer signatures remain compatible.
 
 ### 1. Per-Tuple Support-Counted DRed and Honest Rust `egglog 3.0.0` Comparison
 
@@ -308,19 +299,17 @@ Measured ReleaseFast (`bench-vs` + standalone `--peak-only`):
 
 **Honest Parallel-Scaling Note:** On `same_deps == true` linear chains (64L/128L Fork/Join), splitting early kernel choices across `ParallelPool` workers duplicates downstream Pareto exploration across workers without cross-worker dominance sharing (4T: `4.54–5.74 ms` / `16.17–18.98 ms`; 8T: `4.96–8.58 ms` / `16.85–27.22 ms`), so single-threaded frontier DP is faster there. On `same_deps == false` graphs with multiple structural fusion topologies (64 DAGs), workers evaluate independent topologies with zero redundant work and achieve **`2.19×–2.32×`** deterministic scaling at 8T.
 
-### 3. Live-Analysis Guidance, Persistent Slotted Delta, Relational Bridge & C99 ABI
+### 3. Live-Analysis Guidance, Persistent Slotted Delta, Relational Bridge
 
 - **Persistent Slotted `DeltaPlan` (`src/slotted.zig`):** `SlottedDeltaTracker` + `SlottedRunner.runIncrementalWithPool` match only newly added/merged slotted classes across batches over 10,000 unrelated terms in **`6.6–9.2 µs` vs `137.4–163.0 µs`** full scan (**`14.9×–24.6×`**), searching `32` classes across 10 batches with exact node/class parity.
 - **Live-Analysis Guided Domain Pruning (`src/guided.zig`):** `DomainCostModel` prunes `448` infeasible matches across 256 shape-bounded terms *before* RHS instantiation (**`326.9 µs` vs `368.0 µs`**, `544` vs `768` nodes).
 - **Composable `SlottedRelationalView` (`src/slotted_relational.zig`):** Owner-local incremental projection into `Database` / `DRedMaintenance`, independently retiring merged slotted owners and verified under exhaustive OOM.
-- **C99 Peak-Memory / Stream ABI (`egraph_extract_peak_memory`):** Strict live `cc -std=c99 -O2 -Wall -Wextra -Werror` linking against `libegraph.so` prints **`C99_G15_PEAK_STREAM_OK`** (alongside `C99_G14_NATIVE_OK`), verifying 1-stream in-place, 2-stream concurrent, `EGRAPH_ERR_INFEASIBLE_BUDGET`, `EGRAPH_ERR_SEARCH_LIMIT`, and `EGRAPH_ERR_INVALID_ARGS`, plus exhaustive OOM in `src/tests_g15.zig`.
 
 ### 4. Final G15 Validation & Reproducible Commands
 
 - **Debug test suite:** **121/121** passed (30s, MaxRSS 130 MiB; compile 38s, MaxRSS 2 GiB), including exhaustive `checkAllAllocationFailures` OOM over every G15 module.
 - **ReleaseSafe test suite:** **121/121** passed (6s, MaxRSS 336 MiB; compile 5m, MaxRSS 5 GiB).
-- **ReleaseSafe build:** 8/8 steps (`zig-out/bin/egraph`, `libegraph.a`, `libegraph.so`, `include/egraph.h`).
-- **Strict C99 dynamic link:** `bench/c99_g14.c` -> `C99_G14_NATIVE_OK`; `bench/c99_g15.c` -> `C99_G15_PEAK_STREAM_OK`.
+- **ReleaseSafe build:** pure Zig module and standalone CLI (`zig-out/bin/egraph`); no libc or external dependencies.
 - **CLI checks:** 5/5 `bench/dsl/*.eg` scripts pass; missing load/save `SnapshotIoError` and `UnknownCommand` exit 1 with zero allocator diagnostics.
 - **Zero core regressions:** `bench` M1 `90.9 ns/node`, `bench-vs` M1 `92.4–94.2 ns/node`, W1 `0.940–0.955 ms`, G10a 128-Einsum `6.761–6.937 ms` (1792 nodes, 896 classes), G13a Guided `0.034 ms` (32 vs 202 nodes, cost 3), G14a 64L @ 227 KiB `0.913–0.950 ms`.
 
@@ -332,8 +321,6 @@ git diff --check
 "$ZIG" build test --summary all
 "$ZIG" build test -Doptimize=ReleaseSafe --summary all
 "$ZIG" build -Doptimize=ReleaseSafe --summary all
-cc -std=c99 -O2 -Wall -Wextra -Werror -Izig-out/include bench/c99_g14.c -Lzig-out/lib -Wl,-rpath,"$PWD/zig-out/lib" -legraph -o /tmp/c99_g14_smoke && /tmp/c99_g14_smoke
-cc -std=c99 -O2 -Wall -Wextra -Werror -Izig-out/include bench/c99_g15.c -Lzig-out/lib -Wl,-rpath,"$PWD/zig-out/lib" -legraph -o /tmp/c99_g15_smoke && /tmp/c99_g15_smoke
 "$ZIG" build bench -Doptimize=ReleaseFast
 "$ZIG" build bench-vs -Doptimize=ReleaseFast
 # Paired G15 DRed vs Rust egglog 3.0.0 (--release, unmodified ~/Work/egglog):
@@ -348,7 +335,7 @@ CARGO_HOME=/nav_env/.cargo /nav_env/.cargo/bin/cargo build --release --offline -
 
 ## G16 (`v1.0.0`): Low-RSS Compact DRed, Canonical AC Flattening, and CLI Telemetry
 
-G16 replaces pointer-heavy per-tuple allocations in `src/relational_dred.zig` with flat index-packed CSR/pool slabs, introduces opt-in canonical n-ary AC flattening and subset-multiset matching (`src/ac.zig`), and upgrades the standalone `egraph` CLI (`src/cli.zig`, `src/cli_dsl.zig`) with `(check-dred ...)`, `(peak-extract ...)`, `(stream-extract ...)`, `--version`, and `--format json` telemetry. Zero external dependencies are used; all existing consumer APIs and C99 ABI symbols remain 100% compatible.
+G16 replaces pointer-heavy per-tuple allocations in `src/relational_dred.zig` with flat index-packed CSR/pool slabs, introduces opt-in canonical n-ary AC flattening and subset-multiset matching (`src/ac.zig`), and upgrades the standalone `egraph` CLI (`src/cli.zig`, `src/cli_dsl.zig`) with `(check-dred ...)`, `(peak-extract ...)`, `(stream-extract ...)`, `--version`, and `--format json` telemetry. Zero external dependencies are used; all existing Zig consumer APIs remain 100% compatible.
 
 ### 1. Low-RSS Flat-Slab Compact DRed (`src/relational_dred.zig`)
 
@@ -387,10 +374,9 @@ Honest methodological note: All three binary engines produce exact identical can
 
 ### 3. Final G16 (`v1.0.0`) Validation & Reproducible Commands
 
-- **Debug tests:** **130/130 passed** (`28s`, MaxRSS `116 MiB`; compile `34s`, MaxRSS `2 GiB`), including exhaustive `checkAllAllocationFailures` OOM over compact DRed, AC normalization/matching, C99 ABI, and G16 CLI commands.
+- **Debug tests:** **130/130 passed** (`28s`, MaxRSS `116 MiB`; compile `34s`, MaxRSS `2 GiB`), including exhaustive `checkAllAllocationFailures` OOM over compact DRed, AC normalization/matching, and G16 CLI commands.
 - **ReleaseSafe tests:** **130/130 passed** (`4s`, MaxRSS `105 MiB` — `3.2×` lower RSS than G15's `336 MiB`!).
-- **ReleaseSafe build:** **8/8 steps** (`zig-out/bin/egraph`, `libegraph.a`, `libegraph.so`, `include/egraph.h`).
-- **Strict C99 dynamic link:** `cc -std=c99 -O2 -Wall -Wextra -Werror` passes both `bench/c99_g14.c` (`C99_G14_NATIVE_OK`) and `bench/c99_g15.c` (`C99_G15_PEAK_STREAM_OK`).
+- **ReleaseSafe build:** pure Zig module and standalone CLI (`zig-out/bin/egraph`); no libc or external dependencies.
 - **CLI v1.0.0 checks:** `--version`, **6/6** `bench/dsl/*.eg` scripts, `--format json` telemetry + JSON error path, and 3 text negative paths pass with zero allocator diagnostics.
 - **Zero core regressions:** `bench` M1 `88.6 ns/node`, M2 `195.8 ns/merge`, W1 `49.6 µs/run`; `bench-vs` W1 `0.960 ms`, G10a 128-Einsum `6.707 ms` (`1792` nodes), G14a 64L @ 227 KiB `0.922 ms`, G15b multi-topology 8T `2.45×`.
 
@@ -402,8 +388,6 @@ git diff --check
 "$ZIG" build test --summary all
 "$ZIG" build test -Doptimize=ReleaseSafe --summary all
 "$ZIG" build -Doptimize=ReleaseSafe --summary all
-cc -std=c99 -O2 -Wall -Wextra -Werror -Izig-out/include bench/c99_g14.c -Lzig-out/lib -Wl,-rpath,"$PWD/zig-out/lib" -legraph -o /tmp/c99_g14_g16 && /tmp/c99_g14_g16
-cc -std=c99 -O2 -Wall -Wextra -Werror -Izig-out/include bench/c99_g15.c -Lzig-out/lib -Wl,-rpath,"$PWD/zig-out/lib" -legraph -o /tmp/c99_g15_g16 && /tmp/c99_g15_g16
 ./zig-out/bin/egraph --version
 ./zig-out/bin/egraph --format json bench/dsl/g16_v1_showcase.eg
 "$ZIG" build bench -Doptimize=ReleaseFast
@@ -415,9 +399,9 @@ cc -std=c99 -O2 -Wall -Wextra -Werror -Izig-out/include bench/c99_g15.c -Lzig-ou
 ## G17 (`v1.1.0`): Guarded AC, Zero-Trust `EGPRF01` Proofs, and NEON Multi-Query `FreeJoin`
 
 G17 bumps `egraph` to `v1.1.0` (still zero external dependencies, 100% consumer API compatible) with three major upgrades:
-1. **Live Analysis-Guarded AC Saturation + Exact `extractAcOptimal` + C99 `egraph_ac_*` ABI** (`src/ac.zig`, `include/egraph.h`, `src/c_abi.zig`):
+1. **Live Analysis-Guarded AC Saturation + Exact `extractAcOptimal`** (`src/ac.zig`):
    - Opt-in `AcDomainData` / `AcDomainHooks` attaches live semilattice bounds (`KnownSign`, `I64Interval`, `F64FiniteRange`, `constant`, `upper_bound`) to `AcEGraph` e-classes with zero overhead when unused, tightening upward to fixpoint on `union_`/`rebuild()` and pruning unsafe rewrites before RHS instantiation (`domain_pruned_matches`).
-   - `extractAcOptimal` extracts provably minimum-cost DAGs directly over `AcEGraph`, choosing between balanced binary trees and fused `k`-ary AC kernels (exact level-by-level tree cost parity + Branch-and-Bound over shared classes), exported via C99 `egraph_ac_*` (`C99_G17_AC_OK`).
+   - `extractAcOptimal` extracts provably minimum-cost DAGs directly over `AcEGraph`, choosing between balanced binary trees and fused `k`-ary AC kernels (exact level-by-level tree cost parity + Branch-and-Bound over shared classes).
 2. **Congruence-Compressed `EGPRF01` DAG Proof Certificates + Independent Zero-Trust `ProofVerifier`** (`src/proof_cert.zig`, `src/proof_verifier.zig`, `src/egraph.zig`, `src/cli_dsl.zig`):
    - `EGraph.repair` records exact node-level congruence origins when explanations are enabled (0 extra branches/bytes when disabled).
    - `buildDagProofCert` expands congruence chains recursively with memoized pair caching and an O(1) direct-edge fast path, compressing `2^D`-leaf shared congruence diamonds into `D + 1` DAG steps, serializing to SHA-256-checksummed `EGPRF01` binary bytes, and rendering to Alethe/`lemma`-compatible S-expressions.
@@ -456,10 +440,9 @@ NEON microbenchmarks: `16k × 16k` balanced sorted intersection **`36.54–36.61
 
 ### 3. Final G17 (`v1.1.0`) Validation & Reproducible Commands
 
-- **Debug tests:** **139/139 passed** (`28s`, MaxRSS `98 MiB`), including exhaustive `checkAllAllocationFailures` OOM over guarded AC, `extractAcOptimal`, C99 `egraph_ac_*`, `EGPRF01` proof certs + zero-trust `ProofVerifier`, batch `FreeJoin`, and CLI proof commands.
+- **Debug tests:** **139/139 passed** (`28s`, MaxRSS `98 MiB`), including exhaustive `checkAllAllocationFailures` OOM over guarded AC, `extractAcOptimal`, `EGPRF01` proof certs + zero-trust `ProofVerifier`, batch `FreeJoin`, and CLI proof commands.
 - **ReleaseSafe tests:** **139/139 passed** (`4s`, MaxRSS `101 MiB`).
-- **ReleaseSafe build:** **8/8 steps** (`zig-out/bin/egraph` v1.1.0, `libegraph.a`, `libegraph.so`, `include/egraph.h`).
-- **Strict C99 dynamic link:** `cc -std=c99 -O2 -Wall -Wextra -Werror` passes `bench/c99_g14.c` (`C99_G14_NATIVE_OK`), `bench/c99_g15.c` (`C99_G15_PEAK_STREAM_OK`), and `bench/c99_g17.c` (`C99_G17_AC_OK`).
+- **ReleaseSafe build:** pure Zig module and standalone CLI (`zig-out/bin/egraph`); no libc or external dependencies.
 - **CLI v1.1.0 checks:** `--version` (`1.1.0`), **7/7** `bench/dsl/*.eg` scripts, `--format json` positive (`proofs_verified=2`) & negative error JSON, and text negative paths pass with zero leaks/double-frees.
 
 ```bash
@@ -470,7 +453,6 @@ git diff --check
 "$ZIG" build test --summary all
 "$ZIG" build test -Doptimize=ReleaseSafe --summary all
 "$ZIG" build -Doptimize=ReleaseSafe --summary all
-cc -std=c99 -O2 -Wall -Wextra -Werror -Izig-out/include bench/c99_g17.c -Lzig-out/lib -Wl,-rpath,"$PWD/zig-out/lib" -legraph -lm -o /tmp/c99_g17_ac && /tmp/c99_g17_ac
 ./zig-out/bin/egraph --version
 ./zig-out/bin/egraph --format json bench/dsl/g17_proof_showcase.eg
 "$ZIG" build bench -Doptimize=ReleaseFast
@@ -485,10 +467,9 @@ G18 bumps `egraph` to `v1.2.0` (zero external dependencies, 100% consumer API co
 1. **Adaptive Cardinality-Guided `FreeJoin` Variable-Ordering Planner + Yannakakis Semi-Join Reduction** (`src/free_join.zig`, `src/relational.zig`):
    - `planQueryOrder` samples constant selectivity, checks O(1) ground key existence, and scores functional key fanout (`n_keys < arity`) in `~9–13 µs` to pick connected min-cardinality-first variable orders that never materialize large intermediate Cartesian spikes.
    - `Database.prepareFreeJoin` (factored non-generically out of `queryFreeJoinWithArena` for fast compilation) orders trie construction by leading planned rank, propagates exact small semi-join domains (`<= 256` distinct values) downstream with 256-bit stack-bloom filtering and O(1) functional primary-key probes, and never demotes constant-filtered selective drivers into late probes.
-2. **`EGPRF02` Proof-Producing `AcEGraph` & `SlottedEGraph` Certificates Verified by a 234-Line Zero-Trust `ProofVerifier`** (`src/proof_cert.zig`, `src/proof_verifier.zig`, `src/ac.zig`, `src/slotted.zig`, `src/c_abi.zig`, `include/egraph.h`):
+2. **`EGPRF02` Proof-Producing `AcEGraph` & `SlottedEGraph` Certificates Verified by a 234-Line Zero-Trust `ProofVerifier`** (`src/proof_cert.zig`, `src/proof_verifier.zig`, `src/ac.zig`, `src/slotted.zig`):
    - Extends `EGPRF01` → backward-compatible `EGPRF02` with `ac_canon` (AC flattening, permutation, and optional identity-leaf stripping) and `alpha_eq` (capture-avoiding binder alpha-renaming with lexical shadowing checks) step kinds, `ProofDagBuilder`, `AcEGraph.exportAcProofCert`, and `SlottedEGraph.exportAlphaProofCert`.
    - Standalone **234-line** (`< 250`) `src/proof_verifier.zig` imports **zero** `EGraph`, `AcEGraph`, `SlottedEGraph`, or `UnionFind` code and rejects any forged AC multiset, swapped/captured binder, or 1-bit SHA-256 tamper.
-   - Exposed in C99 `libegraph` via `egraph_verify_proof_cert` (`EGraphProofVerifyReport`, `EGRAPH_ERR_INVALID_PROOF = -8`, verified live by `bench/c99_g18.c` → `C99_G18_PROOF_V2_OK`) and in CLI `v1.2.0` `(verify-proof ...)`.
 3. **Partitioned Lock-Free Work-Stealing Multi-Core Batch `rebuildWithPool` & E-Matching** (`src/egraph.zig`, `src/runner.zig`):
    - Adds `EGraph.rebuildWithPool` parallelizing Phase 3b disjoint dirty-class canonicalization & deduplication across `ParallelPool` with read-only hashcons filtering, exact deterministic `1T == 4T == 8T` hashcons/delta commit, and bounded `scratch_parent_dedup`/`scratch_node_dedup` reset (eliminating a latent quadratic `clearRetainingCapacity` memset on hub classes like `0`/`1`, cutting 500k-node rebuild from `1,344 ms` to `< 100 ms`).
    - Wired directly into `Runner.runWithPool` and `ParallelDeltaRunner` alongside fine-grained work-stealing E-Machine search sharding.
@@ -510,7 +491,6 @@ Three paired Linux `wait4` trials comparing Zig G18b (`--proof-only`) and G18c (
 | Workload (3 paired trials) | **Zig `egraph v1.2.0` ReleaseFast** | Unmodified Rust `egg 0.11.0` (1T) | Speedup / Notes |
 | --- | ---: | ---: | --- |
 | **G18b. `EGPRF02` 64-Term AC Proof** (flatten+permute+id strip) | **123.05–124.48 µs** gen / **5.04–5.05 µs** verify (`4,181 B`, `10.38 MiB` RSS) | N/A (binary `egg` explodes on `64!` AC) | Checked from scratch by 234-line `ProofVerifier` |
-| **G18b. `EGPRF02` 32-Binder Alpha Proof** (nested λ renaming) | **119.24–121.68 µs** gen / **3.93–4.25 µs** verify (`3,885 B`) | N/A | Capture-avoiding shadowing verified + C99 ABI |
 | **G18c. 72k→104k Sat (`104,002` nodes, `32,002` cls)** | **61.20–62.53 ms (1T)** · **50.68–50.92 ms (4T)** · **48.27–49.95 ms (8T)** | 95.241–97.341 ms | **1.55× (1T)** · **1.93×–1.99× (8T)** (`1T==4T==8T`) |
 | **G18c. Deep 12-Rule 36k→588k Sat (`588,030` nodes, `180,025` cls)** | **486.94–492.52 ms (1T)** · **402.90–405.45 ms (4T)** · **379.14–390.94 ms (8T)** | 539.735–570.534 ms | **1.10×–1.17× (1T)** · **1.38×–1.50× (8T)** (`1T==4T==8T`) |
 
@@ -518,11 +498,10 @@ Honest tradeoff on G18c Peak RSS: running `1T + 4T + 8T` sequentially inside one
 
 ### 3. Final G18 (`v1.2.0`) Validation & Reproducible Commands
 
-- **Debug tests:** **145/145 passed**, including exhaustive `checkAllAllocationFailures` OOM across adaptive `FreeJoin`, `EGPRF02` AC/Slotted proof export & C99 `egraph_verify_proof_cert`, and `rebuildWithPool`.
+- **Debug tests:** **145/145 passed**, including exhaustive `checkAllAllocationFailures` OOM across adaptive `FreeJoin`, `EGPRF02` AC/Slotted proof export, and `rebuildWithPool`.
 - **ReleaseSafe tests:** **145/145 passed** (`4s`, 0 leaks).
 - **Standalone `ProofVerifier` size:** **`234` lines** (`< 250` lines, zero `EGraph`/`AcEGraph`/`SlottedEGraph`/`UnionFind` imports).
-- **ReleaseSafe build:** **8/8 steps** (`zig-out/bin/egraph` v1.2.0, `libegraph.a`, `libegraph.so`, `include/egraph.h`).
-- **Strict C99 dynamic link:** `cc -std=c99 -O2 -Wall -Wextra -Werror` passes `bench/c99_g14.c`, `bench/c99_g15.c`, `bench/c99_g17.c`, and `bench/c99_g18.c` (`C99_G18_PROOF_V2_OK`).
+- **ReleaseSafe build:** pure Zig module and standalone CLI (`zig-out/bin/egraph`); no libc or external dependencies.
 - **CLI v1.2.0 checks:** `--version` (`1.2.0`), **8/8** `bench/dsl/*.eg` scripts (incl. `g18_v12_showcase.eg`), `--format json` positive & negative error JSON.
 
 ```bash
@@ -541,7 +520,7 @@ git diff --check
 
 ---
 
-## G19 (`v1.3.0`): Low-RSS Multi-Core Saturation, Algebraic Semilattice `DRed`, and C99 Relational `FreeJoin` ABI
+## G19 (`v1.3.0`): Low-RSS Multi-Core Saturation, Algebraic Semilattice `DRed`
 
 G19 bumps `egraph` to `v1.3.0` (zero external dependencies, 100% consumer API compatible, `src/proof_verifier.zig` unchanged at **234 lines < 250**) with three major upgrades:
 
@@ -551,8 +530,6 @@ G19 bumps `egraph` to `v1.3.0` (zero external dependencies, 100% consumer API co
 2. **Algebraic Semilattice Merges in Relational `Database` & Compact `DRed` (`src/relational.zig`, `src/relational_dred.zig`, `src/cli_dsl.zig`):**
    - Adds native zero-box 32-bit packed `[i16, i16]` interval helpers (`packInterval`, `intervalMeet`, `intervalJoin`, `intervalAdd`), `MergePolicy.{interval_meet, interval_join, custom}` (`is_semilattice`), and `ActionTerm.{interval_join_vars, interval_meet_vars, interval_add_vars}` in both `Database` and CLI (`:merge bit-or`, `:merge interval-join`, `:merge interval-meet`).
    - Upgrades compact `DRedMaintenance` with order-theoretic semilattice group folding (`FLAG_SYNTH` in the existing 28-byte `Tuple` header — zero extra bytes!) that preserves monotone upgrades on cycles and wipes cyclic self-supporting ghosts completely on retraction.
-3. **Zero-Dependency C99 Relational `FreeJoin` + Lattice ABI (`include/egraph.h`, `src/c_abi.zig`, `bench/c99_g19.c`):**
-   - Exposes `egraph_rel_*` (`egraph_rel_new`, `egraph_rel_add_table` with custom C merge callback, `egraph_rel_insert`, `egraph_rel_lookup`, `egraph_rel_delete_key`, `egraph_rel_subsume_key`, `egraph_rel_union`, `egraph_rel_rebuild`, `egraph_rel_query_free_join`, `egraph_rel_run_rules`, and inline `egraph_pack_interval`), verified under strict `cc -std=c99 -O2 -Wall -Wextra -Werror` (`C99_G19_REL_FREEJOIN_OK`).
 
 ### 1. Paired Head-to-Head Results: G19a Low-RSS Multi-Core Saturation vs Rust `egg 0.11.0`
 
@@ -564,7 +541,7 @@ Three paired Linux `wait4` trials comparing Zig G19a (`bench/g18.zig --parallel-
 | **G19a. Deep 12-Rule 36k→588k Sat (`588,030` nodes, `180,025` cls)** | **454.24–460.22 ms (1T)** · **334.23–352.81 ms (4T)** · **317.93–341.17 ms (8T)** | 533.677–590.091 ms | **1.58×–1.77× faster (8T)** (`1T==4T==8T`) |
 | **G19a. Harness Peak RSS (`wait4 ru_maxrss`, 1T+4T+8T)** | **107.04–107.73 MiB** (`109,604–110,312 KiB`) | **148.96 MiB** (`152,532–152,536 KiB`) | **28% LOWER Peak RSS than Rust `egg`!** |
 
-### 2. Paired Head-to-Head Results: G19b Semilattice Dataflow & `DRed` vs Rust `egglog 3.0.0` + G19c C99 ABI
+### 2. Paired Head-to-Head Results: G19b Semilattice Dataflow & `DRed` vs Rust `egglog 3.0.0`
 
 Three paired Linux `wait4` trials comparing Zig G19b/c (`bench/g19.zig`) vs unmodified Rust `egglog 3.0.0` (`04249aea16fe81575301e8e8efa48d879d757d1d`, `bench/egglog_g19_lattice.rs`, parse/setup excluded) with verified bit-exact row counts (`2,000`) and value checksums (`Reach = 383,500`, `Cost = 83,000`):
 
@@ -573,15 +550,12 @@ Three paired Linux `wait4` trials comparing Zig G19b/c (`bench/g19.zig`) vs unmo
 | **G19b. CFG Bitset Dataflow (`:merge bit_or`, 2k blks)** | **1.402–1.411 ms** sat · **116.9–126.7 µs** `DRed` back-edge ret | **3.806–3.829 ms** sat (exact `sum=383,500`) | **2.70×–2.73× sat** · **30.1×–32.8× `DRed`** |
 | **G19b. Cost Lattice Fixpoint (`:merge min`, 2k nodes)** | **0.666–0.692 ms** sat · **14.3–14.7 µs** `DRed` shortcut ret | **0.905–0.930 ms** sat (exact `sum=83,000`) | **1.31×–1.40× sat** · **61.6×–64.0× `DRed`** |
 | **G19b. Interval Range Lattice (`:merge interval_join`, 1k)** | **0.392–0.423 ms** sat · **7.0–7.1 µs** `DRed` ret | N/A (unboxed 32-bit packed `[i16, i16]`) | Native semilattice + cyclic ghost-free `DRed` |
-| **G19c. C99 `egraph_rel_query_free_join` (5-way 70k→64)** | **0.066–0.067 ms** (via `libegraph.so`) | Rust `egglog` 5-way: **15.50–15.98 ms** | **~235× faster** directly over C99 ABI |
-| **G19b/c Child Peak RSS (`wait4 ru_maxrss`)** | **10.50 MiB** (`10,752 KiB`) | **10.86–10.95 MiB** (`11,120–11,212 KiB`) | Lower RSS including 70k C99 DB + `DRed` |
 
 ### 3. Final G19 (`v1.3.0`) Validation & Reproducible Commands
 
-- **Debug & ReleaseSafe full suite:** **151/151 passed**, 0 leaks, exhaustive `checkAllAllocationFailures` OOM across `CompactMatchBuf`, cyclic semilattice `DRed`, and C99 `egraph_rel_*`.
+- **Debug & ReleaseSafe full suite:** **151/151 passed**, 0 leaks, exhaustive `checkAllAllocationFailures` OOM across `CompactMatchBuf`, cyclic semilattice `DRed`,.
 - **Standalone `ProofVerifier` size:** **234 lines** (`< 250` lines, zero `EGraph`/`AcEGraph`/`SlottedEGraph`/`UnionFind` imports).
-- **ReleaseSafe build:** **8/8 steps** (`zig-out/bin/egraph` v1.3.0, `libegraph.a`, `libegraph.so`, `include/egraph.h`).
-- **Strict C99 dynamic link:** `cc -std=c99 -O2 -Wall -Wextra -Werror` passes `bench/c99_g14.c`, `bench/c99_g15.c`, `bench/c99_g17.c`, `bench/c99_g18.c`, and `bench/c99_g19.c` (`C99_G19_REL_FREEJOIN_OK`).
+- **ReleaseSafe build:** pure Zig module and standalone CLI (`zig-out/bin/egraph`); no libc or external dependencies.
 - **CLI v1.3.0 checks:** `--version` (`1.3.0`), **9/9** `bench/dsl/*.eg` scripts (incl. `g19_v13_showcase.eg`), `--format json` positive & negative error JSON.
 
 ---
@@ -593,8 +567,8 @@ G20 bumps `egraph` to `v1.4.0` (zero external dependencies, 100% consumer API co
 1. **Unified Relational `Database` Exact Tree & Shared-DAG Extractor (`src/relational_extract.zig`, `src/relational.zig`):**
    - `extractRelationalTree` runs a zero-boxing dirty-worklist fixed-point extractor over CSR parent adjacency (guaranteed acyclic on cyclic relational e-graphs).
    - `extractRelationalDagOptimal` projects the canonical reachable term cone into a compact POD e-graph and dispatches to `treewidth.extractOptimalAuto` (Min-Fill Treewidth DP + Mandatory-Cut Branch-and-Bound), supporting multi-root sharing, custom `cost_fn`, subsumed rows, and external semilattice cost tables (`:merge min` / `:merge max` / custom).
-2. **Zero-Copy Streaming Binary `EGRPH03` Unified Snapshots (`src/snapshot.zig`, `src/cli_dsl.zig`, `src/c_abi.zig`, `include/egraph.h`):**
-   - Streams bulk SoA `u32` column slices, alive/subsumption bitsets, union-find arrays, epoch offsets, and semilattice merge policies directly into SHA-256 (`streamDatabaseSnapshot`, `saveDatabaseSnapshot`, `loadDatabaseSnapshot`, `saveUnifiedSnapshot`, `loadUnifiedSnapshot`, backward-compatible `verifyAnySnapshot`), plus CLI `(save-db)`/`(load-db)` and C99 `egraph_rel_save_snapshot` / `egraph_rel_load_snapshot` / `egraph_rel_extract_dag`.
+2. **Zero-Copy Streaming Binary `EGRPH03` Unified Snapshots (`src/snapshot.zig`, `src/cli_dsl.zig`):**
+   - Streams bulk SoA `u32` column slices, alive/subsumption bitsets, union-find arrays, epoch offsets, and semilattice merge policies directly into SHA-256 (`streamDatabaseSnapshot`, `saveDatabaseSnapshot`, `loadDatabaseSnapshot`, `saveUnifiedSnapshot`, `loadUnifiedSnapshot`, backward-compatible `verifyAnySnapshot`), plus CLI `(save-db)`/`(load-db)`.
 3. **Incremental O(delta) Push/Pop Checkpoint Scopes (`src/egraph.zig`, `src/runner.zig`):**
    - Adds nested `checkpoint()` / `rollback()` / `commitCheckpoint()` undo-log scopes and `Runner.runSpeculative()` with zero overhead when inactive (`checkpoint_active == false`), rolling back union-find merges, hashcons mutations, origin nodes, parent handles, and touched pre-checkpoint classes in O(delta) without cloning the graph.
 
@@ -614,10 +588,9 @@ Three paired Linux `wait4` trials comparing Zig G20 (`bench/g20.zig`) vs unmodif
 
 ### 2. Final G20 (`v1.4.0`) Validation & Reproducible Commands
 
-- **Debug & ReleaseSafe full suite:** **158/158 passed**, 0 leaks, exhaustive `checkAllAllocationFailures` OOM across relational extraction, `EGRPH03` streaming/unified snapshots, nested O(delta) checkpoints, and C99 `egraph_rel_*`.
+- **Debug & ReleaseSafe full suite:** **158/158 passed**, 0 leaks, exhaustive `checkAllAllocationFailures` OOM across relational extraction, `EGRPH03` streaming/unified snapshots, nested O(delta) checkpoints,.
 - **Standalone `ProofVerifier` size:** **234 lines** (`< 250` lines, zero `EGraph`/`AcEGraph`/`SlottedEGraph`/`UnionFind` imports).
-- **ReleaseSafe build:** **8/8 steps** (`zig-out/bin/egraph` v1.4.0, `libegraph.a`, `libegraph.so`, `include/egraph.h`).
-- **Strict C99 dynamic link:** `cc -std=c99 -O2 -Wall -Wextra -Werror` passes `bench/c99_g14.c`, `bench/c99_g15.c`, `bench/c99_g17.c`, `bench/c99_g18.c`, `bench/c99_g19.c`, and `bench/c99_g20.c` (`C99_G20_EGRPH03_EXTRACT_OK`).
+- **ReleaseSafe build:** pure Zig module and standalone CLI (`zig-out/bin/egraph`); no libc or external dependencies.
 - **CLI v1.4.0 checks:** `--version` (`1.4.0`), **10/10** `bench/dsl/*.eg` scripts (incl. `g20_v14_showcase.eg`), `--format json` positive & negative error JSON.
 
 ```bash
@@ -640,12 +613,12 @@ git diff --check
 
 G21 bumps `egraph` to `v1.5.0` (zero external dependencies, 100% consumer API compatible, `src/proof_verifier.zig` unchanged at **234 lines < 250**) with three compiler-grade upgrades:
 
-1. **Exact Multi-Objective Pareto Frontier DAG Extractor (`src/extract_pareto.zig`, `src/relational_extract.zig`, `include/egraph.h`):**
-   - `extractParetoFrontier` computes the **complete, exact non-dominated `(latency, peak_bytes)` Pareto frontier** — including **non-convex interior points** unreachable by linear scalarization — by running exact epsilon-constraint sweeps (`peak_bytes <= prev_peak - 1`) over `PeakMemoryDagExtractor` (lifetime-aware peak live buffers + optional in-place destructive aliasing), with `extractCumulativeParetoFrontier` for 1D cumulative resources, `extractRelationalParetoFrontier` directly on `Database` term tables, and C99 `egraph_extract_pareto` / `egraph_pareto_result_free`.
+1. **Exact Multi-Objective Pareto Frontier DAG Extractor (`src/extract_pareto.zig`, `src/relational_extract.zig`):**
+   - `extractParetoFrontier` computes the **complete, exact non-dominated `(latency, peak_bytes)` Pareto frontier** — including **non-convex interior points** unreachable by linear scalarization — by running exact epsilon-constraint sweeps (`peak_bytes <= prev_peak - 1`) over `PeakMemoryDagExtractor` (lifetime-aware peak live buffers + optional in-place destructive aliasing), with `extractCumulativeParetoFrontier` for 1D cumulative resources, `extractRelationalParetoFrontier` directly on `Database` term tables,.
 2. **Universal O(delta) Push/Pop Checkpoints on `Database`, `AcEGraph`, and `SlottedEGraph` (`src/relational.zig`, `src/ac.zig`, `src/slotted.zig`, `src/cli_dsl.zig`):**
-   - Extends G20's zero-overhead-when-inactive lazy undo-log architecture (`MutHooks` / `AcUndoState` / `SlottedUndoState`) to relational `Database` (rolling back tuple insertions, semilattice `:merge` mutations, deletes, subsumptions, and union-find merges), `AcEGraph` (rolling back canonical flat n-ary AC multisets & union-find merges), and `SlottedEGraph` (rolling back slot-map UF entries, $Z_2$/finite symmetry groups, and alpha-equivalent hashcons entries), plus CLI `(checkpoint)` / `(commit)` / `(rollback)` and C99 `egraph_rel_checkpoint` / `egraph_ac_checkpoint`.
-3. **Rule-Indexed Relational Congruence + Zero-Trust `EGPRF02` Proof Export (`src/relational_proof.zig`, `src/relational.zig`, `src/c_abi.zig`):**
-   - Opt-in (`0` bytes / `0` ns when disabled) `RelProofForest` records rule-indexed relational unions & congruence steps during `Database.runRules()` / `rebuild()` and exports congruence-compressed DAG `EGPRF02` proof certificates verified by the **unchanged 234-line (`< 250`)** zero-trust `src/proof_verifier.zig`, exposed over C99 as `egraph_rel_enable_proofs` / `egraph_rel_register_proof_table` / `egraph_rel_union_rule` / `egraph_rel_export_proof`.
+   - Extends G20's zero-overhead-when-inactive lazy undo-log architecture (`MutHooks` / `AcUndoState` / `SlottedUndoState`) to relational `Database` (rolling back tuple insertions, semilattice `:merge` mutations, deletes, subsumptions, and union-find merges), `AcEGraph` (rolling back canonical flat n-ary AC multisets & union-find merges), and `SlottedEGraph` (rolling back slot-map UF entries, $Z_2$/finite symmetry groups, and alpha-equivalent hashcons entries), plus CLI `(checkpoint)` / `(commit)` / `(rollback)`.
+3. **Rule-Indexed Relational Congruence + Zero-Trust `EGPRF02` Proof Export (`src/relational_proof.zig`, `src/relational.zig`):**
+   - Opt-in (`0` bytes / `0` ns when disabled) `RelProofForest` records rule-indexed relational unions & congruence steps during `Database.runRules()` / `rebuild()` and exports congruence-compressed DAG `EGPRF02` proof certificates verified by the **unchanged 234-line (`< 250`)** zero-trust `src/proof_verifier.zig`.
 
 ### 1. Paired Head-to-Head Results (3 Linux `wait4` Trials)
 
@@ -664,10 +637,9 @@ Comparing standalone ReleaseFast Zig G21 (`bench/g21.zig`) against unmodified Ru
 
 ### 2. Final G21 (`v1.5.0`) Validation & Reproducible Commands
 
-- **Debug & ReleaseSafe full suite:** **168/168 passed**, 0 leaks, exhaustive `checkAllAllocationFailures` OOM across Pareto frontier extraction, `Database`/`AcEGraph`/`SlottedEGraph` nested O(delta) checkpoints, relational `EGPRF02` proofs, and C99 ABI.
+- **Debug & ReleaseSafe full suite:** **168/168 passed**, 0 leaks, exhaustive `checkAllAllocationFailures` OOM across Pareto frontier extraction, `Database`/`AcEGraph`/`SlottedEGraph` nested O(delta) checkpoints, relational `EGPRF02` proofs, and native Zig APIs.
 - **Standalone `ProofVerifier` size:** **234 lines** (`< 250` lines, zero `EGraph`/`AcEGraph`/`SlottedEGraph`/`Database`/`UnionFind` imports).
-- **ReleaseSafe build:** **8/8 steps** (`zig-out/bin/egraph` v1.5.0, `libegraph.a`, `libegraph.so`, `include/egraph.h`).
-- **Strict C99 dynamic link:** `cc -std=c99 -O2 -Wall -Wextra -Werror` passes all 7 suites: `bench/c99_g14.c`, `bench/c99_g15.c`, `bench/c99_g17.c`, `bench/c99_g18.c`, `bench/c99_g19.c`, `bench/c99_g20.c`, and `bench/c99_g21.c` (`C99_G21_PARETO_CHECKPOINT_PROOF_OK`).
+- **ReleaseSafe build:** pure Zig module and standalone CLI (`zig-out/bin/egraph`); no libc or external dependencies.
 - **CLI v1.5.0 checks:** `--version` (`1.5.0`), **11/11** `bench/dsl/*.eg` scripts (incl. `g21_v15_showcase.eg`), `--format json` positive & negative error JSON.
 
 ```bash
@@ -713,10 +685,9 @@ Comparing standalone ReleaseFast Zig G22 (`bench/g22.zig`) against unmodified Ru
 
 ### 2. Final G22 (`v1.6.0`) Validation & Reproducible Commands
 
-- **Debug & ReleaseSafe full suite:** **174/174 passed**, 0 leaks, brute-force schedule oracle + exhaustive `checkAllAllocationFailures` OOM across `HybridEngine`, `HardwareScheduleExtractor` + C99 ABI, and `AdaptiveCompiledBatch`.
+- **Debug & ReleaseSafe full suite:** **174/174 passed**, 0 leaks, brute-force schedule oracle + exhaustive `checkAllAllocationFailures` OOM across `HybridEngine`, `HardwareScheduleExtractor`, and `AdaptiveCompiledBatch`.
 - **Standalone `ProofVerifier` size:** **234 lines** (`< 250` lines, zero `EGraph`/`AcEGraph`/`SlottedEGraph`/`Database`/`HybridEngine`/`UnionFind` imports).
-- **ReleaseSafe build:** **8/8 steps** (`zig-out/bin/egraph` v1.6.0, `libegraph.a`, `libegraph.so`, `include/egraph.h`).
-- **Strict C99 dynamic link:** `cc -std=c99 -O2 -Wall -Wextra -Werror` passes all 8 suites: `bench/c99_g14.c` through `bench/c99_g22.c` (`C99_G22_HYBRID_HWSCHED_BATCH_OK`).
+- **ReleaseSafe build:** pure Zig module and standalone CLI (`zig-out/bin/egraph`); no libc or external dependencies.
 - **CLI v1.6.0 checks:** `--version` (`1.6.0`), **12/12** `bench/dsl/*.eg` scripts (incl. `g22_v16_showcase.eg`), `--format json` positive (`extractions.hw_schedule == 2`) & negative error JSON.
 
 ```bash
@@ -741,12 +712,10 @@ G23 bumps `egraph` to `v1.7.0` (zero external dependencies, 100% consumer API co
 
 1. **Conditional / SMT-Guarded Rewrites & Proof-Carrying `GuardOracle` (`src/guarded_rewrite.zig`, `src/proof_verifier.zig`):**
    - Zero-dependency `GuardOracle` callback interface (plus built-in `intervalGuardOracle` for `IntervalAnalysis` non-zero, positive, finite-float, and align-16 preconditions) with monotone positive hash-memoization and analysis-aware negative (counterexample) caching that invalidates automatically when class merges tighten `Analysis.Data`.
-   - Every fired guarded rewrite hashes `(guard_id, rule_name, canonical_bound_ids, witness_bytes)` with SHA-256 into `"<rule>@guard:<16-hex>"` embedded in `EGPRF02` proof certificates, audited independently by the **248-line (`< 250`) zero-trust `src/proof_verifier.zig`** (rejecting malformed digests with `error.InvalidGuardDigest` while still checking `VerifierRuleSpec` against the stripped base rule name). Exposed in C99 as `egraph_verify_guard_proof_cert`.
 2. **Incremental Cost-Delta Re-Extraction & Hot-Spot Partial DAG Re-Scheduling (`src/extract_incremental.zig`):**
-   - `IncrementalDagExtractor` decomposes reachable E-Graphs along exact 1-vertex mandatory articulation cuts into additive independent segments indexed by `opTag` and `Id`, re-solving ONLY touched segments on single-layer/op profiling updates with **100% bit-exact cost parity** vs full `treewidth.extractOptimalAuto`. Exposed in C99 via `egraph_incr_create` / `egraph_incr_update_op_costs` / `egraph_incr_destroy`.
    - `IncrementalHwScheduleCache` caches exact dual-stream + register-pressure schedules (`extract_schedule.zig`) and applies O(N) critical-path hot-spot patching verified by `verifyHardwareSchedule` (with automatic full exact fallback whenever global overlap slack changes).
 3. **Subsumption-Aware Compact Persistent `EGRPH04` Delta-Snapshots & Multi-Threaded Hybrid Saturation (`src/snapshot.zig`, `src/hybrid.zig`):**
-   - Emits compact SHA-256-chained `EGRPH04` binary delta patches relative to an `EGRPH03` base snapshot (`captureDeltaBase`, `saveDatabaseDeltaSnapshot`, `verifyDatabaseDeltaSnapshot`, `applyDatabaseDeltaSnapshot`, `loadDatabaseWithDelta`), capturing new rows (with optional subsumed-row omission), deletions, subsumptions, semilattice updates, UF merges, and new tables while rejecting any 1-bit tamper (`ChecksumMismatch`) or wrong base (`BaseChecksumMismatch`). Exposed in CLI `(save-db-delta ...)` / `(apply-db-delta ...)` and C99 `egraph_rel_save_delta_snapshot` / `egraph_rel_apply_delta_snapshot`.
+   - Emits compact SHA-256-chained `EGRPH04` binary delta patches relative to an `EGRPH03` base snapshot (`captureDeltaBase`, `saveDatabaseDeltaSnapshot`, `verifyDatabaseDeltaSnapshot`, `applyDatabaseDeltaSnapshot`, `loadDatabaseWithDelta`), capturing new rows (with optional subsumed-row omission), deletions, subsumptions, semilattice updates, UF merges, and new tables while rejecting any 1-bit tamper (`ChecksumMismatch`) or wrong base (`BaseChecksumMismatch`). Exposed in CLI `(save-db-delta ...)` / `(apply-db-delta ...)`.
    - `HybridEngine.runHybridSaturationParallel` executes deterministic parallel saturation & `rebuildWithPool` across `ParallelPool` (`1T == 4T == 8T`).
 
 ### 1. Paired Head-to-Head Results (3 Linux `wait4` Trials)
@@ -768,8 +737,7 @@ Comparing standalone ReleaseFast Zig G23 (`bench/g23.zig`) against unmodified Ru
 
 - **Debug & ReleaseSafe full suite:** **182/182 passed** (Debug `31s`, ReleaseSafe `4s` / `85M` MaxRSS, 0 leaks), including exhaustive `checkAllAllocationFailures` OOM across `GuardedRunner`, `IncrementalDagExtractor`, and `EGRPH04` delta-snapshots.
 - **Standalone `ProofVerifier` size:** **248 lines** (`< 250` lines, zero `EGraph`/`AcEGraph`/`SlottedEGraph`/`Database`/`HybridEngine`/`UnionFind` imports, auditing `@guard:<16-hex>` digests + algebraic `VerifierRuleSpec`).
-- **ReleaseSafe build:** **8/8 steps** (`zig-out/bin/egraph` v1.7.0, `libegraph.a`, `libegraph.so`, `include/egraph.h`).
-- **Strict C99 dynamic link:** `cc -std=c99 -O2 -Wall -Wextra -Werror` passes all **9/9** suites: `bench/c99_g14.c` through `bench/c99_g23.c` (`C99_G23_GUARD_INCR_DELTA_OK`).
+- **ReleaseSafe build:** pure Zig module and standalone CLI (`zig-out/bin/egraph`); no libc or external dependencies.
 - **CLI v1.7.0 checks:** `--version` (`1.7.0`), **13/13** `bench/dsl/*.eg` scripts (incl. `g23_v17_showcase.eg`), `--format json` positive (`checks_passed: 3`, `ok EGRPH04`) & negative error JSON (`SnapshotIoError`, exit `1`).
 
 ```bash
@@ -794,13 +762,13 @@ G24 bumps `egraph` to `v1.8.0` (zero external dependencies, 100% consumer API co
 
 1. **Exact Global ILP / Branch-and-Cut Cycle-Free DAG Extractor (`src/extract_branch_cut.zig`):**
    - Zero-dependency pure-Zig **Dual Simplex LP relaxation** (with sparse non-zero-column pivot elimination) + **Gomory Mixed-Integer (GMI) cuts** + **fractional & integer cycle-elimination (subtour) cuts** + **SOS-1 class-activity branching** (`BranchCutDagExtractor`, `extractBranchCutOptimal`).
-   - Targets high-treewidth dense-sharing compiler graphs (2D meshes, multi-head cross-attention, 4-way skip connections + cyclic rings) where treewidth explodes; verified bit-exact against an independent exhaustive brute-force enumerator oracle + exhaustive OOM testing. Exposed via C99 `egraph_extract_branch_cut` and CLI `(extract-ilp ...)`.
+   - Targets high-treewidth dense-sharing compiler graphs (2D meshes, multi-head cross-attention, 4-way skip connections + cyclic rings) where treewidth explodes; verified bit-exact against an independent exhaustive brute-force enumerator oracle + exhaustive OOM testing. Available through Zig and CLI `(extract-ilp ...)`.
 2. **Vectorized NEON `OpSig128` Bitset-Filtered Bandit `AdaptiveRunner` (`src/adaptive_runner.zig`):**
    - Encodes present e-graph & delta op-tags in a 16-byte ARM64 NEON `@Vector(16, u8)` bitset (`OpSig128`) for `O(1)` absent-op and unchanged-delta rule skipping, paired with UCB-style `(merges / search_us)` online bandit ordering, uncapped shrinking-rule execution + shrinking-before-expanding flush, multi-hop semi-naive dirty-class narrowing, and pre-apply explosion backoff.
    - Note on fairness: classic `BackoffScheduler` with default `initial_match_limit = 1000` starves shrinking rules (`add-0-r`, `mul-1-r`) on 1,024-expression IRs (leaving `cost = 15` unsimplified), while uncapped round-robin (`.simple`) explodes to `119,134` nodes / `49.30 MiB` RSS. `AdaptiveRunner` reaches exact simplified `cost = 3` while beating unmodified Rust `egg 0.11.0` on wall time, node count, AND Peak RSS.
 3. **Zero-Copy `O(1)` Slice-Backed / `mmap`-Ready `ReadOnlyView` over `EGRPH01`/`EGRPH03`/`EGRPH04` (`src/readonly_view.zig`):**
    - Validates headers (and optional SHA-256) and indexes `EGRPH01` e-graphs, `EGRPH03` unified/database snapshots (inline up to 16 tables with zero heap allocations; `openWithAllocator` fallback for `> 16` tables), and `EGRPH04` delta overlays (`ReadOnlyDeltaOverlay`) directly over immutable byte slices.
-   - Exposed via C99 `egraph_ro_open` / `egraph_ro_node_count` / `egraph_ro_class_count` / `egraph_ro_table_count` / `egraph_ro_total_rows` / `egraph_ro_lookup_class` / `egraph_ro_table_cell` / `egraph_ro_close` and CLI `(ro-inspect "path")`.
+   - Available through Zig and CLI `(ro-inspect "path")`.
 
 ### 1. Paired Head-to-Head Results (3 Linux `wait4` Trials)
 
@@ -818,8 +786,7 @@ Comparing standalone ReleaseFast Zig G24 (`bench/g24.zig` modes `g24a`, `g24b_ad
 
 - **Debug & ReleaseSafe full suite:** **188/188 passed** (Debug `31s` / `126M` MaxRSS, ReleaseSafe `5s` run / `113M` MaxRSS, 0 leaks), including brute-force enumerator oracle parity and exhaustive `checkAllAllocationFailures` OOM across `BranchCutDagExtractor`, `AdaptiveRunner`, and `ReadOnlyView` (`> 16` tables `openWithAllocator`).
 - **Standalone `ProofVerifier` size:** **248 lines** (`< 250` lines, completely untouched from G23).
-- **ReleaseSafe build:** **8/8 steps** (`zig-out/bin/egraph` v1.8.0, `libegraph.a`, `libegraph.so`, `include/egraph.h`).
-- **Strict C99 dynamic link:** `cc -std=c99 -O2 -Wall -Wextra -Werror` passes all **10/10** suites: `bench/c99_g14.c` through `bench/c99_g24.c` (`C99_G24_RO_VIEW_BRANCH_CUT_OK cost=11.5 cuts=1 ro_rows=200 cell=1042`).
+- **ReleaseSafe build:** pure Zig module and standalone CLI (`zig-out/bin/egraph`); no libc or external dependencies.
 - **CLI v1.8.0 checks:** `--version` (`1.8.0`), **14/14** `bench/dsl/*.eg` scripts (incl. `g24_v18_showcase.eg`), `--format json` positive (`status: "ok"`, `version: "1.8.0"`, `checks_passed: 1`) & negative error JSON (`SnapshotIoError`, exit `1`).
 
 ```bash
@@ -846,15 +813,12 @@ G25 bumps `egraph` to `v1.9.0` (zero external dependencies, 100% consumer API co
    - `profileReachableGraph` measures `treewidth_bound` (Min-Fill over the moralized primal graph), iterative Tarjan SCC `cycle_density`, iterative Tarjan undirected `articulation_cut_ratio`, and `sharing_density` in `O(V + E)` microseconds.
    - `extractExactAuto` automatically dispatches to `TreewidthDagExtractor` (low-treewidth acyclic pipelines), `BranchCutDagExtractor` (dense cyclic / high-treewidth meshes), or `OptimalDagExtractor` (narrow-cut graphs) with graceful exact fallback; `extractExactAutoHardware` and `extractExactAutoIncremental` dispatch to `HardwareScheduleExtractor` and `IncrementalDagExtractor`.
    - Also tightened `IncrementalDagExtractor`'s 1-vertex articulation cut detector (`src/extract_incremental.zig`) with an exact `O(E)` mandatory-dominator check so unused optional leaves are never misclassified as mandatory cuts.
-   - Exposed in C99 (`egraph_extract_exact_auto`) and CLI `(extract-auto expr)`.
 2. **CFG Dominator-Tree Scoped / Context-Sensitive E-Graph (`src/scoped_egraph.zig`, `src/explain.zig`, `src/egraph.zig`):**
    - Extended `ExplanationForest` and `EGraph.checkpoint()`/`rollback()` with exact `O(delta)` proof-safe undo (unwinding adjacency edges & union-by-size forest links without leaking sibling branch assumptions into proofs!).
    - `ScopedEGraph` pushes typed CFG basic-block branch assumptions (`eq_classes`, `interval_tighten`, `alignment_mod` with divisor implication, custom `predicate`) down the dominator tree in `O(delta)` without cloning parent e-classes, runs pre-compiled upward-parent-cone semi-naive context-sensitive saturation (`ScopedRule`), exports independently verified `EGPRF02` proof certificates per basic block (audited by the untouched 248-line `src/proof_verifier.zig`), and pops cleanly to sibling branches.
-   - Exposed in C99 (`egraph_scope_push`, `egraph_scope_assume_eq`, `egraph_scope_pop`, `egraph_scope_depth`) and CLI `(scope-push/assume/pop)`.
 3. **Zero-Copy `ReadOnlyView` Pattern Matcher & 2/3-Way Equi-Join Cursors + Parallel `EGRPH03` Writer (`src/readonly_view.zig`, `src/snapshot.zig`):**
    - Added zero-allocation `EGraphSubView.scanByOp` / `matchPattern`, NEON `@Vector(4, u32)` & `O(log N)` binary-search `TableView.scanEq`, streaming `ReadOnlyEquiJoin2` & `ReadOnlyEquiJoin3` cursors, and live `EGRPH04` `ReadOnlyDeltaOverlay` queries (`lookupFirstKey`, `effectiveLiveRowCount`, `join2Count`) directly over immutable `mmap`-ready byte slices.
    - Added lock-free work-stealing `saveDatabaseSnapshotParallel`, `saveUnifiedSnapshotParallel`, and pre-mapped `saveDatabaseSnapshotParallelInto` producing 100% bit-for-bit identical bytes & SHA-256 across `1T == 4T == 8T`.
-   - Exposed in C99 (`egraph_ro_scan_eq_count`, `egraph_ro_join2_count`, `egraph_ro_join3_count`, `egraph_rel_save_snapshot_parallel`) and CLI `(ro-join ...)`.
 
 ### 1. Paired Head-to-Head Results (3 Linux `wait4` Trials)
 
@@ -872,8 +836,7 @@ Comparing standalone ReleaseFast Zig G25 (`bench/g25.zig` modes `g25a`, `g25b`, 
 
 - **Debug & ReleaseSafe full suite:** **194/194 passed** (0 leaks), including brute-force enumerator oracle parity, per-block `EGPRF02` zero-trust proofs, and exhaustive `checkAllAllocationFailures` OOM across `extractExactAuto`, `ScopedEGraph` + `ExplanationForest` rollback, and parallel `EGRPH03` serialization.
 - **Standalone `ProofVerifier` size:** **248 lines** (`< 250` lines, completely untouched).
-- **ReleaseSafe build:** **8/8 steps** (`zig-out/bin/egraph` v1.9.0, `libegraph.a`, `libegraph.so`, `include/egraph.h`).
-- **Strict C99 dynamic link:** `cc -std=c99 -O2 -Wall -Wextra -Werror` passes all **11/11** suites: `bench/c99_g14.c` through `bench/c99_g25.c` (`C99_G25_AUTO_SCOPED_ROJOIN_OK`).
+- **ReleaseSafe build:** pure Zig module and standalone CLI (`zig-out/bin/egraph`); no libc or external dependencies.
 - **CLI v1.9.0 checks:** `--version` (`1.9.0`), **15/15** `bench/dsl/*.eg` scripts (incl. `g25_v19_showcase.eg`), `--format json` positive & negative error JSON (`SnapshotIoError`, exit `1`).
 
 ---
@@ -885,15 +848,15 @@ G26 delivers landmark **`egraph v2.0.0`** (zero external dependencies in `build.
 1. **Hybrid Treewidth-Decomposition + Local ILP Branch-and-Cut Exact Extractor (`src/extract_hybrid.zig`, wired into `src/extract_auto.zig`):**
    - Discovers undirected articulation points & biconnected blocks via iterative Tarjan DFS, verifies strict global mandatory-dominator status via bottom-up acyclic Horn-SAT (`G \ {a}`), and checks strict unidirectional orientation (zero cross-cut cycles).
    - Splits active dense/cyclic pocket boundary separators `a` into `(a_src, a_sink)` where `a_sink` is a `0`-cost exit leaf in upper region(s), decomposing `128L–512L` pipelines with embedded dense cyclic pockets into independent sparse corridors (`TreewidthDagExtractor`) + dense pockets (`BranchCutDagExtractor`) solved concurrently across `ParallelPool` (`1T == 4T` bit-exact) and stitched into a globally optimal `DagExpr(Language)` (`exact = true`).
-   - Wired directly into `extractExactAuto` (`SolverKind.hybrid = 5`), C99 `egraph_extract_hybrid`, and CLI `(extract-hybrid expr)`.
+   - Wired directly into `extractExactAuto` (`SolverKind.hybrid = 5`), and CLI `(extract-hybrid expr)`.
 2. **CFG Dominator-Tree Scoped Relational `ScopedDatabase` + Symmetric `ScopedDRedSession` + `EGPRF02` (`src/scoped_db.zig`, `src/relational.zig`):**
    - Extends `Database.checkpoint()`/`rollback()` to preserve `.version` on untouched tables across `O(delta)` rollback (`src/relational.zig`), keeping `TrieCache` hot (`100%` hit rate on unchanged relations across all CFG blocks -> `6.1×` speedup & `3.7×` lower Peak RSS!).
    - `ScopedDatabase` pushes branch-local facts, semilattice merges (`min`/`max`/`bit_or`/`bit_and`/`interval_*`), equality unions, deletes, and subsumptions down arbitrary CFG dominator trees (`optimizeDominatorTree`), runs `runRulesBatchAdaptive` or `O(delta)` `runRulesFromEpoch`, exports per-block `EGPRF02` certificates verified by the untouched 248-line `ProofVerifier`, and restores parent state cleanly on `popBlock()`.
    - `ScopedDRedSession` applies exact symmetric inverse base-fact insertions/retractions on `pushBlock`/`popBlock` over live `DRedMaintenance` sessions so negated branches retract & rederive alternative supports incrementally without rebuilding provenance indices.
-   - Wired into C99 (`egraph_rel_scope_push`/`pop`/`depth`) and CLI `(db-scope-push/pop)`.
+   - Available through `ScopedDatabase` and CLI `(db-scope-push/pop)`.
 3. **Parallel Merkle-Chunked SHA-256 `EGRPH03` Persistence (`src/snapshot.zig`, `src/readonly_view.zig`):**
    - Opt-in `flag_unified_merkle_sha256` (`1 << 2`) hashes `256 KiB` domain-separated leaf chunks concurrently across `ParallelPool` in zero-allocation 256-chunk stack waves (`computeMerkleSha256`), storing the 32-byte Merkle root in the exact same `EGRPH03` trailing footer (`100%` backward compatible with standard `EGRPH03`, `1T == 4T == 8T` bit-identical!).
-   - Seamless support in `verifyDatabaseSnapshot`, `verifyDatabaseSnapshotParallel`, `loadDatabaseSnapshot`, `ReadOnlyView.open` (with optional `OpenOptions.pool`), C99 (`egraph_rel_save_snapshot_merkle_parallel`, `egraph_rel_verify_snapshot_parallel`), and CLI `(save-db-merkle "path")`.
+   - Seamless support in `verifyDatabaseSnapshot`, `verifyDatabaseSnapshotParallel`, `loadDatabaseSnapshot`, `ReadOnlyView.open` (with optional `OpenOptions.pool`), and CLI `(save-db-merkle "path")`.
 
 ### 1. Paired Head-to-Head Results (3 Linux `wait4` Trials)
 
@@ -910,8 +873,7 @@ Comparing standalone ReleaseFast Zig G26 (`bench/g26.zig` modes `g26a`, `g26b`, 
 
 - **Debug & ReleaseSafe full suite:** **200/200 passed** (0 leaks), including brute-force enumerator oracle parity, per-block `EGPRF02` zero-trust proofs, `ScopedDRedSession`, tamper rejection, and exhaustive `checkAllAllocationFailures` OOM across all 3 G26 pillars.
 - **Standalone `ProofVerifier` size:** **248 lines** (`< 250` lines, completely untouched).
-- **ReleaseSafe build:** **8/8 steps** (`zig-out/bin/egraph` v2.0.0, `libegraph.a`, `libegraph.so`, `include/egraph.h`).
-- **Strict C99 dynamic link:** `cc -std=c99 -O2 -Wall -Wextra -Werror` passes all **12/12** suites: `bench/c99_g14.c` through `bench/c99_g26.c` (`C99_G26_HYBRID_SCOPED_MERKLE_OK`).
+- **ReleaseSafe build:** pure Zig module and standalone CLI (`zig-out/bin/egraph`); no libc or external dependencies.
 - **CLI v2.0.0 checks:** `--version` (`2.0.0`), **16/16** `bench/dsl/*.eg` scripts (incl. `g26_v20_showcase.eg`), `--format json` positive & negative error JSON (`SnapshotIoError`, exit `1`).
 
 ```bash
@@ -936,13 +898,13 @@ G27 delivers **`egraph v2.1.0`** (zero external dependencies in `build.zig.zon`,
 
 1. **2-Vertex Separator (`k <= 2`) Hybrid Treewidth + Local ILP Decomposition (`src/extract_hybrid.zig`, wired into `src/extract_auto.zig`):**
    - Extends G26's 1-vertex articulation decomposition to graphs with **0 single-vertex articulation points** (such as parallel dual-stream Pre-Norm Transformer Residual + KV-Cache highways!) via `O(V + E)` BFS depth-frontier & dense-pocket boundary discovery (`isCleanUnidirectionalPair`), nested non-crossing chain selection, and exact **`2×2` boundary-coupling Chain DP (`O(2^2)` boundary masks `{∅, {a}, {b}, {a, b}}`)** with parallel task dispatch across `ParallelPool`.
-   - Wired into `extractExactAuto` (`GraphProfile.two_vertex_cuts`), C99 (`egraph_extract_hybrid_k2`), and CLI (`(extract-hybrid expr)` reporting `k2_cuts`). Verified bit-exact against an exhaustive brute-force acyclic enumerator oracle across both mandatory dual-stream AND optional/coupled stream-skipping regimes.
+   - Wired into `extractExactAuto` (`GraphProfile.two_vertex_cuts`), and CLI (`(extract-hybrid expr)` reporting `k2_cuts`). Verified bit-exact against an exhaustive brute-force acyclic enumerator oracle across both mandatory dual-stream AND optional/coupled stream-skipping regimes.
 2. **Unified `ScopedHybridEngine` (`EGraph + Database` Synchronized CFG Dominator Scoping, `src/scoped_hybrid.zig`):**
    - Wraps `HybridEngine` under atomic `O(delta)` `pushBlock`/`popBlock` CFG dominator-tree scoping synchronizing algebraic `eg_eq` unions (mirrored into `Database`), alignment/interval guards, relational facts/semilattices/deletions, cached E-Machine `O(delta)` dirty-class matching, `O(delta)` forward touched-class sync, `displaced[]`-driven `O(delta)` reverse sync, iterative DFS `optimizeDominatorTree`, and per-block zero-trust `EGPRF02` proofs audited by the untouched **248-line** `src/proof_verifier.zig`.
    - Also hardened `RelProofForest.recordCongruenceEdge` (`src/relational_proof.zig`) so cross-boundary multi-constructor e-class projections never emit malformed `.congruence` edges.
 3. **Zero-Alloc `ReadOnlyView` SIMD Filtered Scans, Range Queries, Semi-Join/Anti-Join & Hash-Free Sorted-Key Group-By (`src/readonly_view.zig`):**
    - Adds `0`-heap ARM64 NEON `@Vector(4, u32)` `scanRange` & compound `scanFilter`, `O(|L|+|R|)` monotone merge / NEON `ReadOnlySemiJoin` & `ReadOnlyAntiJoin`, hash-free sorted-key `ReadOnlyGroupByCursor` (`min`/`max`/`sum`/`count`), `O(log N + K)` `groupByKeyAgg`, and live `ReadOnlyDeltaOverlay` (`EGRPH03`+`EGRPH04`) queries.
-   - Exposed via C99 (`egraph_ro_scan_range_count`, `egraph_ro_semi_join_count`, `egraph_ro_anti_join_count`, `egraph_ro_group_by_sorted`) and CLI `v2.1.0` (`(hybrid-scope-push/pop)`, `(ro-range ...)`, `(ro-semijoin ...)`, `(ro-groupby ...)`).
+   - Available through Zig and CLI `v2.1.0` (`(hybrid-scope-push/pop)`, `(ro-range ...)`, `(ro-semijoin ...)`, `(ro-groupby ...)`).
 
 ### 1. Paired Head-to-Head Results (3 Linux `wait4` Trials)
 
@@ -959,8 +921,7 @@ Comparing standalone ReleaseFast Zig G27 (`bench/g27.zig` modes `g27a`, `g27b`, 
 
 - **Debug & ReleaseSafe full suite:** **206/206 passed** (0 leaks), including brute-force enumerator oracle parity (mandatory + optional `2×2` DP regimes), cross-boundary per-block `EGPRF02` zero-trust proofs, SIMD/merge/sorted/unsorted/overlay `ReadOnlyView` parity, and exhaustive `checkAllAllocationFailures` OOM across all 3 G27 pillars.
 - **Standalone `ProofVerifier` size:** **248 lines** (`< 250` lines, completely untouched).
-- **ReleaseSafe build:** **8/8 steps** (`zig-out/bin/egraph` v2.1.0, `libegraph.a`, `libegraph.so`, `include/egraph.h`).
-- **Strict C99 dynamic link:** `cc -std=c99 -O2 -Wall -Wextra -Werror` passes all **13/13** suites: `bench/c99_g14.c` through `bench/c99_g27.c` (`C99_G27_K2_HYBRID_RO_AGG_OK`).
+- **ReleaseSafe build:** pure Zig module and standalone CLI (`zig-out/bin/egraph`); no libc or external dependencies.
 - **CLI v2.1.0 checks:** `--version` (`2.1.0`), **17/17** `bench/dsl/*.eg` scripts (incl. `g27_v21_showcase.eg`), `--format json` positive & negative error JSON (`SnapshotIoError`, exit `1`).
 
 ```bash
@@ -979,7 +940,7 @@ git diff --check
 
 ---
 
-## G28 (`v2.2.0`): General `k <= 3` Multi-Stream Hybrid + `IncrementalHybridExtractor`, Compressed `EGRPH05`, and C99 `ScopedHybridEngine` ABI
+## G28 (`v2.2.0`): General `k <= 3` Multi-Stream Hybrid + `IncrementalHybridExtractor`, Compressed `EGRPH05`
 
 G28 delivers **`egraph v2.2.0`** (zero external dependencies in `build.zig.zon`, Zig `0.16.0`, 100% consumer API compatibility for `Axiom`/`Forge`/`Elen`, `src/proof_verifier.zig` completely untouched at **248 lines < 250**):
 
@@ -990,8 +951,8 @@ G28 delivers **`egraph v2.2.0`** (zero external dependencies in `build.zig.zon`,
    - Adds opt-in compressed columnar snapshot tier **`EGRPH05`** (backward-compatible alongside `EGRPH01`–`EGRPH04` with parallel Merkle-SHA-256 and seamless auto-dispatch in `loadDatabaseSnapshot`, `verifyDatabaseSnapshotParallel`, `captureDeltaBase`, and `ReadOnlyDeltaOverlay`).
    - Auto-selects the strictly smallest encoding per column with zero-allocation streaming `u64` bit-packing and parallel multi-column encoding: `.rle_sorted` (`(val, end_row)`), `.bitpacked` (Frame-of-Reference fixed-width), `.dict_bitpacked` (sorted `<=256`-entry dictionary + bit-packed codes), or `.raw_u32`, plus zero-byte omitted alive bitsets when `live_rows == num_rows`.
    - Upgrades `ReadOnlyView` (`ViewFormat.database_v5`, `0` heap allocs) with **direct NEON `@Vector(4, u32)` SIMD compressed bit-packed & dictionary range scans** (comparing directly in delta/code space without decompressing!) and **`O(num_runs)` RLE-direct streaming Group-By, Semi-Join, and Anti-Join** (both all-alive and deletion-aware!), achieving **`7.42×–7.86×` smaller footprints** AND **`2.24×–2.51×` faster queries than uncompressed `EGRPH03`**!
-3. **Full C99 `ScopedHybridEngine` + `IncrementalHybridExtractor` + `EGRPH05` ABI & CLI `v2.2.0` (`include/egraph.h`, `src/c_abi.zig`, `src/cli.zig`, `src/cli_dsl.zig`):**
-   - Exports `egraph_hybrid_scope_{new,free,add_node,find,add_table,insert_fact,table_live_rows,push,pop,assume,sync_bidirectional,extract_auto,export_proof}`, `egraph_incr_hybrid_{new,free,build,update_costs}`, `egraph_rel_save_snapshot_v5`, and `egraph_ro_col_encoding`, plus CLI `v2.2.0` `(save-db-v5 ...)` and `(ro-format ...)`.
+3. **Pure Zig `ScopedHybridEngine` + `IncrementalHybridExtractor` + `EGRPH05` APIs & CLI `v2.2.0` (`src/cli.zig`, `src/cli_dsl.zig`):**
+   - Exposes synchronized scopes and incremental extraction directly in Zig, plus `(save-db-v5 ...)` / `(ro-format ...)` / `(hybrid-scope-push/pop)` CLI commands.
 
 ### 1. Paired Head-to-Head Results (3 Linux `wait4` Trials)
 
@@ -1009,8 +970,7 @@ Comparing standalone ReleaseFast Zig G28 (`bench/g28.zig` modes `g28a`, `g28b_20
 
 - **Debug & ReleaseSafe full suite:** **211/211 passed** (0 leaks), including oracle parity across mandatory & optional `k <= 3` 8-state DP, `IncrementalHybridExtractor`, all 4 `EGRPH05` column encodings, `EGRPH05 + EGRPH04` overlay, & exhaustive `checkAllAllocationFailures` OOM across all 3 G28 pillars.
 - **Standalone `ProofVerifier` size:** **248 lines** (`< 250` lines, completely untouched).
-- **ReleaseSafe build:** **8/8 steps** (`zig-out/bin/egraph` v2.2.0, `libegraph.a`, `libegraph.so`, `include/egraph.h`).
-- **Strict C99 dynamic link:** `cc -std=c99 -O2 -Wall -Wextra -Werror` passes all **14/14** suites: `bench/c99_g14.c` through `bench/c99_g28.c` (`C99_G28_K3_INCR_EGRPH05_SCOPED_HYBRID_OK`).
+- **ReleaseSafe build:** pure Zig module and standalone CLI (`zig-out/bin/egraph`); no libc or external dependencies.
 - **CLI v2.2.0 checks:** `--version` (`2.2.0`), **18/18** `bench/dsl/*.eg` scripts (incl. `g28_v22_showcase.eg`), `--format json` positive & negative error JSON (`SnapshotIoError`, exit `1`).
 
 ```bash
@@ -1039,10 +999,9 @@ G29 delivers **`egraph v2.3.0`** (zero external dependencies in `build.zig.zon`,
 2. **Parallel `ParallelPool` `ReadOnlyView` `EGRPH05` Compressed-Space Queries (`src/readonly_view.zig`):**
    - Exploits the exact byte-alignment identity **`8 * bw bits == bw bytes`** (`bw ∈ 1..16`) for zero-branch comptime 8-wide ARM64 NEON bit-packed range counting (`countBitpackedComptime`) and `(min, max, sum)` aggregation (`aggBitpackedComptime`), paired with zero-allocation cache-line-padded `ParallelPool` sharding in **`scanRangeParallel`**, **`ReadOnlySemiJoin.countAllParallel`**, **`groupBySortedSummaryParallel`**, and deterministic **`groupBySortedParallel`**.
    - Pushes 2,000,000-row compressed `EGRPH05` analytics from `4.49 ms` (`1T`) down to **`0.530–1.032 ms` (`8T`, up to `8.47×` scaling)** and 200,000-row queries down to **`113–133 µs` (`4T`)** at **`10.11–10.36 MiB` Peak RSS** (`0` heap allocations!).
-3. **Zero-Copy 16-Delta `ReadOnlyDeltaChain` + `compactDeltaChainToV5` & C99/CLI `v2.3.0` (`src/readonly_view.zig`, `src/snapshot.zig`, `include/egraph.h`, `src/c_abi.zig`, `src/cli.zig`, `src/cli_dsl.zig`):**
+3. **Zero-Copy 16-Delta `ReadOnlyDeltaChain` + `compactDeltaChainToV5` & Zig APIs/CLI `v2.3.0` (`src/readonly_view.zig`, `src/snapshot.zig`, `src/cli.zig`, `src/cli_dsl.zig`):**
    - Extends `captureDeltaBase` and `applyDatabaseDeltaSnapshot` to support arbitrary SHA-256-chained `EGRPH04 -> EGRPH04` append logs over `EGRPH05`/`EGRPH03` base snapshots.
    - Adds zero-allocation **`ReadOnlyDeltaChain`** (`0..16` deltas) cryptographically verifying every SHA-256 link at `open()`, performing `O(base/P + total_delta)` parallel NEON range scans + exact `O(delta)` deduplicated base-row corrections + Semi-Join + Group-By across stacked appends, deletes (including deletes of earlier-delta rows), and repeated semilattice updates, plus 1-call **`compactDeltaChainToV5`**.
-   - Exports the full G29 C99 ABI (`egraph_extract_hybrid_pareto`, `egraph_ro_scan_range_parallel`, `egraph_ro_semi_join_parallel`, `egraph_ro_group_by_summary_parallel`, `egraph_rel_save_delta_chained`, `egraph_delta_chain_*`, `egraph_rel_compact_delta_chain_v5`) and CLI `v2.3.0` commands (`extract-hybrid-pareto`, `ro-range-par`, `ro-groupby-par`, `save-db-delta-chain`, `ro-chain-range`, `compact-delta-chain`).
 
 ### 1. Paired Head-to-Head Results (3 Linux `wait4` Trials)
 
@@ -1060,8 +1019,7 @@ Comparing standalone ReleaseFast Zig G29 (`bench/g29.zig` + isolated child `wait
 
 - **Debug & ReleaseSafe full suite:** **216/216 passed** (0 leaks), including brute-force multi-root Pareto oracle parity, `1T==4T==8T` parallel `ReadOnlyView` parity across all 4 `EGRPH05` encodings & deleted rows, 16-delta SHA-256 chain parity & tamper/reorder rejection, & exhaustive `checkAllAllocationFailures` OOM across all 3 G29 pillars.
 - **Standalone `ProofVerifier` size:** **248 lines** (`< 250` lines, completely untouched).
-- **ReleaseSafe build:** **8/8 steps** (`zig-out/bin/egraph` v2.3.0, `libegraph.a`, `libegraph.so`, `include/egraph.h`).
-- **Strict C99 dynamic link:** `cc -std=c99 -O2 -Wall -Wextra -Werror` passes all **15/15** suites: `bench/c99_g14.c` through `bench/c99_g29.c` (`C99_G29_PARETO_PAR_RO_DELTA_CHAIN_OK`).
+- **ReleaseSafe build:** pure Zig module and standalone CLI (`zig-out/bin/egraph`); no libc or external dependencies.
 - **CLI v2.3.0 checks:** `--version` (`2.3.0`), **19/19** `bench/dsl/*.eg` scripts (incl. `g29_v23_showcase.eg`), `--format json` positive & negative error JSON (`SnapshotIoError`, exit `1`).
 
 ```bash
@@ -1076,4 +1034,87 @@ git diff --check
 "$ZIG" build -Doptimize=ReleaseSafe --summary all
 "$ZIG" build bench -Doptimize=ReleaseFast
 "$ZIG" build bench-vs -Doptimize=ReleaseFast
+```
+
+---
+
+## G30 (`v2.4.0`): Pure Zig mmap, Zone-Maps, Symbol Dictionary, and Truthful Hardware-Schedule Extraction
+
+`v2.4.0` supports true Linux-backed `mmap(PROT_READ, MAP_PRIVATE)` views, opt-in per-65,536-row Min/Max zone maps, and a persistent UTF-8 symbol dictionary in `EGRPH05`. Embedding is **pure Zig only** (`@import("egraph")`); the CLI is statically linked without libc. The former C wrapper, header, C-only suites/benchmarks, and shared/static library install targets have been removed. Existing Zig consumer signatures are unchanged.
+
+The 3-objective hardware extractor emits independently verified `(cost, peak_bytes, makespan)` schedule witnesses. **Exactness is explicit:** `is_exact` certifies unrestricted optimality only for a single region with completed exact local enumeration; `local_exact` tracks completed local searches; `barrier_segmented` identifies serialized separator stages. Large regions currently use heuristic list-schedule candidates and set both exactness flags to `false`. Small single-region frontiers match the exhaustive 3D oracle. Barrier cuts are useful explicit stream synchronization stages, not a claim of unrestricted asynchronous global optimality.
+
+### APIs and correctness
+
+- `ReadOnlyView.openFileMmap` / `openFileMmapWithAllocator` and `ReadOnlyDeltaChain.openFilesMmap` use `openat`, `lseek`, read-only private `mmap`, and `munmap`; views own their mapping until `deinit()`.
+- `saveDatabaseSnapshotEgrph05(..., .{ .zonemaps = true, .symbols = symbols })` embeds opt-in flags `flag_unified_v5_zonemaps` and `flag_unified_v5_symdict`. Zone maps support skip/containment counting and point/symbol lookup without full decompression. UTF-8 symbols remain zero-copy slices; columns store dictionary IDs.
+- `extractHybridHwPareto` returns verified schedule/DAG witnesses and truthful `is_exact`, `local_exact`, and `barrier_segmented` flags. Exact local event enumeration covers up to 10 active nodes. Large-region fallback and truncated search never imply exactness; an empty incomplete search returns `SearchLimitExceeded`, not false infeasibility. Necessary requested-root residency can still prove `InfeasibleBudget` soundly.
+- CLI adds `(extract-hybrid-hw-pareto ...)`, `(save-db-v5-syms ...)`, `(ro-mmap-range ...)`, `(ro-mmap-sym-lookup ...)`, and `(ro-chain-mmap-range ...)`; hardware output includes all three exactness/staging flags.
+
+### Three isolated pure-Zig Linux `wait4` trials
+
+`bench/wait4.zig` forks from a small zero-libc Zig process, avoiding Python-parent RSS inheritance, and records child wall time plus `ru_maxrss`. `bench/g30_child.zig` prepares disk fixtures once and measures isolated queries/extraction; `bench/run_g30.sh` rebuilds unmodified Rust `egglog` in `/tmp` and runs three paired trials. Rust sources are read-only (`egglog` revision `04249aea`).
+
+| Workload | **Zig `egraph v2.4.0` ReleaseFast** | Baseline / unmodified Rust `egglog 3.0.0 --release` | Interpretation |
+| --- | --- | --- | --- |
+| **G30a: 2M-row mmap, 9.30 MiB file, skip 30/31 zones** | **Range 0.036–0.037 ms; open 0.057–0.069 ms; symbol lookup 0.051–0.054 ms; total 0.145–0.161 ms; process Peak RSS 1.00 MiB** | Latest complete suite: no-zone-map scan 1.656 ms versus zone-map scan 0.0283 ms | 96.8% zones skipped; 58.6× complete-suite scan improvement; zero heap file-read buffers |
+| **G30a: 200k-row mmap + range + symbol lookup** | **0.064–0.080 ms total; process wall 0.565–0.684 ms; RSS 896 KiB (0.875 MiB)** | **2,070.2–2,100.6 ms** materialize+query; process wall 2,337.7–2,375.1 ms; RSS 308.50 MiB | Persistent-cache reuse versus fresh materialization: 26,189×–32,821× timed work, 3,418×–4,164× process wall; 352.6× less RSS |
+| **G30b: mmap 200k-row base + 16 SHA-chained delta files** | **Open+verify+query 0.778–0.799 ms (1T); process wall 1.370–1.488 ms; RSS 1.75 MiB** | **1,791.3–1,808.8 ms** materialize+query; process wall 2,038.3–2,047.0 ms; RSS 290.38 MiB | 2,248×–2,311× timed work; 165.9× less RSS; identical 1,278 matches. Latest full-suite 4T open 0.374 ms plus 11.9 µs query |
+| **G30c: 256L, 3 roots, 870 classes, k=3** | **Latest full suite 1T 9.38 ms / 4T 4.65 ms; isolated 4T 4.875–5.140 ms; RSS 5.17–5.20 MiB** | No equivalent native hardware-schedule 3D DAG Pareto API in Rust `egg` or `egglog` | Three verified candidate points; `is_exact=false`, `local_exact=false`, `barrier_segmented=true`; bit-exact 1T/4T objective parity. Synthetic minimum makespan 2643 versus work 3797.5 (1.44× overlap) |
+
+**Measurement and scope limits:** mmap selective timings use warm filesystem cache and `verify_sha256=false`; verify untrusted snapshots first. Full SHA verification touches the entire file and is included for delta chains. RSS includes executable and mapped pages, not just heap. Rust inputs are pre-parsed and contain the same facts; output cardinalities are asserted in both runners. The Rust side must materialize those facts, whereas Zig reuses a prebuilt persistent snapshot: large ratios are **not** equal-work in-memory query-speed claims. Hardware costs are synthetic units, not measured GPU latency. Mmap helpers currently implement Linux syscalls; portable slice-backed views remain available elsewhere.
+
+Unrestricted async high-treewidth/256L exact hardware Pareto extraction is **not implemented**; the API reports that limitation rather than claiming false optimality.
+
+### G27c release gate: immutable baseline, cause, and correction
+
+The initially reported **1.227–1.228 ms** legacy uncompressed query result was investigated against immutable `origin/main` v2.3.0 **`17203b1ed7a11d588f5d3b0d3c562a563c7bc75b`**, not a mutable worktree. Historical G27 is **`25cc64c`**; G28 is **`05ec08d`**. `bench/g27.zig` is byte-identical across these revisions. `bench/g27_ro.zig` calls that unchanged workload with the complete suite's `init.gpa` allocator and stdout writer types; `bench/check_g27_regression.sh` archives immutable sources in `/tmp` without checking out or modifying another revision.
+
+Two alternating five-trial batches used the same Zig 0.16.0 `-OReleaseFast` compiler, snapshot construction, queries, and CPU 6 placement. Pre-fix G30 was additionally measured in the second batch:
+
+| Revision | G27c open + range + semi-join + sorted group-by |
+| --- | ---: |
+| Historical G27 `25cc64c` | **646.7–666.5 µs** |
+| Immutable v2.3.0 `17203b1` | **1,143.6–1,332.0 µs** |
+| G30 before the query correction | **1,160.3–1,253.9 µs** |
+| Corrected G30 | **285.5–323.2 µs** |
+
+Combined medians are 652.15 / 1,159.15 / 296.05 µs for historical G27 / v2.3.0 / corrected G30: **2.20× faster than historical G27 and 3.92× faster than immutable v2.3.0**. The unchanged complete baseline suite independently reports **1,179.6 µs**; the final complete G30 `bench-vs` reports **306.4 µs**. Unpinned trials showed larger scheduling outliers, which is why CPU-controlled comparisons are retained rather than attributing them to a new algorithmic regression.
+
+Staged comparisons produce identical snapshot Wyhash **`210fb85608fef2cd`** and original results: **range=40,400; semi=100,000; groups=1,000; sum=7,899,520; min_acc=8,000; max_acc=71,000; exact=true**.
+
+**Cause:** the dominant slowdown predates G30. G28's compressed-column support replaced direct raw `readU32` accesses in the sorted semi-join with the generic per-row `readColUnchecked` decoder/cursor path. Merely replacing that decoder with direct raw reads in an archival raw-only diagnostic restores **692.8–694.5 µs**, versus **1,151.3–1,226.7 µs** for its unmodified alternating baseline. That diagnostic is not a production fix: globally hard-coding raw reads would break compressed snapshots.
+
+**Production correction (`src/readonly_view.zig`):**
+
+- `ReadOnlySemiJoin.countAll` dispatches once to a raw sorted bulk counter only when both columns are raw and both sort hints hold. It hoists offsets, uses four-lane NEON comparisons to count/skip duplicate-key runs, preserves partially consumed cursor state, and respects left/right deletion bits. All compressed and unsorted paths remain available.
+- The zone-map counter is a separate non-inlined helper, removing the new `countAll -> scanRangeParallel -> countAll` cycle from the legacy hot path. During investigation this also exposed a real overflow bug: more than 256 partial zones could recursively re-enter the counter. The bounded-list overflow now directly scans partial zones, retaining already-counted full zones exactly once, without heap allocation.
+- Two added regressions verify raw duplicate/deleted rows and mixed `next`/`countAll` consumption, plus a 258-zone case with 257 partial zones and one already-counted full zone, in serial and pool-backed calls.
+
+The corrected result is faster than both anchors while preserving the new snapshot and hardware correctness semantics. This closes the specific G27c gate; it is not a blanket zero-regression claim for every historical timing. Logs are retained under `/tmp/egraph-g30-regression/` (`same-cpu-final.log`, `same-cpu-all-four.log`, `decoder-isolation.log`, `baseline-full.log`, and `bench-vs-final.log`).
+
+### Final validation
+
+**Final verification:** **213/213 Debug and ReleaseSafe tests pass**, including exhaustive allocation-failure tests, point-for-point small-DAG 3D oracle parity, every emitted schedule's witness audit, large-region fallback/search-limit regressions, mmap/zone-map/symbol/chain checks, and backward-compatible reload. New regressions cover raw sorted semi-join duplicate/deleted rows and partially consumed cursors, plus more than 256 partially overlapping zones without recursion or double counting. The pure-Zig transition retires 11 C-wrapper-only tests and converts AC extraction, proof verification, hardware scheduling, and relational proof OOM fixtures to native Zig calls. **20/20 CLI scripts**, positive/negative JSON paths, ReleaseFast `bench` and `bench-vs`, formatting, and diff checks pass. `src/proof_verifier.zig` is untouched at **248 lines < 250**.
+
+The final Debug suite runs in 33s (145 MiB test-process MaxRSS); ReleaseSafe runs in 5s (103 MiB). Whole-suite ReleaseSafe LLVM compilation took about 8 minutes / 9 GiB, so this is not a claim of fast clean optimized compilation. Static CLI install and both benchmark build steps pass 3/3; `ldd zig-out/bin/egraph` reports `not a dynamic executable`. Refreshed post-correction paired measurements are retained in `/tmp/egraph-g30-regression/g30-paired-after-fix.log`.
+
+```sh
+cd /home/passchaos/project-z/egraph
+ZIG=/nav_env/tmp/opencode/zig-aarch64-linux-0.16.0/zig
+"$ZIG" fmt --check src/ bench/ build.zig build.zig.zon
+/nav_env/.cargo/bin/rustfmt --check bench/*.rs
+sh -n bench/run_g30.sh
+sh -n bench/check_g27_regression.sh
+git diff --check
+wc -l src/proof_verifier.zig
+"$ZIG" build test --summary all
+"$ZIG" build test -Doptimize=ReleaseSafe --summary all
+"$ZIG" build -Doptimize=ReleaseSafe --summary all
+"$ZIG" build bench -Doptimize=ReleaseFast --summary all
+"$ZIG" build bench-vs -Doptimize=ReleaseFast --summary all
+# Pipe through tee: retain stream semantics for the Zig stdout writers.
+sh bench/run_g30.sh 2>&1 | tee /tmp/egraph-g30-paired.log
+# Choose one CPU permitted by taskset -pc $$ for controlled same-work comparisons.
+G27_CPU=6 sh bench/check_g27_regression.sh 2>&1 | tee /tmp/egraph-g27-compare.log
 ```

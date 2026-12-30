@@ -8,7 +8,6 @@ const pc = eg.proof_cert;
 const pv = eg.proof_verifier;
 const fj = eg.free_join;
 const rel = eg.relational;
-const c = eg.c_abi;
 
 // ============================================================================
 // 1. G18 Pillar 1: Adaptive Cardinality & Selectivity-Guided FreeJoin Planner
@@ -95,7 +94,7 @@ test "G18 Adaptive FreeJoin planner avoids Cartesian spikes, honors constant sel
 }
 
 // ============================================================================
-// 2. G18 Pillar 2: EGPRF02 Proof-Producing AcEGraph & SlottedEGraph + Zero-Trust Verifier + C99 ABI
+// 2. G18 Pillar 2: EGPRF02 Proof-Producing AcEGraph & SlottedEGraph + Zero-Trust Verifier
 // ============================================================================
 
 const OpConst: u16 = 0;
@@ -138,9 +137,9 @@ test "G18 EGPRF02 AcEGraph & SlottedEGraph proof export, binary roundtrip, S-exp
 
     const ac_bytes = try pc.saveProofCert(testing.allocator, &ac_cert);
     defer testing.allocator.free(ac_bytes);
-    const cabi_ac = try c.verifyProofCertWithAllocator(testing.allocator, ac_bytes);
-    try testing.expectEqual(@as(u32, 2), cabi_ac.version);
-    try testing.expectEqual(@as(usize, 1), cabi_ac.ac_steps);
+    const pv_ac = try pv.verifyProofBytes(testing.allocator, ac_bytes, &.{});
+    try testing.expectEqual(@as(u32, 2), pv_ac.version);
+    try testing.expectEqual(@as(usize, 1), pv_ac.ac_steps_checked);
 
     const ac_sexpr = try pc.formatProofSExpr(testing.allocator, &ac_cert, &.{ "const", "sym", "add" });
     defer testing.allocator.free(ac_sexpr);
@@ -186,8 +185,8 @@ test "G18 EGPRF02 AcEGraph & SlottedEGraph proof export, binary roundtrip, S-exp
 
     const sl_bytes = try pc.saveProofCert(testing.allocator, &sl_cert);
     defer testing.allocator.free(sl_bytes);
-    const cabi_sl = try c.verifyProofCertWithAllocator(testing.allocator, sl_bytes);
-    try testing.expectEqual(@as(usize, 1), cabi_sl.alpha_steps);
+    const pv_sl = try pv.verifyProofBytes(testing.allocator, sl_bytes, &.{});
+    try testing.expectEqual(@as(usize, 1), pv_sl.alpha_steps_checked);
 
     // Forged alpha proof swapping bound vars (`λ$5. λ$6. add($6, add($5, $9))`) MUST be rejected!
     const bad_sl = [_]pc.ExprTermNode{
@@ -242,7 +241,7 @@ fn egprf02OomFixture(allocator: Allocator) !void {
     defer cert.deinit(allocator);
     const bytes = try pc.saveProofCert(allocator, &cert);
     defer allocator.free(bytes);
-    _ = try c.verifyProofCertWithAllocator(allocator, bytes);
+    _ = try pv.verifyProofBytes(allocator, bytes, &.{});
 
     var sg = eg.SlottedEGraph.init(allocator);
     defer sg.deinit();
@@ -258,10 +257,10 @@ fn egprf02OomFixture(allocator: Allocator) !void {
     defer scert.deinit(allocator);
     const sbytes = try pc.saveProofCert(allocator, &scert);
     defer allocator.free(sbytes);
-    _ = try c.verifyProofCertWithAllocator(allocator, sbytes);
+    _ = try pv.verifyProofBytes(allocator, sbytes, &.{});
 }
 
-test "OOM safety: G18 EGPRF02 AcEGraph, SlottedEGraph, and C99 egraph_verify_proof_cert" {
+test "OOM safety: G18 EGPRF02 AcEGraph, SlottedEGraph, and zero-trust ProofVerifier" {
     try testing.checkAllAllocationFailures(testing.allocator, egprf02OomFixture, .{});
 }
 

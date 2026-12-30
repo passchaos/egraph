@@ -2144,7 +2144,7 @@ pub fn main(init: std.process.Init) !void {
         });
     }
 
-    try out.print("\n--- G11 Multi-Budget [SMEM, Regs, Scratch], Treewidth DP (64L/128L) & C-ABI ---\n", .{});
+    try out.print("\n--- G11 Multi-Budget [SMEM, Regs, Scratch], Treewidth DP (64L/128L) ---\n", .{});
 
     // G11a: Multi-Dimensional 3D `[SMEM, Regs, Workspace]` exact extraction (8-layer GPU pipeline)
     {
@@ -2311,40 +2311,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    // G11c: C-ABI End-to-End Round-Trip (`add` + `extract_dag` + `save/load_snapshot`)
-    {
-        const c_abi = eg.c_abi;
-        const runs: usize = 50;
-        var total_ns: u64 = 0;
-        for (0..runs) |_| {
-            const t0 = Io.Clock.awake.now(io);
-            const h = c_abi.egraph_new().?;
-            const a = c_abi.egraph_add_node(h, 0, 1, null, 0);
-            const b = c_abi.egraph_add_node(h, 0, 2, null, 0);
-            const chs = [_]u32{ a, b };
-            const s1 = c_abi.egraph_add_node(h, 2, 0, &chs, 2);
-            const s2 = c_abi.egraph_add_node(h, 3, 0, &chs, 2);
-            _ = c_abi.egraph_union(h, s1, s2);
-            _ = c_abi.egraph_rebuild(h);
-            const rts = [_]u32{s1};
-            const costs = [_]f64{ 0.0, 0.0, 10.0, 4.0 };
-            var er: c_abi.EGraphExtractResult = .{};
-            _ = c_abi.egraph_extract_dag(h, &rts, 1, &costs, costs.len, &er);
-            c_abi.egraph_extract_result_free(&er);
-            var sp: ?[*]u8 = null;
-            var sl: usize = 0;
-            _ = c_abi.egraph_save_snapshot(h, &sp, &sl);
-            const h2 = c_abi.egraph_load_snapshot(sp, sl).?;
-            c_abi.egraph_bytes_free(sp, sl);
-            c_abi.egraph_free(h2);
-            c_abi.egraph_free(h);
-            total_ns += elapsedNs(t0, Io.Clock.awake.now(io));
-        }
-        const avg_us = @as(f64, @floatFromInt(total_ns)) / @as(f64, @floatFromInt(runs)) / 1e3;
-        try out.print("G11c.C-ABI End-to-End (+Extract+Snapshot):  {d:7.1} us\n", .{avg_us});
-    }
-
-    try out.print("\n--- G12 EGRPH02 Slotted Snapshot, Parallel 256L/512L Treewidth DP & Extended C-ABI ---\n", .{});
+    try out.print("\n--- G12 EGRPH02 Slotted Snapshot & Parallel 256L/512L Treewidth DP ---\n", .{});
 
     // G12a: `EGRPH02` Slotted E-Graph Binary Snapshot (`save`, `sha256 verify`, `load`)
     {
@@ -2503,55 +2470,6 @@ pub fn main(init: std.process.Init) !void {
                 last_st,
             });
         }
-    }
-
-    // G12c: Extended C99 ABI (`extract_optimal` + 3D `extract_multi_budget` + `extract_treewidth` + `verify_snapshot`)
-    {
-        const c_abi = eg.c_abi;
-        const h = c_abi.egraph_new().?;
-        defer c_abi.egraph_free(h);
-        var cur = c_abi.egraph_add_node(h, 0, 0, null, 0);
-        for (0..8) |_| {
-            const ch = [_]u32{cur};
-            const a = c_abi.egraph_add_node(h, 1, 0, &ch, 1);
-            const b = c_abi.egraph_add_node(h, 2, 0, &ch, 1);
-            const c = c_abi.egraph_add_node(h, 3, 0, &ch, 1);
-            const d = c_abi.egraph_add_node(h, 4, 0, &ch, 1);
-            _ = c_abi.egraph_union(h, a, b);
-            _ = c_abi.egraph_union(h, a, c);
-            _ = c_abi.egraph_union(h, a, d);
-            cur = a;
-        }
-        _ = c_abi.egraph_rebuild(h);
-        const rts = [_]u32{cur};
-        const costs = [_]f64{ 0.0, 10.0, 11.0, 16.0, 24.0 };
-        const res3d = [_]f64{ 0, 0, 0, 48, 64, 64, 20, 120, 64, 28, 80, 40, 12, 48, 16 };
-        const mt = [_]f64{ 227, 560, 384 };
-        const mn = [_]f64{ 48, 112, 64 };
-
-        var sp: ?[*]u8 = null;
-        var sl: usize = 0;
-        _ = c_abi.egraph_save_snapshot(h, &sp, &sl);
-        defer c_abi.egraph_bytes_free(sp, sl);
-
-        const runs: usize = 20;
-        var total_ns: u64 = 0;
-        for (0..runs) |_| {
-            const t0 = Io.Clock.awake.now(io);
-            var opt: c_abi.EGraphExtractResult = .{};
-            _ = c_abi.egraph_extract_optimal(h, &rts, 1, &costs, costs.len, 10, &opt);
-            c_abi.egraph_extract_result_free(&opt);
-            var mb: c_abi.EGraphMultiBudgetResult = .{};
-            _ = c_abi.egraph_extract_multi_budget(h, &rts, 1, &costs, costs.len, &res3d, 3, &mt, &mn, &mb);
-            c_abi.egraph_multi_budget_result_free(&mb);
-            var tw: c_abi.EGraphTreewidthResult = .{};
-            _ = c_abi.egraph_extract_treewidth(h, &rts, 1, &costs, costs.len, 10, &tw);
-            c_abi.egraph_treewidth_result_free(&tw);
-            _ = c_abi.egraph_verify_snapshot(sp, sl);
-            total_ns += elapsedNs(t0, Io.Clock.awake.now(io));
-        }
-        const avg_us = @as(f64, @floatFromInt(total_ns)) / @as(f64, @floatFromInt(runs)) / 1e3;
-        try out.print("G12c.Extended C-ABI (Opt+3DMB+TW+Verify):   {d:7.1} us\n", .{avg_us});
     }
 
     try out.print("\n--- G13 Cost-Guided GuidedRunner, Incremental 256-Binder Slotted & CLI Exact Extraction ---\n", .{});
@@ -2896,5 +2814,6 @@ pub fn main(init: std.process.Init) !void {
     try @import("g27.zig").run(gpa, io, out);
     try @import("g28.zig").run(gpa, io, out);
     try @import("g29.zig").run(gpa, io, out);
+    try @import("g30.zig").run(gpa, io, out);
     try out.flush();
 }

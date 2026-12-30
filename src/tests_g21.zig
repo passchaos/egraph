@@ -4,7 +4,6 @@ const Allocator = std.mem.Allocator;
 const eg = @import("root.zig");
 const Id = eg.Id;
 const rel = eg.relational;
-const c = eg.c_abi;
 
 // ============================================================================
 // Pillar 1: Exact Multi-Objective Pareto Frontier DAG Extractor
@@ -210,24 +209,9 @@ fn oomParetoExtract(allocator: Allocator) !void {
     var fr = try eg.extractParetoFrontier(ParetoLang, eg.NoAnalysis, ParetoCost, allocator, &g, &cf, &.{g.find(f1)}, .{});
     defer fr.deinit(allocator);
     try testing.expectEqual(@as(usize, 3), fr.points.len);
-
-    // Also cover C99 Pareto ABI path under OOM!
-    const h = try c.createHandle(allocator);
-    defer c.destroyHandle(h);
-    const cx = try h.egraph.add(.{ .op = 0, .arity = 0 });
-    const cf1 = try h.egraph.add(.{ .op = 1, .arity = 1, .children_buf = .{ cx, .invalid, .invalid, .invalid } });
-    const cs1 = try h.egraph.add(.{ .op = 2, .arity = 1, .children_buf = .{ cx, .invalid, .invalid, .invalid } });
-    _ = try h.egraph.union_(cf1, cs1);
-    _ = try h.egraph.rebuild();
-    const costs = [_]f64{ 0.0, 10.0, 20.0 };
-    const outs = [_]u64{ 64, 64, 64 };
-    const scrs = [_]u64{ 0, 160, 32 };
-    var cres = try c.extractParetoWithAllocator(allocator, h, &.{@intFromEnum(cf1)}, &costs, &outs, &scrs, &.{}, .{});
-    defer c.freeParetoResultWithAllocator(allocator, &cres);
-    try testing.expectEqual(@as(usize, 2), cres.num_points);
 }
 
-test "OOM safety: G21 Exact Pareto Frontier & C99 egraph_extract_pareto" {
+test "OOM safety: G21 Exact Pareto Frontier" {
     try testing.checkAllAllocationFailures(testing.allocator, oomParetoExtract, .{});
 }
 
@@ -499,30 +483,32 @@ test "G21 Rule-indexed Relational Database emits congruence-compressed EGPRF02 v
 }
 
 fn oomRelationalProof(allocator: Allocator) !void {
-    const h = try c.createRelDb(allocator);
-    defer c.destroyRelDb(h);
-    try h.db.enableProofs();
-    const t_num = try h.db.addTable(.{ .name = "Num", .arity = 2, .n_keys = 1, .eq_sort_mask = 0b10, .merge = .union_val });
-    const t_neg = try h.db.addTable(.{ .name = "Neg", .arity = 2, .n_keys = 1, .eq_sort_mask = 0b11, .merge = .union_val });
-    try h.db.registerProofTermTable(.{ .table = t_num, .op = 0, .output_col = 1, .payload_col = 0, .child_col_mask = 0 });
-    try h.db.registerProofTermTable(.{ .table = t_neg, .op = 2, .output_col = 1, .child_col_mask = 0b01 });
+    var db = rel.Database.init(allocator);
+    defer db.deinit();
+    try db.enableProofs();
+    const t_num = try db.addTable(.{ .name = "Num", .arity = 2, .n_keys = 1, .eq_sort_mask = 0b10, .merge = .union_val });
+    const t_neg = try db.addTable(.{ .name = "Neg", .arity = 2, .n_keys = 1, .eq_sort_mask = 0b11, .merge = .union_val });
+    try db.registerProofTermTable(.{ .table = t_num, .op = 0, .output_col = 1, .payload_col = 0, .child_col_mask = 0 });
+    try db.registerProofTermTable(.{ .table = t_neg, .op = 2, .output_col = 1, .child_col_mask = 0b01 });
 
-    const a = try h.db.makeId();
-    const b = try h.db.makeId();
-    const na = try h.db.makeId();
-    const nb = try h.db.makeId();
-    _ = try h.db.insert(t_num, &.{ 1, a });
-    _ = try h.db.insert(t_num, &.{ 2, b });
-    _ = try h.db.insert(t_neg, &.{ a, na });
-    _ = try h.db.insert(t_neg, &.{ b, nb });
-    _ = try h.db.unionWithRule(a, b, "eq-ab");
-    _ = try h.db.rebuild();
+    const a = try db.makeId();
+    const b = try db.makeId();
+    const na = try db.makeId();
+    const nb = try db.makeId();
+    _ = try db.insert(t_num, &.{ 1, a });
+    _ = try db.insert(t_num, &.{ 2, b });
+    _ = try db.insert(t_neg, &.{ a, na });
+    _ = try db.insert(t_neg, &.{ b, nb });
+    _ = try db.unionWithRule(a, b, "eq-ab");
+    _ = try db.rebuild();
 
-    const bytes = try c.relExportProofWithAllocator(allocator, h, na, nb);
+    var cert = try db.exportProofCert(allocator, na, nb);
+    defer cert.deinit(allocator);
+    const bytes = try eg.saveProofCert(allocator, &cert);
     defer allocator.free(bytes);
-    const vr = try c.verifyProofCertWithAllocator(allocator, bytes);
+    const vr = try eg.verifyProofBytes(allocator, bytes, &.{});
     try testing.expectEqual(@as(u32, 2), vr.version);
-    try testing.expect(vr.cong_steps >= 1);
+    try testing.expect(vr.cong_steps_checked >= 1);
 }
 
 test "OOM safety: G21 Rule-indexed Relational EGPRF02 Proof Export & Zero-Trust Verification" {

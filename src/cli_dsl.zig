@@ -588,6 +588,21 @@ pub const DslSession = struct {
         } else if (std.mem.eql(u8, head, "compact-delta-chain")) {
             if (list.len < 4) return error.ArityMismatch;
             return self.cmdCompactDeltaChain(list[1..], out_buf);
+        } else if (std.mem.eql(u8, head, "save-db-v5-syms")) {
+            if (list.len < 3) return error.ArityMismatch;
+            return self.cmdSaveDbV5Syms(list[1..], out_buf);
+        } else if (std.mem.eql(u8, head, "ro-mmap-range")) {
+            if (list.len != 7) return error.ArityMismatch;
+            return self.cmdRoMmapRange(list[1..], out_buf);
+        } else if (std.mem.eql(u8, head, "ro-mmap-sym-lookup")) {
+            if (list.len != 5) return error.ArityMismatch;
+            return self.cmdRoMmapSymLookup(list[1..], out_buf);
+        } else if (std.mem.eql(u8, head, "ro-chain-mmap-range")) {
+            if (list.len < 7) return error.ArityMismatch;
+            return self.cmdRoChainMmapRange(list[1..], out_buf);
+        } else if (std.mem.eql(u8, head, "extract-hybrid-hw-pareto")) {
+            if (list.len < 3) return error.ArityMismatch;
+            return self.cmdExtractHybridHwPareto(list[1..], out_buf);
         } else if (std.mem.eql(u8, head, "hybrid-scope-push")) {
             if (list.len != 2) return error.ArityMismatch;
             const label = switch (list[1]) {
@@ -1940,6 +1955,152 @@ pub const DslSession = struct {
         const blen = v5.len;
         try self.writeSnapBytes(out_path, v5);
         try out_buf.print(self.allocator, "ok compact-delta-chain deltas={d} bytes={d}\n", .{ n_d, blen });
+    }
+
+    noinline fn cmdSaveDbV5Syms(self: *DslSession, args: []const SExpr, out_buf: *std.ArrayList(u8)) DslError!void {
+        const path = switch (args[0]) {
+            .str => |s| s,
+            else => return error.SyntaxError,
+        };
+        var syms: std.ArrayList([]const u8) = .empty;
+        defer syms.deinit(self.allocator);
+        for (args[1..]) |sa| {
+            const s = switch (sa) {
+                .str, .sym => |v| v,
+                else => return error.SyntaxError,
+            };
+            try syms.append(self.allocator, s);
+        }
+        _ = try self.db.rebuild();
+        const bytes = try snap.saveDatabaseSnapshotEgrph05(self.allocator, &self.db, .{
+            .merkle_sha256 = true,
+            .zonemaps = true,
+            .symbols = syms.items,
+        });
+        const blen = bytes.len;
+        try self.writeSnapBytes(path, bytes);
+        try out_buf.print(self.allocator, "ok save-db-v5-syms syms={d} bytes={d}\n", .{ syms.items.len, blen });
+    }
+
+    noinline fn cmdRoMmapRange(self: *DslSession, args: []const SExpr, out_buf: *std.ArrayList(u8)) DslError!void {
+        const path = switch (args[0]) {
+            .str => |s| s,
+            else => return error.SyntaxError,
+        };
+        const col = try parseUsizeArg(args[2]);
+        const lo = try parseU32Arg(args[3]);
+        const hi = try parseU32Arg(args[4]);
+        const threads = try parseUsizeArg(args[5]);
+        var view = ro_mod.ReadOnlyView.openFileMmapWithAllocator(self.allocator, path, .{ .verify_sha256 = true }) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.MmapOpenFailed, error.MmapFailed => error.SnapshotIoError,
+            else => |e| e,
+        };
+        defer view.deinit();
+        const ti = try resolveRoTableIdx(&view, args[1]);
+        const tv = view.table(ti) orelse return error.InvalidArguments;
+        var pool_opt: ?*parallel_mod.ParallelPool = null;
+        if (threads > 1) {
+            pool_opt = parallel_mod.ParallelPool.init(self.allocator, threads) catch |err|
+                return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidArguments;
+        }
+        defer if (pool_opt) |p| p.deinit();
+        const cnt = tv.scanRangeParallel(col, lo, hi, pool_opt);
+        const zskip = tv.zonesSkippedForRange(col, lo, hi);
+        try out_buf.print(self.allocator, "ok ro-mmap-range count={d} zones_skipped={d} mmap={s}\n", .{
+            cnt, zskip, if (view.isMmapBacked()) "true" else "false",
+        });
+    }
+
+    noinline fn cmdRoMmapSymLookup(self: *DslSession, args: []const SExpr, out_buf: *std.ArrayList(u8)) DslError!void {
+        const path = switch (args[0]) {
+            .str => |s| s,
+            else => return error.SyntaxError,
+        };
+        const col = try parseUsizeArg(args[2]);
+        const sym_name = switch (args[3]) {
+            .str, .sym => |s| s,
+            else => return error.SyntaxError,
+        };
+        var view = ro_mod.ReadOnlyView.openFileMmapWithAllocator(self.allocator, path, .{ .verify_sha256 = true }) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.MmapOpenFailed, error.MmapFailed => error.SnapshotIoError,
+            else => |e| e,
+        };
+        defer view.deinit();
+        const ti = try resolveRoTableIdx(&view, args[1]);
+        const tv = view.table(ti) orelse return error.InvalidArguments;
+        var rows_buf: [64]u32 = undefined;
+        const found = tv.lookupBySymbol(&view, col, sym_name, &rows_buf);
+        try out_buf.print(self.allocator, "ok ro-mmap-sym-lookup sym={s} found={d} syms={d}\n", .{ sym_name, found, view.symbolCount() });
+    }
+
+    noinline fn cmdRoChainMmapRange(self: *DslSession, args: []const SExpr, out_buf: *std.ArrayList(u8)) DslError!void {
+        const base_path = switch (args[0]) {
+            .str => |s| s,
+            else => return error.SyntaxError,
+        };
+        const col = try parseUsizeArg(args[2]);
+        const lo = try parseU32Arg(args[3]);
+        const hi = try parseU32Arg(args[4]);
+        const n_d = args.len - 5;
+        if (n_d > ro_mod.max_chain_deltas) return error.InvalidArguments;
+        var dpaths: [ro_mod.max_chain_deltas][]const u8 = undefined;
+        for (0..n_d) |i| {
+            dpaths[i] = switch (args[5 + i]) {
+                .str => |s| s,
+                else => return error.SyntaxError,
+            };
+        }
+        var chain = ro_mod.ReadOnlyDeltaChain.openFilesMmap(base_path, dpaths[0..n_d], .{ .verify_sha256 = true }) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.MmapOpenFailed, error.MmapFailed => error.SnapshotIoError,
+            else => |e| e,
+        };
+        defer chain.deinit();
+        const ti = try resolveRoTableIdx(&chain.base, args[1]);
+        const cnt = chain.scanRangeCount(ti, col, lo, hi);
+        const live = chain.effectiveLiveRowCount(ti);
+        try out_buf.print(self.allocator, "ok ro-chain-mmap-range deltas={d} live={d} count={d}\n", .{ n_d, live, cnt });
+    }
+
+    noinline fn cmdExtractHybridHwPareto(self: *DslSession, args: []const SExpr, out_buf: *std.ArrayList(u8)) DslError!void {
+        const mem_budget = try parseUsizeArg(args[0]);
+        if (!self.egraph.clean) _ = try self.egraph.rebuild();
+        var roots: std.ArrayList(Id) = .empty;
+        defer roots.deinit(self.allocator);
+        for (args[1..]) |arg| try roots.append(self.allocator, try self.evalExpr(arg));
+
+        const DslHwParetoCost = struct {
+            pub const Cost = f64;
+            pub fn nodeCost(_: *const @This(), node: *const DynNode) f64 {
+                return @floatFromInt(2 + node.arity * 2);
+            }
+            pub fn outputBytes(_: *const @This(), node: *const DynNode) u64 {
+                return (@as(u64, 1) + @as(u64, node.arity)) * 1024;
+            }
+            pub fn scratchBytes(_: *const @This(), node: *const DynNode) u64 {
+                return @as(u64, node.arity) * 512;
+            }
+            pub fn streamMask(_: *const @This(), node: *const DynNode) u8 {
+                return if ((node.op & 1) == 0) 0b01 else 0b10;
+            }
+        };
+        const cf = DslHwParetoCost{};
+        var res = hybrid_extract_mod.extractHybridHwPareto(DynNode, NoAnalysis, DslHwParetoCost, self.allocator, &self.egraph, &cf, roots.items, .{
+            .num_streams = 2,
+            .max_memory_budget = @intCast(mem_budget),
+        }) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.InvalidArguments,
+        };
+        defer res.deinit(self.allocator);
+        const best = res.points[res.points.len - 1];
+        try out_buf.print(
+            self.allocator,
+            "ok extract-hybrid-hw-pareto roots={d} points={d} cost={d:.1} peak={d} makespan={d:.1} exact={s} local_exact={} barrier_segmented={}\n",
+            .{ roots.items.len, res.points.len, best.cost, best.peak_bytes, best.makespan, if (res.is_exact) "true" else "false", res.local_exact, res.barrier_segmented },
+        );
     }
 
     noinline fn cmdHybridScopePush(self: *DslSession, label: []const u8, out_buf: *std.ArrayList(u8)) DslError!void {

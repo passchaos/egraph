@@ -4,7 +4,6 @@ const Allocator = std.mem.Allocator;
 const eg = @import("root.zig");
 const Id = eg.Id;
 const rel = eg.relational;
-const c = eg.c_abi;
 
 // ============================================================================
 // 1. G19 Pillar 1: Low-RSS CompactMatchBuf + Monotone No-Op Elision & 1T==4T==8T
@@ -331,77 +330,4 @@ fn semilatticeDredOomFixture(allocator: Allocator) !void {
 
 test "OOM safety: G19 Algebraic semilattice DRed maintenance (bit_or cyclic retraction)" {
     try testing.checkAllAllocationFailures(testing.allocator, semilatticeDredOomFixture, .{});
-}
-
-// ============================================================================
-// 3. G19 Pillar 3: C99 Relational FreeJoin + Lattice ABI & Exhaustive OOM
-// ============================================================================
-
-fn cCustomGcd(_: ?*anyopaque, a: u32, b: u32) callconv(.c) u32 {
-    var x = a;
-    var y = b;
-    while (y != 0) {
-        const t = x % y;
-        x = y;
-        y = t;
-    }
-    return x;
-}
-
-fn cRowCounter(raw: ?*anyopaque, bindings: [*]const u32, num_vars: usize) callconv(.c) void {
-    const sum_ptr: *usize = @ptrCast(@alignCast(raw.?));
-    if (num_vars > 0) sum_ptr.* += bindings[0];
-}
-
-fn relCabiOomFixture(allocator: Allocator) !void {
-    const db = try c.createRelDb(allocator);
-    defer c.destroyRelDb(db);
-
-    const t_edge = try c.relAddTableWithAllocator(db, "Edge", 2, 2, 0, c.EGRAPH_REL_MERGE_OVERWRITE, null, null);
-    const t_align = try c.relAddTableWithAllocator(db, "Align", 2, 1, 0, c.EGRAPH_REL_MERGE_CUSTOM, cCustomGcd, null);
-    const t_dead = try c.relAddTableWithAllocator(db, "Dead", 1, 1, 0, c.EGRAPH_REL_MERGE_OVERWRITE, null, null);
-
-    _ = try db.db.insert(@enumFromInt(t_edge), &.{ 0, 1 });
-    _ = try db.db.insert(@enumFromInt(t_edge), &.{ 1, 2 });
-    _ = try db.db.insert(@enumFromInt(t_align), &.{ 0, 64 });
-    _ = try db.db.insert(@enumFromInt(t_align), &.{ 1, 96 });
-    _ = try db.db.insert(@enumFromInt(t_dead), &.{2});
-
-    const a_terms = [_]c.EGraphRelTerm{ .{ .var_idx = 0 }, .{ .var_idx = 1 } };
-    const e_terms = [_]c.EGraphRelTerm{ .{ .var_idx = 0 }, .{ .var_idx = 2 } };
-    const atoms = [_]c.EGraphRelAtom{
-        .{ .table_id = t_align, .num_terms = 2, .terms = &a_terms },
-        .{ .table_id = t_edge, .num_terms = 2, .terms = &e_terms },
-    };
-    const args = [_]c.EGraphRelActionTerm{
-        .{ .kind = 0, .v0 = 2 },
-        .{ .kind = 0, .v0 = 1 },
-    };
-    const rules = [_]c.EGraphRelRule{.{
-        .num_atoms = 2,
-        .atoms = &atoms,
-        .target_table = t_align,
-        .num_args = 2,
-        .args = &args,
-    }};
-    const rep = try c.relRunRulesWithAllocator(db, &rules, 16);
-    try testing.expect(rep.saturated);
-
-    // Query with anti-join `not_in Dead(?u)`: excludes node 2!
-    const q_terms = [_]c.EGraphRelTerm{ .{ .var_idx = 0 }, .{ .var_idx = 1 } };
-    const neg_terms = [_]c.EGraphRelTerm{.{ .var_idx = 0 }};
-    const q_atoms = [_]c.EGraphRelAtom{.{ .table_id = t_align, .num_terms = 2, .terms = &q_terms }};
-    const neg_atoms = [_]c.EGraphRelAtom{.{ .table_id = t_dead, .num_terms = 1, .terms = &neg_terms }};
-    var sum: usize = 0;
-    const cnt = try c.relQueryFreeJoinWithAllocator(db, &q_atoms, &.{}, &neg_atoms, cRowCounter, &sum);
-    try testing.expectEqual(@as(usize, 2), cnt);
-    try testing.expectEqual(@as(usize, 1), sum); // nodes 0 + 1
-}
-
-test "G19 C99 egraph_rel_* ABI: custom lattice merge, rule fixpoint, anti-join & FreeJoin" {
-    try relCabiOomFixture(testing.allocator);
-}
-
-test "OOM safety: G19 C99 egraph_rel_* Relational & FreeJoin ABI" {
-    try testing.checkAllAllocationFailures(testing.allocator, relCabiOomFixture, .{});
 }

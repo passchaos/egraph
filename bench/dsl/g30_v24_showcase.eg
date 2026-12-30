@@ -1,0 +1,29 @@
+; G30 (v2.4.0) Showcase: True POSIX mmap ReadOnlyView + EGRPH05 Zone-Maps & Symbol Dictionary + 3D HW Pareto Hybrid!
+(datatype Expr
+  (Num i64)
+  (Copy Expr)
+  (Gemm Expr Expr)
+  (Fuse Expr Expr))
+
+(let x (Num 1))
+(let y (Num 2))
+(let a (Copy x))
+(let b (Gemm x y))
+(let c (Fuse x y))
+(union b c)
+(let out1 (Gemm a b))
+(let out2 (Copy b))
+(extract-hybrid-hw-pareto 65536 out1 out2)
+
+(relation Kern (i64 i64 i64))
+(Kern 0 120 0)
+(Kern 1 180 1)
+(Kern 2 450 2)
+(Kern 3 520 1)
+(save-db-v5-syms "/tmp/egraph_g30_cli_base.egrph05" "flash_attn_v3" "gemm_bf16_tma" "swiglu_fp8")
+(ro-mmap-range "/tmp/egraph_g30_cli_base.egrph05" Kern 1 100 500 4)
+(ro-mmap-sym-lookup "/tmp/egraph_g30_cli_base.egrph05" Kern 2 "gemm_bf16_tma")
+
+(Kern 4 210 1)
+(save-db-delta-chain "/tmp/egraph_g30_cli_base.egrph05" "/tmp/egraph_g30_cli_d1.egrph04")
+(ro-chain-mmap-range "/tmp/egraph_g30_cli_base.egrph05" Kern 1 100 500 "/tmp/egraph_g30_cli_d1.egrph04")

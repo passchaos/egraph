@@ -1,4 +1,4 @@
-//! Standalone Zero-Dependency `egraph` CLI (`zig-out/bin/egraph`, v2.3.0).
+//! Standalone Zero-Dependency `egraph` CLI (`zig-out/bin/egraph`, v2.4.0).
 //!
 //! Runs `egglog`-style S-expression programs from `.eg` files, `-e "..."`, or stdin,
 //! including `(datatype ...)`, `(relation ...)`, `(rule ...)`, `(rewrite ...)`, `(run N)`,
@@ -12,7 +12,7 @@ const Allocator = std.mem.Allocator;
 const eg = @import("egraph");
 const dsl = eg.dsl;
 
-pub const cli_version = "2.3.0";
+pub const cli_version = "2.4.0";
 
 const OutputFormat = enum { text, json };
 

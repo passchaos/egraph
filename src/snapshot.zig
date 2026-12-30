@@ -47,15 +47,25 @@ pub const ColEncoding = enum(u8) {
     rle_sorted = 3,
 };
 
+/// G30 (`v2.4.0`): Rows per Min/Max Zone-Map skip block inside `EGRPH05` compressed columns.
+pub const v5_zone_rows: usize = 65_536;
+
 pub const Egrph05Options = struct {
     merkle_sha256: bool = true,
     pool: ?*ParallelPool = null,
+    /// G30 (`v2.4.0`): Embed per-64K-row `(min, max)` Zone-Map skip headers per column (~0.02% overhead).
+    zonemaps: bool = true,
+    /// G30 (`v2.4.0`): Optional persistent dictionary-encoded string/symbol table (`sym_id = 0..symbols.len-1`).
+    symbols: []const []const u8 = &.{},
 };
 pub const flag_unified_has_db: u32 = 1 << 0;
 pub const flag_unified_has_egraph: u32 = 1 << 1;
-/// G26 (`v2.0.0`): Opt-in parallel chunked Merkle-SHA-256 integrity mode for `EGRPH03`.
-/// Keeps 100% wire-format compatibility with standard `EGRPH03` (same 32-byte header & 32-byte footer).
+/// G26 (`v2.0.0`): Opt-in parallel chunked Merkle-SHA-256 integrity mode for `EGRPH03`/`EGRPH05`.
 pub const flag_unified_merkle_sha256: u32 = 1 << 2;
+/// G30 (`v2.4.0`): Per-64K-row `(min, max)` Zone-Map skip headers appended after each `EGRPH05` column payload.
+pub const flag_unified_v5_zonemaps: u32 = 1 << 3;
+/// G30 (`v2.4.0`): Persistent UTF-8 string/symbol dictionary appended after `EGRPH05` tables.
+pub const flag_unified_v5_symdict: u32 = 1 << 4;
 pub const merkle_chunk_bytes: usize = 256 * 1024;
 pub const flag_delta_omit_subsumed: u32 = 1 << 0;
 pub const header_size: usize = 32;
@@ -2305,10 +2315,16 @@ pub noinline fn saveDatabaseSnapshotEgrph05(
     const col_plans = try allocator.alloc([rel_mod.max_arity]ColPlan, n_tables);
     defer allocator.free(col_plans);
 
+    const emit_zm = opts.zonemaps;
+    const emit_syms = opts.symbols.len > 0;
+    var sym_text_bytes: usize = 0;
+    for (opts.symbols) |s| sym_text_bytes += s.len;
+
     // Pre-plan every column & compute exact total byte size for ONE single allocation!
     var payload_len: usize = 8 + 4 + db.uf.parents.items.len * 4 + 4 + db.uf.displaced.items.len * 4;
     for (db.tables.items, 0..) |*tbl, ti| {
         const n = tbl.num_rows;
+        const num_zones: usize = if (emit_zm) ((n + v5_zone_rows - 1) / v5_zone_rows) else 0;
         const all_alive = (tbl.live_rows == n);
         const alive_w: usize = if (all_alive) 0 else tbl.alive_bits.items.len;
         const sub_w: usize = if (tbl.subsumed_rows == 0) 0 else tbl.subsumed_bits.items.len;
@@ -2316,8 +2332,11 @@ pub noinline fn saveDatabaseSnapshotEgrph05(
         for (0..tbl.spec.arity) |c| {
             const p = planColumnEncoding(tbl.cols[c].items[0..n]);
             col_plans[ti][c] = p;
-            payload_len += 12 + p.payload_bytes;
+            payload_len += 12 + p.payload_bytes + num_zones * 8;
         }
+    }
+    if (emit_syms) {
+        payload_len += 4 + (opts.symbols.len + 1) * 4 + sym_text_bytes;
     }
 
     const total_len = header_size + payload_len + checksum_size;
@@ -2326,6 +2345,8 @@ pub noinline fn saveDatabaseSnapshotEgrph05(
 
     var flags: u32 = flag_unified_has_db;
     if (opts.merkle_sha256) flags |= flag_unified_merkle_sha256;
+    if (emit_zm) flags |= flag_unified_v5_zonemaps;
+    if (emit_syms) flags |= flag_unified_v5_symdict;
 
     // 32-byte header
     @memcpy(out[0..8], &compressed_magic_bytes);
@@ -2399,9 +2420,11 @@ pub noinline fn saveDatabaseSnapshotEgrph05(
             }
         }
 
-        // Encode each column according to `col_plans[ti][c]` (concurrently across `opts.pool` when >1 col!).
+        // Encode each column according to `col_plans[ti][c]` + per-64K-row Zone-Maps (concurrently across `opts.pool`!).
+        const num_zones: usize = if (emit_zm) ((n + v5_zone_rows - 1) / v5_zone_rows) else 0;
         const ColJob = struct {
             dst: []u8,
+            zm_dst: []u8,
             vals: []const u32,
             plan: *const ColPlan,
         };
@@ -2415,12 +2438,17 @@ pub noinline fn saveDatabaseSnapshotEgrph05(
             std.mem.writeInt(u32, out[pos + 4 ..][0..4], p.meta_u32, .little);
             std.mem.writeInt(u32, out[pos + 8 ..][0..4], @intCast(p.payload_bytes), .little);
             pos += 12;
+            const col_dst = out[pos .. pos + p.payload_bytes];
+            pos += p.payload_bytes;
+            const zm_bytes = num_zones * 8;
+            const zm_dst = out[pos .. pos + zm_bytes];
+            pos += zm_bytes;
             jobs[c] = .{
-                .dst = out[pos .. pos + p.payload_bytes],
+                .dst = col_dst,
+                .zm_dst = zm_dst,
                 .vals = tbl.cols[c].items[0..n],
                 .plan = p,
             };
-            pos += p.payload_bytes;
         }
         const encodeOne = struct {
             fn go(job: ColJob) void {
@@ -2510,6 +2538,25 @@ pub noinline fn saveDatabaseSnapshotEgrph05(
                         off += 8;
                     },
                 }
+                // G30 (`v2.4.0`): Emit per-64K-row `(zone_min, zone_max)` skip headers in the same pass!
+                if (job.zm_dst.len > 0) {
+                    var z: usize = 0;
+                    var start: usize = 0;
+                    while (start < vals.len) : ({
+                        start += v5_zone_rows;
+                        z += 1;
+                    }) {
+                        const end = @min(vals.len, start + v5_zone_rows);
+                        var zmin: u32 = vals[start];
+                        var zmax: u32 = vals[start];
+                        for (vals[start + 1 .. end]) |v| {
+                            if (v < zmin) zmin = v;
+                            if (v > zmax) zmax = v;
+                        }
+                        std.mem.writeInt(u32, job.zm_dst[z * 8 ..][0..4], zmin, .little);
+                        std.mem.writeInt(u32, job.zm_dst[z * 8 + 4 ..][0..4], zmax, .little);
+                    }
+                }
             }
         }.go;
 
@@ -2532,6 +2579,24 @@ pub noinline fn saveDatabaseSnapshotEgrph05(
             opts.pool.?.dispatch(@ptrCast(&ctx), wfn);
         } else {
             for (jobs[0..ar]) |jb| encodeOne(jb);
+        }
+    }
+
+    // G30 (`v2.4.0`): Optional persistent UTF-8 String/Symbol Dictionary section
+    if (emit_syms) {
+        std.mem.writeInt(u32, out[pos..][0..4], @intCast(opts.symbols.len), .little);
+        pos += 4;
+        var cur_off: u32 = 0;
+        std.mem.writeInt(u32, out[pos..][0..4], 0, .little);
+        pos += 4;
+        for (opts.symbols) |s| {
+            cur_off += @intCast(s.len);
+            std.mem.writeInt(u32, out[pos..][0..4], cur_off, .little);
+            pos += 4;
+        }
+        for (opts.symbols) |s| {
+            @memcpy(out[pos .. pos + s.len], s);
+            pos += s.len;
         }
     }
 
@@ -2682,6 +2747,8 @@ pub noinline fn loadDatabaseSnapshotEgrph05(
             }
         }
 
+        const has_zm = (hdr.flags & flag_unified_v5_zonemaps) != 0;
+        const zm_bytes: usize = if (has_zm) (((@as(usize, num_rows) + v5_zone_rows - 1) / v5_zone_rows) * 8) else 0;
         for (0..arity) |c| {
             if (pos + 12 > payload_end) return error.TruncatedSnapshot;
             const enc_raw = bytes[pos];
@@ -2692,9 +2759,9 @@ pub noinline fn loadDatabaseSnapshotEgrph05(
             const meta_u32 = std.mem.readInt(u32, bytes[pos + 4 ..][0..4], .little);
             const pay_len = std.mem.readInt(u32, bytes[pos + 8 ..][0..4], .little);
             pos += 12;
-            if (pos + pay_len > payload_end) return error.TruncatedSnapshot;
+            if (pos + pay_len + zm_bytes > payload_end) return error.TruncatedSnapshot;
             const data_off = pos;
-            pos += pay_len;
+            pos += pay_len + zm_bytes;
 
             try tbl.cols[c].ensureTotalCapacity(allocator, num_rows);
             switch (enc) {
@@ -2742,6 +2809,18 @@ pub noinline fn loadDatabaseSnapshotEgrph05(
         }
 
         try tbl.rebuildKeyIndex(allocator);
+    }
+
+    if ((hdr.flags & flag_unified_v5_symdict) != 0) {
+        if (pos + 4 > payload_end) return error.TruncatedSnapshot;
+        const n_syms: usize = std.mem.readInt(u32, bytes[pos..][0..4], .little);
+        pos += 4;
+        const offs_bytes = (n_syms + 1) * 4;
+        if (pos + offs_bytes > payload_end) return error.TruncatedSnapshot;
+        const total_text: usize = std.mem.readInt(u32, bytes[pos + n_syms * 4 ..][0..4], .little);
+        pos += offs_bytes;
+        if (pos + total_text > payload_end) return error.TruncatedSnapshot;
+        pos += total_text;
     }
 
     if (pos + hdr.eg_bytes_len != payload_end) return error.CorruptPayload;

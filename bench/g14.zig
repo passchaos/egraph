@@ -1,4 +1,4 @@
-//! G14 compiler, exact truth-maintenance, and native C ABI benchmarks.
+//! G14 compiler, exact truth-maintenance, benchmarks.
 //! Can run alone, and is also called by vs_egg_egglog.zig.
 const std = @import("std");
 const eg = @import("egraph");
@@ -205,81 +205,11 @@ fn aggregateBench(allocator: Allocator, io: Io, out: *Io.Writer) !void {
     try out.print("G14b.100k-row sum/count/min/max update:    {d:7.1} vs {d:7.1} us  ({d:.1}x vs fresh, 4/4000 groups touched, exact values)\n", .{ delta_us, full_us, full_us / @max(delta_us, 0.001) });
 }
 
-fn nativeBench(io: Io, out: *Io.Writer) !void {
-    const c = eg.c_abi;
-    const lhs = [_]c.EGraphPatternNode{ .{ .kind = 0, .variable = 0 }, .{ .kind = 1, .op = 0 }, .{ .kind = 1, .op = 3, .arity = 2, .children = .{ 0, 1, 0, 0 } } };
-    const rhs = [_]c.EGraphPatternNode{.{ .kind = 0, .variable = 0 }};
-    const rules = [_]c.EGraphRewrite{.{ .lhs = &lhs, .num_lhs = lhs.len, .rhs = &rhs, .num_rhs = rhs.len, .priority = 10 }};
-    const costs = [_]f64{ 1, 1, 1, 1 };
-    const runs = 20;
-    var guide_ns: u64 = 0;
-    for (0..runs) |_| {
-        const h = c.egraph_new() orelse return error.OutOfMemory;
-        defer c.egraph_free(h);
-        const symbol = c.egraph_add_node(h, 1, 42, null, 0);
-        const zero = c.egraph_add_node(h, 0, 0, null, 0);
-        const children = [_]u32{ symbol, zero };
-        const root = c.egraph_add_node(h, 3, 0, &children, 2);
-        if (root == c.EGRAPH_INVALID_ID) return error.G14NativeRegression;
-        var config: c.EGraphGuidedConfig = .{};
-        c.egraph_guided_config_default(&config);
-        config.iter_limit = 4;
-        config.keep_top_k_per_class = 1;
-        config.prune_cost_factor = 1.5;
-        var report: c.EGraphGuidedReport = .{};
-        const roots = [_]u32{root};
-        const start = Io.Clock.awake.now(io);
-        const status = c.egraph_guided_saturate(h, &rules, 1, &costs, costs.len, &roots, 1, &config, &report);
-        guide_ns += elapsed(start, Io.Clock.awake.now(io));
-        if (status != c.EGRAPH_OK or report.total_merges == 0 or report.nodes_pruned == 0 or report.final_nodes != 2 or c.egraph_find(h, symbol) != c.egraph_find(h, root)) return error.G14NativeRegression;
-    }
-    const h = c.egraph_slotted_new() orelse return error.OutOfMemory;
-    defer c.egraph_slotted_free(h);
-    var last: c.EGraphSlottedApplied = .{};
-    defer c.egraph_slotted_applied_free(h, &last);
-    for (0..128) |k| {
-        const slots = [_]u32{ @intCast(k * 2 + 100), @intCast(k * 2 + 101) };
-        const binders = [_]u32{slots[0]};
-        var leaf: c.EGraphSlottedApplied = .{};
-        defer c.egraph_slotted_applied_free(h, &leaf);
-        if (c.egraph_slotted_add(h, 1, @intCast(k), null, 0, &slots, 2, null, 0, &leaf) != c.EGRAPH_OK) return error.G14NativeRegression;
-        var sum: c.EGraphSlottedApplied = .{};
-        if (c.egraph_slotted_add(h, 3, 0, &binders, 1, null, 0, @ptrCast(&leaf), 1, &sum) != c.EGRAPH_OK) return error.G14NativeRegression;
-        if (k == 127) last = sum else c.egraph_slotted_applied_free(h, &sum);
-    }
-    if (c.egraph_slotted_rebuild(h, null) != c.EGRAPH_OK or c.egraph_slotted_node_count(h) != 256) return error.G14NativeRegression;
-    var save_ns: u64 = 0;
-    var load_ns: u64 = 0;
-    var size: usize = 0;
-    for (0..5) |_| {
-        var bytes: ?[*]u8 = null;
-        var len: usize = 0;
-        const start = Io.Clock.awake.now(io);
-        if (c.egraph_slotted_save_snapshot(h, &bytes, &len) != c.EGRAPH_OK) return error.G14NativeRegression;
-        const saved = Io.Clock.awake.now(io);
-        defer c.egraph_bytes_free(bytes, len);
-        var loaded: ?*c.EGraphSlottedHandle = null;
-        if (c.egraph_slotted_load_snapshot(bytes, len, &loaded) != c.EGRAPH_OK) return error.G14NativeRegression;
-        const restored = Io.Clock.awake.now(io);
-        defer c.egraph_slotted_free(loaded);
-        save_ns += elapsed(start, saved);
-        load_ns += elapsed(saved, restored);
-        size = len;
-        var canonical: c.EGraphSlottedApplied = .{};
-        defer c.egraph_slotted_applied_free(loaded, &canonical);
-        var equivalent: c_int = 0;
-        if (c.egraph_slotted_node_count(loaded) != 256 or c.egraph_verify_snapshot(bytes, len) != c.EGRAPH_OK or c.egraph_slotted_find(loaded, &last, &canonical) != c.EGRAPH_OK or c.egraph_slotted_equiv(loaded, &last, &canonical, &equivalent) != c.EGRAPH_OK or equivalent != 1) return error.G14NativeRegression;
-    }
-    try out.print("G14c.Native guided C ABI:                {d:7.1} us  (native patterns, merges+pruning verified)\n", .{average(guide_ns, runs, 1e3)});
-    try out.print("G14c.Native EGRPH02 128-binder save/load: {d:7.1}/{d:7.1} us  ({} bytes, 256 nodes, verified roundtrip)\n", .{ average(save_ns, 5, 1e3), average(load_ns, 5, 1e3), size });
-}
-
 pub fn run(allocator: Allocator, io: Io, out: *Io.Writer) !void {
-    try out.print("\n--- G14 Peak-Live Compiler Extraction, Exact Maintenance & Native C ABI ---\n", .{});
+    try out.print("\n--- G14 Peak-Live Compiler Extraction & Exact Incremental Maintenance ---\n", .{});
     try peakBench(allocator, io, out);
     try closureBench(allocator, io, out);
     try aggregateBench(allocator, io, out);
-    try nativeBench(io, out);
 }
 pub fn main(init: std.process.Init) !void {
     var buffer: [8192]u8 = undefined;

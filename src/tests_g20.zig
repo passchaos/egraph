@@ -4,7 +4,6 @@ const Allocator = std.mem.Allocator;
 const eg = @import("root.zig");
 const Id = eg.Id;
 const rel = eg.relational;
-const c = eg.c_abi;
 
 // ============================================================================
 // 1. G20 Pillar 1: Unified Relational Database Tree & Exact Shared-DAG Extractor
@@ -120,7 +119,7 @@ test "OOM safety: G20 Relational Tree & Optimal Shared-DAG extraction" {
 }
 
 // ============================================================================
-// 2. G20 Pillar 2: Zero-Copy Streaming EGRPH03 Unified Snapshots + CLI + C99
+// 2. G20 Pillar 2: Zero-Copy Streaming EGRPH03 Unified Snapshots + CLI
 // ============================================================================
 
 const SnapLang = union(enum) {
@@ -369,40 +368,4 @@ test "G20 Incremental O(delta) nested checkpoint / commitCheckpoint / rollback +
 
 test "OOM safety: G20 Incremental O(delta) nested checkpoint/rollback/commit" {
     try testing.checkAllAllocationFailures(testing.allocator, checkpointNestedFixture, .{});
-}
-
-// ============================================================================
-// 4. G20 C99 EGRPH03 & Relational Extract ABI Exhaustive OOM
-// ============================================================================
-
-fn cabiG20OomFixture(allocator: Allocator) !void {
-    const db = try c.createRelDb(allocator);
-    defer c.destroyRelDb(db);
-    const t_leaf = try c.relAddTableWithAllocator(db, "Leaf", 2, 1, 0b10, c.EGRAPH_REL_MERGE_OVERWRITE, null, null);
-    const t_heavy = try c.relAddTableWithAllocator(db, "Heavy", 2, 1, 0b11, c.EGRAPH_REL_MERGE_OVERWRITE, null, null);
-    const t_join = try c.relAddTableWithAllocator(db, "Join", 3, 2, 0b111, c.EGRAPH_REL_MERGE_OVERWRITE, null, null);
-    const x = try db.db.makeId();
-    const s = try db.db.makeId();
-    const r = try db.db.makeId();
-    _ = try db.db.insert(@enumFromInt(t_leaf), &.{ 1, x });
-    _ = try db.db.insert(@enumFromInt(t_heavy), &.{ x, s });
-    _ = try db.db.insert(@enumFromInt(t_join), &.{ s, s, r });
-
-    const bytes = try c.relSaveSnapshotWithAllocator(allocator, db);
-    defer allocator.free(bytes);
-    const loaded = try c.relLoadSnapshotWithAllocator(allocator, bytes);
-    defer c.destroyRelDb(loaded);
-
-    const specs = [_]c.EGraphRelTermSpec{
-        .{ .table_id = t_leaf, .base_cost = 1.0 },
-        .{ .table_id = t_heavy, .base_cost = 6.0 },
-        .{ .table_id = t_join, .base_cost = 1.0 },
-    };
-    const rep = try c.relExtractDagWithAllocator(allocator, loaded, &specs, &.{r}, true, c.EGRAPH_INVALID_ID);
-    try testing.expectEqual(@as(f64, 8.0), rep.total_cost);
-    try testing.expectEqual(@as(c_int, 1), rep.is_exact);
-}
-
-test "OOM safety: G20 C99 egraph_rel_save/load_snapshot & egraph_rel_extract_dag" {
-    try testing.checkAllAllocationFailures(testing.allocator, cabiG20OomFixture, .{});
 }

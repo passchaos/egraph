@@ -8,10 +8,9 @@ const pc = eg.proof_cert;
 const pv = eg.proof_verifier;
 const fj = eg.free_join;
 const rel = eg.relational;
-const c = eg.c_abi;
 
 // ============================================================================
-// 1. G17 Pillar 1: Live Analysis-Guarded AC Saturation + Exact extractAcOptimal + C99 ABI
+// 1. G17 Pillar 1: Live Analysis-Guarded AC Saturation + Exact extractAcOptimal
 // ============================================================================
 
 const OpConst: u16 = 0;
@@ -159,25 +158,29 @@ test "G17 extractAcOptimal chooses exact minimum between fused k-ary and balance
     try testing.expectEqual(@as(u32, 3), fused4.max_depth);
 }
 
-fn acExtractAndCabiFixture(allocator: Allocator) !void {
-    const h = try c.createAcHandle(allocator);
-    defer c.destroyAcHandle(h);
-    try h.ac.registerAc(.{ .op = OpAdd });
+fn acExtractOomFixture(allocator: Allocator) !void {
+    var g = ac.AcEGraph.init(allocator);
+    defer g.deinit();
+    try g.registerAc(.{ .op = OpAdd });
     var ids: [6]Id = undefined;
-    for (0..6) |i| ids[i] = try h.ac.add(OpSym, @intCast(i), &.{});
-    const sum6 = try h.ac.addAc(OpAdd, &ids);
-    _ = try h.ac.rebuild();
+    for (0..6) |i| ids[i] = try g.add(OpSym, @intCast(i), &.{});
+    const sum6 = try g.addAc(OpAdd, &ids);
+    _ = try g.rebuild();
     const costs = [_]f64{ 0.0, 0.0, 10.0 };
     const fused = [_]f64{ std.math.inf(f64), std.math.inf(f64), 15.0 };
-    var res = try c.extractAcOptimalWithAllocator(allocator, h, &.{@intFromEnum(sum6)}, &costs, &fused, 8);
-    defer c.freeAcExtractResultWithAllocator(allocator, &res);
-    try testing.expectEqual(@as(c_int, 1), res.is_exact);
+    var res = try ac.extractAcOptimal(allocator, &g, &.{
+        .op_costs = &costs,
+        .fused_op_costs = &fused,
+        .max_fused_arity = 8,
+    }, &.{sum6}, .{});
+    defer res.deinit(allocator);
+    try testing.expect(res.is_exact);
     try testing.expectEqual(@as(f64, 15.0), res.total_cost);
     try testing.expectEqual(@as(usize, 1), res.fused_ac_nodes);
 }
 
-test "OOM safety: G17 AC exact extraction and C99 egraph_ac_* ABI" {
-    try testing.checkAllAllocationFailures(testing.allocator, acExtractAndCabiFixture, .{});
+test "OOM safety: G17 AC exact extraction" {
+    try testing.checkAllAllocationFailures(testing.allocator, acExtractOomFixture, .{});
 }
 
 // ============================================================================

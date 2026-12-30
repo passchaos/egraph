@@ -20,6 +20,59 @@ const ParallelPool = @import("parallel.zig").ParallelPool;
 
 pub const SnapshotError = snap.SnapshotError;
 
+/// G30 (`v2.4.0`): Error set for zero-copy POSIX `mmap` file-backed views.
+pub const MmapError = SnapshotError || error{
+    MmapOpenFailed,
+    MmapFailed,
+};
+
+/// G30 (`v2.4.0`): Pure zero-dependency, zero-heap-allocation POSIX `mmap(PROT_READ, MAP_PRIVATE)`
+/// file mapping backed directly by Linux syscalls (closing the FD immediately after `mmap` so
+/// zero file descriptors remain open while the OS page cache serves zero-copy slices!).
+pub const MmapFile = struct {
+    ptr: [*]align(4096) const u8,
+    len: usize,
+
+    pub fn openReadOnly(path: []const u8) MmapError!MmapFile {
+        if (comptime @import("builtin").os.tag != .linux) return error.MmapFailed;
+        const linux = std.os.linux;
+        if (path.len == 0 or path.len >= 4096) return error.MmapOpenFailed;
+        var path_z: [4096]u8 = undefined;
+        @memcpy(path_z[0..path.len], path);
+        path_z[path.len] = 0;
+
+        const fd_rc = linux.openat(linux.AT.FDCWD, @ptrCast(&path_z), .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+        if (linux.errno(fd_rc) != .SUCCESS) return error.MmapOpenFailed;
+        const fd: linux.fd_t = @intCast(fd_rc);
+        defer _ = linux.close(fd);
+
+        const sz_rc = linux.lseek(fd, 0, linux.SEEK.END);
+        if (linux.errno(sz_rc) != .SUCCESS) return error.MmapFailed;
+        if (sz_rc == 0) return error.TruncatedSnapshot;
+        const sz: usize = @intCast(sz_rc);
+
+        const ptr_rc = linux.mmap(null, sz, .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0);
+        if (linux.errno(ptr_rc) != .SUCCESS) return error.MmapFailed;
+        return .{
+            .ptr = @ptrFromInt(ptr_rc),
+            .len = sz,
+        };
+    }
+
+    pub inline fn slice(self: *const MmapFile) []const u8 {
+        return self.ptr[0..self.len];
+    }
+
+    pub fn deinit(self: *MmapFile) void {
+        if (comptime @import("builtin").os.tag == .linux) {
+            if (self.len > 0) {
+                _ = std.os.linux.munmap(self.ptr, self.len);
+                self.len = 0;
+            }
+        }
+    }
+};
+
 pub const max_inline_tables: usize = 16;
 /// Exact wire stride of `DefaultCodec(DynNode)`: `op(u16:2) + payload(i64:8) + children_buf([4]Id:16) + arity(u8:1) = 27`.
 pub const dyn_node_wire_stride: usize = 2 + 8 + (DynNode.max_arity * 4) + 1;
@@ -82,6 +135,8 @@ pub const TableView = struct {
     subsumed_off: usize,
     col_offs: [rel.max_arity]usize,
     col_meta: [rel.max_arity]ColMeta = [_]ColMeta{.{}} ** rel.max_arity,
+    zone_offs: [rel.max_arity]usize = .{0} ** rel.max_arity,
+    num_zones: u32 = 0,
 
     pub inline fn name(self: *const TableView) []const u8 {
         return self.bytes[self.name_off .. self.name_off + self.name_len];
@@ -90,6 +145,49 @@ pub const TableView = struct {
     pub inline fn colEncoding(self: *const TableView, col: usize) snap.ColEncoding {
         if (col >= self.arity) return .raw_u32;
         return self.col_meta[col].enc;
+    }
+
+    pub inline fn hasZoneMaps(self: *const TableView) bool {
+        return self.num_zones > 0;
+    }
+
+    pub inline fn zoneMin(self: *const TableView, col: usize, z: usize) u32 {
+        return readU32(self.bytes, self.zone_offs[col] + z * 8);
+    }
+
+    pub inline fn zoneMax(self: *const TableView, col: usize, z: usize) u32 {
+        return readU32(self.bytes, self.zone_offs[col] + z * 8 + 4);
+    }
+
+    /// Returns how many 64K-row zones in `col` are provably disjoint from `[lo, hi]`!
+    pub fn zonesSkippedForRange(self: *const TableView, col: usize, lo: u32, hi: u32) u32 {
+        if (col >= self.arity or self.num_zones == 0 or lo > hi) return 0;
+        var skipped: u32 = 0;
+        for (0..self.num_zones) |z| {
+            if (self.zoneMax(col, z) < lo or self.zoneMin(col, z) > hi) skipped += 1;
+        }
+        return skipped;
+    }
+
+    /// G30 (`v2.4.0`): Zero-allocation zone-map-pruned secondary point lookup returning alive row IDs
+    /// where `table[col] == needle` into caller-provided `out_rows`!
+    pub fn lookupPoints(self: *const TableView, col: usize, needle: u32, out_rows: []u32) usize {
+        if (col >= self.arity or out_rows.len == 0) return 0;
+        var cur = self.scanEq(col, needle, self.isColMonotonic(col));
+        var k: usize = 0;
+        while (k < out_rows.len) {
+            const r = cur.next() orelse break;
+            out_rows[k] = r;
+            k += 1;
+        }
+        return k;
+    }
+
+    /// G30 (`v2.4.0`): Zero-allocation dictionary-encoded String/Symbol secondary lookup!
+    /// Resolves `sym_name -> sym_id` in `view`'s `EGRPH05` symbol dictionary and returns matching rows.
+    pub fn lookupBySymbol(self: *const TableView, view: *const ReadOnlyView, col: usize, sym_name: []const u8, out_rows: []u32) usize {
+        const sid = view.findSymbolId(sym_name) orelse return 0;
+        return self.lookupPoints(col, sid, out_rows);
     }
 
     pub inline fn isAlive(self: *const TableView, row: u32) bool {
@@ -289,6 +387,21 @@ pub const TableView = struct {
                 return null;
             }
 
+            // G30 (`v2.4.0`): Zone-Map 64K-row block skip on unsorted columns (zero page-faults on disjoint zones!)
+            if (t.num_zones > 0) {
+                while (self.pos < n) {
+                    const z: usize = @as(usize, self.pos) / snap.v5_zone_rows;
+                    if (z >= t.num_zones) break;
+                    if (self.needle < t.zoneMin(self.col, z) or self.needle > t.zoneMax(self.col, z)) {
+                        const next_row: usize = @min(@as(usize, n), (z + 1) * snap.v5_zone_rows);
+                        self.pos = @intCast(next_row);
+                    } else {
+                        break;
+                    }
+                }
+                if (self.pos >= n) return null;
+            }
+
             if (m.enc == .raw_u32) {
                 const base = t.col_offs[self.col];
                 const V = @Vector(4, u32);
@@ -449,6 +562,12 @@ pub const TableView = struct {
                     if (t.isAlive(@intCast(r))) cnt += 1;
                 }
                 return cnt;
+            }
+
+            // G30 (`v2.4.0`): Per-64K-row Zone-Map skip + O(1) full-zone short-circuit directly over mmap!
+            if (t.num_zones > 0 and self.pos == 0) {
+                self.pos = n;
+                return t.countZoneMappedRange(self.col, self.lo, self.hi, null);
             }
 
             // G28 (`v2.2.0`): Direct NEON `@Vector(4, u32)` SIMD count over `EGRPH05` bit-packed
@@ -765,6 +884,163 @@ pub const TableView = struct {
         return cnt;
     }
 
+    // Keep the zoned path out of the legacy counter's call graph. In particular,
+    // countAll -> scanRangeParallel -> countAll must never recurse on zone-list overflow.
+    noinline fn countZoneMappedRange(self: *const TableView, col: usize, lo: u32, hi: u32, pool: ?*ParallelPool) u64 {
+        const m = self.col_meta[col];
+        const n: usize = self.num_rows;
+        const all_alive = self.live_rows == self.num_rows;
+        const base = self.col_offs[col];
+
+        var eff_off_z: usize = base;
+        var eff_lo_z: u32 = lo;
+        var eff_hi_z: u32 = hi;
+        var is_bp_z = false;
+        if (m.enc == .bitpacked) {
+            const base_v = m.meta_u32;
+            if (hi < base_v) return 0;
+            eff_lo_z = if (lo <= base_v) 0 else lo - base_v;
+            eff_hi_z = hi - base_v;
+            is_bp_z = true;
+        } else if (m.enc == .dict_bitpacked) {
+            const dl: usize = m.dict_len;
+            var c_lo: usize = 0;
+            var hb: usize = dl;
+            while (c_lo < hb) {
+                const mid = c_lo + ((hb - c_lo) >> 1);
+                if (readU32(self.bytes, base + mid * 4) < lo) c_lo = mid + 1 else hb = mid;
+            }
+            var c_hi_excl: usize = c_lo;
+            hb = dl;
+            while (c_hi_excl < hb) {
+                const mid = c_hi_excl + ((hb - c_hi_excl) >> 1);
+                if (readU32(self.bytes, base + mid * 4) <= hi) c_hi_excl = mid + 1 else hb = mid;
+            }
+            if (c_lo >= c_hi_excl) return 0;
+            eff_off_z = base + dl * 4;
+            eff_lo_z = @intCast(c_lo);
+            eff_hi_z = @intCast(c_hi_excl - 1);
+            is_bp_z = true;
+        }
+
+        // Collect partial-overlap zones & immediately account for O(1) full-contained zones!
+        var exact_cnt: u64 = 0;
+        var partial_rows: usize = 0;
+        var p_zones: [256]u32 = undefined;
+        var n_p: usize = 0;
+        var overflow_p = false;
+
+        for (0..self.num_zones) |z| {
+            const zmin = self.zoneMin(col, z);
+            const zmax = self.zoneMax(col, z);
+            if (zmax < lo or zmin > hi) continue; // SKIP ENTIRE 64K-ROW ZONE (0 page faults!)
+            const zs = z * snap.v5_zone_rows;
+            const ze = @min(n, zs + snap.v5_zone_rows);
+            if (all_alive and zmin >= lo and zmax <= hi) {
+                exact_cnt += @intCast(ze - zs); // O(1) FULL-ZONE SHORT-CIRCUIT!
+                continue;
+            }
+            partial_rows += ze - zs;
+            if (n_p < p_zones.len) {
+                p_zones[n_p] = @intCast(z);
+                n_p += 1;
+            } else {
+                overflow_p = true;
+            }
+        }
+
+        if (partial_rows == 0) return exact_cnt;
+
+        if (!overflow_p) {
+            if (pool == null or pool.?.num_workers <= 1 or partial_rows < 16384) {
+                for (p_zones[0..n_p]) |z| {
+                    const zs = @as(usize, z) * snap.v5_zone_rows;
+                    const ze = @min(n, zs + snap.v5_zone_rows);
+                    exact_cnt += if (is_bp_z)
+                        countBitpackedRangeSlice(self, eff_off_z, m.bw, eff_lo_z, eff_hi_z, zs, ze, all_alive)
+                    else
+                        countRawRangeSlice(self, eff_off_z, eff_lo_z, eff_hi_z, zs, ze, all_alive);
+                }
+                return exact_cnt;
+            }
+            // Parallelize across ONLY the active partial zones (splitting single huge partial zone across workers too!)
+            const pz = pool.?;
+            const nw_z: usize = @min(pz.num_workers, 64);
+            const ZCtx = struct {
+                t: *const TableView,
+                eff_off: usize,
+                bw: u8,
+                eff_lo: u32,
+                eff_hi: u32,
+                all_alive: bool,
+                is_bp: bool,
+                nw: usize,
+                n: usize,
+                p_zones: []const u32,
+                partial_rows: usize,
+                slots: [64][8]u64 = [_][8]u64{.{0} ** 8} ** 64,
+            };
+            var zctx = ZCtx{
+                .t = self,
+                .eff_off = eff_off_z,
+                .bw = m.bw,
+                .eff_lo = eff_lo_z,
+                .eff_hi = eff_hi_z,
+                .all_alive = all_alive,
+                .is_bp = is_bp_z,
+                .nw = nw_z,
+                .n = n,
+                .p_zones = p_zones[0..n_p],
+                .partial_rows = partial_rows,
+            };
+            const zworker = struct {
+                fn run(raw: *anyopaque, wid: usize, _: usize) void {
+                    const c: *ZCtx = @ptrCast(@alignCast(raw));
+                    if (wid >= c.nw) return;
+                    const vs = (c.partial_rows * wid) / c.nw;
+                    const ve = (c.partial_rows * (wid + 1)) / c.nw;
+                    var acc: u64 = 0;
+                    var vcur: usize = 0;
+                    for (c.p_zones) |z| {
+                        const zs = @as(usize, z) * snap.v5_zone_rows;
+                        const ze = @min(c.n, zs + snap.v5_zone_rows);
+                        const zlen = ze - zs;
+                        const zend_v = vcur + zlen;
+                        if (zend_v > vs and vcur < ve) {
+                            const lo_r = zs + (if (vs > vcur) vs - vcur else 0);
+                            const hi_r = zs + (@min(ve, zend_v) - vcur);
+                            acc += if (c.is_bp)
+                                countBitpackedRangeSlice(c.t, c.eff_off, c.bw, c.eff_lo, c.eff_hi, lo_r, hi_r, c.all_alive)
+                            else
+                                countRawRangeSlice(c.t, c.eff_off, c.eff_lo, c.eff_hi, lo_r, hi_r, c.all_alive);
+                        }
+                        vcur = zend_v;
+                    }
+                    c.slots[wid][0] = acc;
+                }
+            }.run;
+            pz.dispatch(@ptrCast(&zctx), zworker);
+            for (0..nw_z) |w| exact_cnt += zctx.slots[w][0];
+            return exact_cnt;
+        }
+
+        // More than 256 partial zones: scan only partial-overlap zones directly.
+        // Fully contained zones are already in exact_cnt; never re-enter countAll.
+        for (0..self.num_zones) |z| {
+            const zmin = self.zoneMin(col, z);
+            const zmax = self.zoneMax(col, z);
+            if (zmax < lo or zmin > hi) continue;
+            if (all_alive and zmin >= lo and zmax <= hi) continue;
+            const zs = z * snap.v5_zone_rows;
+            const ze = @min(n, zs + snap.v5_zone_rows);
+            exact_cnt += if (is_bp_z)
+                countBitpackedRangeSlice(self, eff_off_z, m.bw, eff_lo_z, eff_hi_z, zs, ze, all_alive)
+            else
+                countRawRangeSlice(self, eff_off_z, eff_lo_z, eff_hi_z, zs, ze, all_alive);
+        }
+        return exact_cnt;
+    }
+
     /// G29 (`v2.3.0`): Zero-allocation parallel partitioned NEON SIMD range count over `EGRPH03`
     /// and compressed `EGRPH05` columns across `ParallelPool` (`1T == 4T == 8T` bit-exact!).
     pub noinline fn scanRangeParallel(
@@ -776,16 +1052,24 @@ pub const TableView = struct {
     ) u64 {
         if (col >= self.arity or lo > hi or self.num_rows == 0) return 0;
         const m = self.col_meta[col];
-        if (m.enc == .rle_sorted or pool == null or pool.?.num_workers <= 1 or self.num_rows < 8192) {
-            var cur = self.scanRange(col, lo, hi, if (m.enc == .rle_sorted) true else false);
+        const n: usize = self.num_rows;
+        const all_alive = (self.live_rows == n);
+        const base = self.col_offs[col];
+
+        if (m.enc == .rle_sorted) {
+            var cur = self.scanRange(col, lo, hi, true);
+            return cur.countAll();
+        }
+
+        if (self.num_zones > 0) return self.countZoneMappedRange(col, lo, hi, pool);
+
+        if (pool == null or pool.?.num_workers <= 1 or n < 8192) {
+            var cur = self.scanRange(col, lo, hi, false);
             return cur.countAll();
         }
 
         const p = pool.?;
         const nw: usize = @min(p.num_workers, 64);
-        const n: usize = self.num_rows;
-        const all_alive = (self.live_rows == n);
-        const base = self.col_offs[col];
 
         // Pre-resolve compressed comparison bounds once before thread dispatch!
         var eff_off: usize = base;
@@ -1672,6 +1956,53 @@ pub const ReadOnlySemiJoin = struct {
         return null;
     }
 
+    // Resolve raw-column metadata once per join, not for every emitted row.
+    // Sorted duplicate runs let four-lane comparisons count/skip whole runs without
+    // constructing a generic row cursor or branching through compressed decoders.
+    noinline fn countRawSorted(self: *ReadOnlySemiJoin) u64 {
+        const l = self.left;
+        const r = self.right;
+        const lb = l.col_offs[self.left_col];
+        const rb = r.col_offs[self.right_col];
+        const all_left_alive = l.live_rows == l.num_rows;
+        const all_right_alive = r.live_rows == r.num_rows;
+        var count: u64 = 0;
+        while (self.left_pos < l.num_rows) {
+            const start = self.left_pos;
+            const key = readU32(l.bytes, lb + @as(usize, start) * 4);
+            while (self.right_pos < r.num_rows) {
+                const rk = readU32(r.bytes, rb + @as(usize, self.right_pos) * 4);
+                if (rk < key or (!all_right_alive and !r.isAlive(self.right_pos))) {
+                    self.right_pos += 1;
+                } else break;
+            }
+            const matches = self.right_pos < r.num_rows and
+                readU32(r.bytes, rb + @as(usize, self.right_pos) * 4) == key;
+            var end = start;
+            const kv: @Vector(4, u32) = @splat(key);
+            while (l.num_rows - end >= 4) : (end += 4) {
+                const off = lb + @as(usize, end) * 4;
+                const values: @Vector(4, u32) = .{
+                    readU32(l.bytes, off),     readU32(l.bytes, off + 4),
+                    readU32(l.bytes, off + 8), readU32(l.bytes, off + 12),
+                };
+                if (!@reduce(.And, values == kv)) break;
+            }
+            while (end < l.num_rows and readU32(l.bytes, lb + @as(usize, end) * 4) == key) : (end += 1) {}
+            if (matches) {
+                if (all_left_alive) {
+                    count += end - start;
+                } else {
+                    for (start..end) |row| if (l.isAlive(@intCast(row))) {
+                        count += 1;
+                    };
+                }
+            }
+            self.left_pos = end;
+        }
+        return count;
+    }
+
     pub fn countAll(self: *ReadOnlySemiJoin) u64 {
         const l = self.left;
         const r = self.right;
@@ -1679,6 +2010,8 @@ pub const ReadOnlySemiJoin = struct {
         // G28 (`v2.2.0`): O(num_runs) RLE-direct Semi-Join count on compressed `EGRPH05`
         // (works both when all_alive AND with deleted rows via fast alive-bit range scan!).
         const lm = l.col_meta[self.left_col];
+        if (lm.enc == .raw_u32 and r.col_meta[self.right_col].enc == .raw_u32 and
+            self.left_sorted and self.right_sorted) return self.countRawSorted();
         if (lm.enc == .rle_sorted and self.left_pos == 0) {
             const lbase = l.col_offs[self.left_col];
             const n_runs = lm.meta_u32;
@@ -2097,14 +2430,82 @@ pub const ReadOnlyView = struct {
     // Optional embedded or standalone EGraph (EGRPH01) sub-view
     egraph: ?EGraphSubView = null,
 
-    /// Zero-allocation open for any `EGRPH01` or `EGRPH03` snapshot with `<= 64` tables!
+    // G30 (`v2.4.0`): Optional persistent UTF-8 String/Symbol dictionary inside `EGRPH05`
+    sym_count: u32 = 0,
+    sym_offs_off: usize = 0,
+    sym_data_off: usize = 0,
+    sym_data_len: usize = 0,
+
+    // G30 (`v2.4.0`): Optional OS-backed POSIX `mmap` mapping (unmapped cleanly on `deinit()`)
+    mmap_backing: ?MmapFile = null,
+
+    /// Zero-allocation open for any `EGRPH01`, `EGRPH03`, or `EGRPH05` snapshot with `<= 16` tables!
     pub noinline fn open(bytes: []const u8, opts: OpenOptions) SnapshotError!ReadOnlyView {
         return openImpl(bytes, opts, null);
     }
 
-    /// Allocator-backed open supporting `> 64` tables (still performs ZERO allocations when `num_tables <= 64`!).
+    /// Allocator-backed open supporting `> 16` tables (still performs ZERO allocations when `num_tables <= 16`!).
     pub fn openWithAllocator(allocator: Allocator, bytes: []const u8, opts: OpenOptions) SnapshotError!ReadOnlyView {
         return openImpl(bytes, opts, allocator);
+    }
+
+    /// G30 (`v2.4.0`): True zero-copy OS-backed POSIX `mmap(PROT_READ, MAP_PRIVATE)` file open!
+    /// Skips heap file-reads completely (`0` heap bytes for `<= 16` tables); call `view.deinit()` to `munmap`.
+    pub noinline fn openFileMmap(path: []const u8, opts: OpenOptions) MmapError!ReadOnlyView {
+        var mf = try MmapFile.openReadOnly(path);
+        errdefer mf.deinit();
+        var view = try openImpl(mf.slice(), opts, null);
+        view.mmap_backing = mf;
+        return view;
+    }
+
+    /// G30 (`v2.4.0`): Allocator-backed POSIX `mmap` file open supporting `> 16` tables.
+    pub noinline fn openFileMmapWithAllocator(allocator: Allocator, path: []const u8, opts: OpenOptions) MmapError!ReadOnlyView {
+        var mf = try MmapFile.openReadOnly(path);
+        errdefer mf.deinit();
+        var view = try openImpl(mf.slice(), opts, allocator);
+        view.mmap_backing = mf;
+        return view;
+    }
+
+    pub inline fn isMmapBacked(self: *const ReadOnlyView) bool {
+        return self.mmap_backing != null;
+    }
+
+    pub inline fn symbolCount(self: *const ReadOnlyView) usize {
+        return self.sym_count;
+    }
+
+    /// Zero-copy `O(1)` UTF-8 slice into the persisted `EGRPH05` symbol dictionary!
+    pub inline fn symbolSlice(self: *const ReadOnlyView, sym_id: u32) ?[]const u8 {
+        if (sym_id >= self.sym_count) return null;
+        const s: usize = readU32(self.bytes, self.sym_offs_off + @as(usize, sym_id) * 4);
+        const e: usize = readU32(self.bytes, self.sym_offs_off + @as(usize, sym_id + 1) * 4);
+        if (e < s or e > self.sym_data_len) return null;
+        return self.bytes[self.sym_data_off + s .. self.sym_data_off + e];
+    }
+
+    /// Zero-allocation symbol lookup (`name -> sym_id`) directly over the `EGRPH05` dictionary!
+    pub fn findSymbolId(self: *const ReadOnlyView, name: []const u8) ?u32 {
+        if (self.sym_count == 0) return null;
+        // Fast O(log N) probe assuming lexicographically sorted dictionary; fallback to scan if unsorted!
+        var lo: usize = 0;
+        var hi: usize = self.sym_count;
+        while (lo < hi) {
+            const mid = lo + ((hi - lo) >> 1);
+            const s = self.symbolSlice(@intCast(mid)) orelse return null;
+            switch (std.mem.order(u8, s, name)) {
+                .eq => return @intCast(mid),
+                .lt => lo = mid + 1,
+                .gt => hi = mid,
+            }
+        }
+        // Fallback linear scan for caller-supplied unsorted dictionaries
+        for (0..self.sym_count) |i| {
+            const s = self.symbolSlice(@intCast(i)) orelse continue;
+            if (std.mem.eql(u8, s, name)) return @intCast(i);
+        }
+        return null;
     }
 
     pub fn deinit(self: *ReadOnlyView) void {
@@ -2113,6 +2514,10 @@ pub const ReadOnlyView = struct {
         }
         self.extra_tables = null;
         self.extra_alloc = null;
+        if (self.mmap_backing) |*mf| {
+            mf.deinit();
+            self.mmap_backing = null;
+        }
     }
 
     fn openImpl(bytes: []const u8, opts: OpenOptions, opt_alloc: ?Allocator) SnapshotError!ReadOnlyView {
@@ -2247,9 +2652,14 @@ pub const ReadOnlyView = struct {
 
             var col_offs: [rel.max_arity]usize = .{0} ** rel.max_arity;
             var col_meta: [rel.max_arity]ColMeta = [_]ColMeta{.{}} ** rel.max_arity;
+            var zone_offs: [rel.max_arity]usize = .{0} ** rel.max_arity;
+            var num_zones: u32 = 0;
 
             if (is_v5) {
                 if (alive_words == 0 and live_rows != num_rows) return error.CorruptPayload;
+                const has_zm = (flags & snap.flag_unified_v5_zonemaps) != 0;
+                num_zones = if (has_zm) @intCast((@as(usize, num_rows) + snap.v5_zone_rows - 1) / snap.v5_zone_rows) else 0;
+                const zm_bytes: usize = @as(usize, num_zones) * 8;
                 for (0..arity) |c| {
                     if (pos + 12 > db_end) return error.TruncatedSnapshot;
                     const enc_raw = bytes[pos];
@@ -2260,7 +2670,7 @@ pub const ReadOnlyView = struct {
                     const meta_u32 = readU32(bytes, pos + 4);
                     const pay_len = readU32(bytes, pos + 8);
                     pos += 12;
-                    if (pos + pay_len > db_end) return error.TruncatedSnapshot;
+                    if (pos + pay_len + zm_bytes > db_end) return error.TruncatedSnapshot;
                     switch (enc) {
                         .raw_u32 => if (pay_len != @as(usize, num_rows) * 4) return error.CorruptPayload,
                         .bitpacked => {
@@ -2280,6 +2690,8 @@ pub const ReadOnlyView = struct {
                     col_offs[c] = pos;
                     col_meta[c] = .{ .enc = enc, .bw = bw, .dict_len = dict_len, .meta_u32 = meta_u32 };
                     pos += pay_len;
+                    zone_offs[c] = pos;
+                    pos += zm_bytes;
                 }
             } else {
                 const col_stride = @as(usize, num_rows) * 4;
@@ -2308,7 +2720,27 @@ pub const ReadOnlyView = struct {
                 .subsumed_off = sub_off,
                 .col_offs = col_offs,
                 .col_meta = col_meta,
+                .zone_offs = zone_offs,
+                .num_zones = num_zones,
             };
+        }
+
+        if (is_v5 and (flags & snap.flag_unified_v5_symdict) != 0) {
+            if (pos + 4 > db_end) return error.TruncatedSnapshot;
+            const n_syms = readU32(bytes, pos);
+            pos += 4;
+            const offs_off = pos;
+            const offs_bytes = (@as(usize, n_syms) + 1) * 4;
+            if (pos + offs_bytes > db_end) return error.TruncatedSnapshot;
+            const total_text: usize = readU32(bytes, offs_off + @as(usize, n_syms) * 4);
+            pos += offs_bytes;
+            const data_off = pos;
+            if (pos + total_text > db_end) return error.TruncatedSnapshot;
+            pos += total_text;
+            view.sym_count = n_syms;
+            view.sym_offs_off = offs_off;
+            view.sym_data_off = data_off;
+            view.sym_data_len = total_text;
         }
 
         if (pos != db_end) return error.CorruptPayload;
@@ -2957,6 +3389,46 @@ pub const ReadOnlyDeltaChain = struct {
     cum_rows: [max_chain_deltas + 1][max_inline_tables]u32 =
         [_][max_inline_tables]u32{[_]u32{0} ** max_inline_tables} ** (max_chain_deltas + 1),
     indexed_tables: usize = 0,
+    /// G30 (`v2.4.0`): Optional OS-backed POSIX `mmap` mappings for base + `0..16` deltas!
+    mmap_deltas: [max_chain_deltas]?MmapFile = .{null} ** max_chain_deltas,
+
+    /// G30 (`v2.4.0`): True zero-copy OS-backed POSIX `mmap` open for base `EGRPH05`/`EGRPH03`
+    /// file + `0..16` SHA-256-chained `EGRPH04` delta files (`0` heap allocations!).
+    /// Call `chain.deinit()` to cleanly `munmap` every backing file.
+    pub noinline fn openFilesMmap(
+        base_path: []const u8,
+        delta_paths: []const []const u8,
+        opts: OpenOptions,
+    ) MmapError!ReadOnlyDeltaChain {
+        if (delta_paths.len > max_chain_deltas) return error.UnsupportedVersion;
+        var base_mf = try MmapFile.openReadOnly(base_path);
+        errdefer base_mf.deinit();
+
+        var delta_mfs: [max_chain_deltas]?MmapFile = .{null} ** max_chain_deltas;
+        var delta_slices: [max_chain_deltas][]const u8 = undefined;
+        errdefer for (&delta_mfs) |*mm| if (mm.*) |*m| m.deinit();
+
+        for (delta_paths, 0..) |dp, i| {
+            const mf = try MmapFile.openReadOnly(dp);
+            delta_mfs[i] = mf;
+            delta_slices[i] = mf.slice();
+        }
+
+        var chain = try open(base_mf.slice(), delta_slices[0..delta_paths.len], opts);
+        chain.base.mmap_backing = base_mf;
+        chain.mmap_deltas = delta_mfs;
+        return chain;
+    }
+
+    pub fn deinit(self: *ReadOnlyDeltaChain) void {
+        self.base.deinit();
+        for (&self.mmap_deltas) |*mm| {
+            if (mm.*) |*m| {
+                m.deinit();
+                mm.* = null;
+            }
+        }
+    }
 
     pub noinline fn open(
         base_bytes: []const u8,

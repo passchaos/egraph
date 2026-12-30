@@ -162,6 +162,8 @@ pub const GroupAgg = readonly_view.GroupAgg;
 pub const GroupBySummary = readonly_view.GroupBySummary;
 pub const max_chain_deltas = readonly_view.max_chain_deltas;
 pub const ReadOnlyDeltaChain = readonly_view.ReadOnlyDeltaChain;
+pub const MmapError = readonly_view.MmapError;
+pub const MmapFile = readonly_view.MmapFile;
 pub const ColFilter = readonly_view.ColFilter;
 pub const extract_auto = @import("extract_auto.zig");
 pub const AutoExtractError = extract_auto.AutoExtractError;
@@ -209,6 +211,13 @@ pub const HybridParetoPoint = extract_hybrid.HybridParetoPoint;
 pub const HybridParetoResult = extract_hybrid.HybridParetoResult;
 pub const extractHybridPareto = extract_hybrid.extractHybridPareto;
 pub const extractHybridBudgeted = extract_hybrid.extractHybridBudgeted;
+pub const HybridHwOp = extract_hybrid.HybridHwOp;
+pub const HybridHwParetoConfig = extract_hybrid.HybridHwParetoConfig;
+pub const HybridHwParetoPoint = extract_hybrid.HybridHwParetoPoint;
+pub const HybridHwParetoResult = extract_hybrid.HybridHwParetoResult;
+pub const HybridHwVerifyMetrics = extract_hybrid.HybridHwVerifyMetrics;
+pub const extractHybridHwPareto = extract_hybrid.extractHybridHwPareto;
+pub const verifyHybridHwSchedule = extract_hybrid.verifyHybridHwSchedule;
 pub const scoped_db = @import("scoped_db.zig");
 pub const scoped_hybrid = @import("scoped_hybrid.zig");
 pub const ScopedDbError = scoped_db.ScopedDbError;
@@ -243,7 +252,6 @@ pub const StreamParetoPoint = stream_extract.StreamParetoPoint;
 pub const ConcurrentPeakMemoryDagExtractor = stream_extract.ConcurrentPeakMemoryDagExtractor;
 pub const extractConcurrentPeakMemoryOptimal = stream_extract.extractConcurrentPeakMemoryOptimal;
 pub const verifyStreamSchedule = stream_extract.verifyStreamSchedule;
-pub const c_abi = @import("c_abi.zig");
 
 pub const Justification = explain.Justification;
 pub const ProofError = explain.ProofError;
@@ -403,4 +411,5 @@ test {
     _ = @import("tests_g27.zig");
     _ = @import("tests_g28.zig");
     _ = @import("tests_g29.zig");
+    _ = @import("tests_g30.zig");
 }
