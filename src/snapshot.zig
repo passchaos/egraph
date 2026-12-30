@@ -36,6 +36,21 @@ pub const unified_magic_bytes: [8]u8 = "EGRPH03\x00".*;
 pub const unified_format_version: u32 = 3;
 pub const delta_magic_bytes: [8]u8 = "EGRPH04\x00".*;
 pub const delta_format_version: u32 = 4;
+/// G28 (`v2.2.0`): Compressed Columnar Bit-Packed / Dictionary / RLE-Sorted Snapshot Tier (`EGRPH05`).
+pub const compressed_magic_bytes: [8]u8 = "EGRPH05\x00".*;
+pub const compressed_format_version: u32 = 5;
+
+pub const ColEncoding = enum(u8) {
+    raw_u32 = 0,
+    bitpacked = 1,
+    dict_bitpacked = 2,
+    rle_sorted = 3,
+};
+
+pub const Egrph05Options = struct {
+    merkle_sha256: bool = true,
+    pool: ?*ParallelPool = null,
+};
 pub const flag_unified_has_db: u32 = 1 << 0;
 pub const flag_unified_has_egraph: u32 = 1 << 1;
 /// G26 (`v2.0.0`): Opt-in parallel chunked Merkle-SHA-256 integrity mode for `EGRPH03`.
@@ -1419,6 +1434,9 @@ pub fn verifyDatabaseSnapshot(bytes: []const u8) SnapshotError!UnifiedSnapshotHe
 /// and hashes Merkle chunks concurrently across `pool` when enabled!
 pub noinline fn verifyDatabaseSnapshotParallel(bytes: []const u8, pool: ?*ParallelPool) SnapshotError!UnifiedSnapshotHeader {
     if (bytes.len < header_size + checksum_size) return error.TruncatedSnapshot;
+    if (std.mem.eql(u8, bytes[0..8], &compressed_magic_bytes)) {
+        return verifyDatabaseSnapshotEgrph05(bytes, pool);
+    }
     if (!std.mem.eql(u8, bytes[0..8], &unified_magic_bytes)) return error.InvalidMagic;
 
     const payload_end = bytes.len - checksum_size;
@@ -1629,6 +1647,9 @@ fn loadDbPayloadFromReader(
 /// verified `EGRPH03` snapshot with exact table specs, semilattice merge policies,
 /// union-find chains, epochs, subsumption bitsets, and single-pass key indices.
 pub fn loadDatabaseSnapshot(allocator: Allocator, bytes: []const u8) SnapshotError!rel_mod.Database {
+    if (bytes.len >= 8 and std.mem.eql(u8, bytes[0..8], &compressed_magic_bytes)) {
+        return loadDatabaseSnapshotEgrph05(allocator, bytes);
+    }
     const hdr = try verifyDatabaseSnapshot(bytes);
     const payload_end = bytes.len - checksum_size;
     var r = ByteReader{ .data = bytes[header_size..payload_end] };
@@ -2122,5 +2143,594 @@ pub fn loadDatabaseWithDelta(
     var db = try loadDatabaseSnapshot(allocator, base_egrph03_bytes);
     errdefer db.deinit();
     _ = try applyDatabaseDeltaSnapshot(allocator, &db, base_egrph03_bytes, delta_bytes);
+    return db;
+}
+
+// ============================================================================
+// G28 (`v2.2.0`): Compressed Columnar Bit-Packed / Dictionary / RLE `EGRPH05`
+// ============================================================================
+
+pub inline fn unpackBitsFromBytes(bytes: []const u8, data_off: usize, row: usize, bw: u8) u32 {
+    if (bw == 0) return 0;
+    const bit_pos = row * @as(usize, bw);
+    const w_idx = bit_pos >> 6;
+    const shift: u6 = @intCast(bit_pos & 63);
+    const off = data_off + w_idx * 8;
+    const w0 = std.mem.readInt(u64, bytes[off..][0..8], .little);
+    const mask: u64 = if (bw == 32) 0xFFFF_FFFF else (@as(u64, 1) << @as(u6, @intCast(bw))) - 1;
+    const rem: usize = 64 - @as(usize, shift);
+    if (rem >= bw) {
+        return @truncate((w0 >> shift) & mask);
+    }
+    const w1 = std.mem.readInt(u64, bytes[off + 8 ..][0..8], .little);
+    const combined = (w0 >> shift) | (w1 << @as(u6, @intCast(rem)));
+    return @truncate(combined & mask);
+}
+
+const ColPlan = struct {
+    enc: ColEncoding,
+    bw: u8,
+    dict_len: u16,
+    meta_u32: u32, // base_val (bitpacked) or num_runs (rle_sorted)
+    payload_bytes: usize,
+    dict_vals: [256]u32 = undefined,
+};
+
+fn planColumnEncoding(vals: []const u32) ColPlan {
+    const n = vals.len;
+    if (n == 0) {
+        return .{ .enc = .raw_u32, .bw = 32, .dict_len = 0, .meta_u32 = 0, .payload_bytes = 0 };
+    }
+    const raw_bytes = n * 4;
+    var min_v: u32 = vals[0];
+    var max_v: u32 = vals[0];
+    var mono = true;
+    var num_runs: u32 = 1;
+    var prev = vals[0];
+
+    // Zero-alloc stack dictionary tracker (up to 256 distinct values).
+    var dict_vals: [256]u32 = undefined;
+    var dict_len: usize = 1;
+    var dict_ok = true;
+    dict_vals[0] = vals[0];
+    // Tiny 512-slot open-addressed index on stack for O(1) distinct lookup!
+    var dict_ht: [512]u16 = .{0xFFFF} ** 512;
+    dict_ht[(vals[0] *% 2654435761) >> 23] = 0;
+
+    for (vals[1..]) |v| {
+        if (v < min_v) min_v = v;
+        if (v > max_v) max_v = v;
+        if (v < prev) mono = false;
+        if (v != prev) {
+            num_runs +|= 1;
+            prev = v;
+        }
+        if (dict_ok) {
+            var slot: usize = (v *% 2654435761) >> 23;
+            while (true) : (slot = (slot + 1) & 511) {
+                const idx = dict_ht[slot];
+                if (idx == 0xFFFF) {
+                    if (dict_len < 256) {
+                        dict_ht[slot] = @intCast(dict_len);
+                        dict_vals[dict_len] = v;
+                        dict_len += 1;
+                    } else {
+                        dict_ok = false;
+                    }
+                    break;
+                }
+                if (dict_vals[idx] == v) break;
+            }
+        }
+    }
+
+    // 1. Candidate: FoR fixed-width bitpacking
+    const span = max_v - min_v;
+    const for_bw: u8 = if (span == 0) 0 else @intCast(32 - @clz(span));
+    const for_words: usize = if (for_bw == 0) 0 else ((n * @as(usize, for_bw) + 63) / 64);
+    const for_bytes: usize = for_words * 8;
+
+    var best = ColPlan{
+        .enc = if (for_bw < 32 and for_bytes < raw_bytes) .bitpacked else .raw_u32,
+        .bw = if (for_bw < 32 and for_bytes < raw_bytes) for_bw else 32,
+        .dict_len = 0,
+        .meta_u32 = if (for_bw < 32 and for_bytes < raw_bytes) min_v else 0,
+        .payload_bytes = if (for_bw < 32 and for_bytes < raw_bytes) for_bytes else raw_bytes,
+    };
+
+    // 2. Candidate: Dictionary + bitpacked sorted codes (beats FoR on sparse wide-range domains!)
+    if (dict_ok and dict_len >= 2 and dict_len <= 256) {
+        const code_bw: u8 = @intCast(32 - @clz(@as(u32, @intCast(dict_len - 1))));
+        const code_words: usize = (n * @as(usize, code_bw) + 63) / 64;
+        const dict_bytes: usize = dict_len * 4 + code_words * 8;
+        if (dict_bytes < best.payload_bytes) {
+            std.mem.sort(u32, dict_vals[0..dict_len], {}, std.sort.asc(u32));
+            best = .{
+                .enc = .dict_bitpacked,
+                .bw = code_bw,
+                .dict_len = @intCast(dict_len),
+                .meta_u32 = 0,
+                .payload_bytes = dict_bytes,
+                .dict_vals = dict_vals,
+            };
+        }
+    }
+
+    // 3. Candidate: Sorted RLE (`(val: u32, end_row_excl: u32)` per run!)
+    if (mono and num_runs > 0) {
+        const rle_bytes: usize = @as(usize, num_runs) * 8;
+        if (rle_bytes < best.payload_bytes) {
+            best = .{
+                .enc = .rle_sorted,
+                .bw = 0,
+                .dict_len = 0,
+                .meta_u32 = num_runs,
+                .payload_bytes = rle_bytes,
+            };
+        }
+    }
+
+    return best;
+}
+
+/// Saves a `relational.Database` into the G28 (`v2.2.0`) compressed columnar `EGRPH05`
+/// format (auto-selecting per-column FoR bit-packing, sorted dictionary+bitpack, or sorted RLE,
+/// with optional parallel Merkle-SHA-256 integrity across `opts.pool`!).
+pub noinline fn saveDatabaseSnapshotEgrph05(
+    allocator: Allocator,
+    db: *const rel_mod.Database,
+    opts: Egrph05Options,
+) SnapshotError![]u8 {
+    for (db.tables.items) |*tbl| {
+        if (tbl.spec.merge == .custom) return error.UnsupportedCustomMerge;
+    }
+
+    var total_rows: u32 = 0;
+    for (db.tables.items) |*tbl| total_rows +|= @intCast(tbl.live_rows);
+
+    const n_tables = db.tables.items.len;
+    const col_plans = try allocator.alloc([rel_mod.max_arity]ColPlan, n_tables);
+    defer allocator.free(col_plans);
+
+    // Pre-plan every column & compute exact total byte size for ONE single allocation!
+    var payload_len: usize = 8 + 4 + db.uf.parents.items.len * 4 + 4 + db.uf.displaced.items.len * 4;
+    for (db.tables.items, 0..) |*tbl, ti| {
+        const n = tbl.num_rows;
+        const all_alive = (tbl.live_rows == n);
+        const alive_w: usize = if (all_alive) 0 else tbl.alive_bits.items.len;
+        const sub_w: usize = if (tbl.subsumed_rows == 0) 0 else tbl.subsumed_bits.items.len;
+        payload_len += 4 + tbl.spec.name.len + 8 + 16 + 12 + tbl.epoch_offsets.items.len * 4 + alive_w * 8 + sub_w * 8;
+        for (0..tbl.spec.arity) |c| {
+            const p = planColumnEncoding(tbl.cols[c].items[0..n]);
+            col_plans[ti][c] = p;
+            payload_len += 12 + p.payload_bytes;
+        }
+    }
+
+    const total_len = header_size + payload_len + checksum_size;
+    const out = try allocator.alloc(u8, total_len);
+    errdefer allocator.free(out);
+
+    var flags: u32 = flag_unified_has_db;
+    if (opts.merkle_sha256) flags |= flag_unified_merkle_sha256;
+
+    // 32-byte header
+    @memcpy(out[0..8], &compressed_magic_bytes);
+    std.mem.writeInt(u32, out[8..12], compressed_format_version, .little);
+    std.mem.writeInt(u32, out[12..16], flags, .little);
+    std.mem.writeInt(u32, out[16..20], @intCast(n_tables), .little);
+    std.mem.writeInt(u32, out[20..24], total_rows, .little);
+    std.mem.writeInt(u32, out[24..28], @intCast(db.uf.parents.items.len), .little);
+    std.mem.writeInt(u32, out[28..32], 0, .little); // eg_bytes_len
+
+    var pos: usize = header_size;
+    std.mem.writeInt(u64, out[pos..][0..8], db.epoch, .little);
+    pos += 8;
+    std.mem.writeInt(u32, out[pos..][0..4], @intCast(db.uf.parents.items.len), .little);
+    pos += 4;
+    for (db.uf.parents.items) |p| {
+        std.mem.writeInt(u32, out[pos..][0..4], p, .little);
+        pos += 4;
+    }
+    std.mem.writeInt(u32, out[pos..][0..4], @intCast(db.uf.displaced.items.len), .little);
+    pos += 4;
+    for (db.uf.displaced.items) |d| {
+        std.mem.writeInt(u32, out[pos..][0..4], d, .little);
+        pos += 4;
+    }
+
+    for (db.tables.items, 0..) |*tbl, ti| {
+        const n = tbl.num_rows;
+        std.mem.writeInt(u32, out[pos..][0..4], @intCast(tbl.spec.name.len), .little);
+        pos += 4;
+        @memcpy(out[pos .. pos + tbl.spec.name.len], tbl.spec.name);
+        pos += tbl.spec.name.len;
+
+        out[pos] = tbl.spec.arity;
+        out[pos + 1] = tbl.spec.n_keys;
+        std.mem.writeInt(u16, out[pos + 2 ..][0..2], tbl.spec.eq_sort_mask, .little);
+        out[pos + 4] = encodeMergePolicy(tbl.spec.merge) catch return error.UnsupportedCustomMerge;
+        out[pos + 5] = 0;
+        out[pos + 6] = 0;
+        out[pos + 7] = 0;
+        pos += 8;
+
+        std.mem.writeInt(u32, out[pos..][0..4], n, .little);
+        std.mem.writeInt(u32, out[pos + 4 ..][0..4], @intCast(tbl.live_rows), .little);
+        std.mem.writeInt(u32, out[pos + 8 ..][0..4], @intCast(tbl.subsumed_rows), .little);
+        std.mem.writeInt(u32, out[pos + 12 ..][0..4], @intCast(tbl.rebuild_cursor), .little);
+        pos += 16;
+
+        const all_alive = (tbl.live_rows == n);
+        const alive_w: usize = if (all_alive) 0 else tbl.alive_bits.items.len;
+        const sub_w: usize = if (tbl.subsumed_rows == 0) 0 else tbl.subsumed_bits.items.len;
+        std.mem.writeInt(u32, out[pos..][0..4], @intCast(tbl.epoch_offsets.items.len), .little);
+        std.mem.writeInt(u32, out[pos + 4 ..][0..4], @intCast(alive_w), .little);
+        std.mem.writeInt(u32, out[pos + 8 ..][0..4], @intCast(sub_w), .little);
+        pos += 12;
+
+        for (tbl.epoch_offsets.items) |ep| {
+            std.mem.writeInt(u32, out[pos..][0..4], ep, .little);
+            pos += 4;
+        }
+        if (alive_w > 0) {
+            for (tbl.alive_bits.items) |w| {
+                std.mem.writeInt(u64, out[pos..][0..8], w, .little);
+                pos += 8;
+            }
+        }
+        if (sub_w > 0) {
+            for (tbl.subsumed_bits.items) |w| {
+                std.mem.writeInt(u64, out[pos..][0..8], w, .little);
+                pos += 8;
+            }
+        }
+
+        // Encode each column according to `col_plans[ti][c]` (concurrently across `opts.pool` when >1 col!).
+        const ColJob = struct {
+            dst: []u8,
+            vals: []const u32,
+            plan: *const ColPlan,
+        };
+        var jobs: [rel_mod.max_arity]ColJob = undefined;
+        const ar = tbl.spec.arity;
+        for (0..ar) |c| {
+            const p = &col_plans[ti][c];
+            out[pos] = @intFromEnum(p.enc);
+            out[pos + 1] = p.bw;
+            std.mem.writeInt(u16, out[pos + 2 ..][0..2], p.dict_len, .little);
+            std.mem.writeInt(u32, out[pos + 4 ..][0..4], p.meta_u32, .little);
+            std.mem.writeInt(u32, out[pos + 8 ..][0..4], @intCast(p.payload_bytes), .little);
+            pos += 12;
+            jobs[c] = .{
+                .dst = out[pos .. pos + p.payload_bytes],
+                .vals = tbl.cols[c].items[0..n],
+                .plan = p,
+            };
+            pos += p.payload_bytes;
+        }
+        const encodeOne = struct {
+            fn go(job: ColJob) void {
+                const p = job.plan;
+                const vals = job.vals;
+                var off: usize = 0;
+                switch (p.enc) {
+                    .raw_u32 => {
+                        for (vals) |v| {
+                            std.mem.writeInt(u32, job.dst[off..][0..4], v, .little);
+                            off += 4;
+                        }
+                    },
+                    .bitpacked => {
+                        if (p.payload_bytes > 0) {
+                            const base_v = p.meta_u32;
+                            const bw: u7 = @intCast(p.bw);
+                            var acc: u64 = 0;
+                            var bits: u7 = 0;
+                            for (vals) |v| {
+                                const d: u64 = v - base_v;
+                                acc |= d << @as(u6, @intCast(bits));
+                                bits += bw;
+                                if (bits >= 64) {
+                                    std.mem.writeInt(u64, job.dst[off..][0..8], acc, .little);
+                                    off += 8;
+                                    bits -= 64;
+                                    acc = if (bits == 0) 0 else d >> @as(u6, @intCast(bw - bits));
+                                }
+                            }
+                            if (bits > 0) {
+                                std.mem.writeInt(u64, job.dst[off..][0..8], acc, .little);
+                                off += 8;
+                            }
+                        }
+                    },
+                    .dict_bitpacked => {
+                        const dl: usize = p.dict_len;
+                        for (p.dict_vals[0..dl]) |dv| {
+                            std.mem.writeInt(u32, job.dst[off..][0..4], dv, .little);
+                            off += 4;
+                        }
+                        const code_bytes = p.payload_bytes - dl * 4;
+                        if (code_bytes > 0) {
+                            var ht_k: [512]u32 = .{0} ** 512;
+                            var ht_v: [512]u16 = .{0xFFFF} ** 512;
+                            for (p.dict_vals[0..dl], 0..) |dv, ci| {
+                                var sl: usize = (dv *% 2654435761) >> 23;
+                                while (ht_v[sl] != 0xFFFF) : (sl = (sl + 1) & 511) {}
+                                ht_k[sl] = dv;
+                                ht_v[sl] = @intCast(ci);
+                            }
+                            const bw: u7 = @intCast(p.bw);
+                            var acc: u64 = 0;
+                            var bits: u7 = 0;
+                            for (vals) |v| {
+                                var sl: usize = (v *% 2654435761) >> 23;
+                                while (ht_k[sl] != v) : (sl = (sl + 1) & 511) {}
+                                const d: u64 = ht_v[sl];
+                                acc |= d << @as(u6, @intCast(bits));
+                                bits += bw;
+                                if (bits >= 64) {
+                                    std.mem.writeInt(u64, job.dst[off..][0..8], acc, .little);
+                                    off += 8;
+                                    bits -= 64;
+                                    acc = if (bits == 0) 0 else d >> @as(u6, @intCast(bw - bits));
+                                }
+                            }
+                            if (bits > 0) {
+                                std.mem.writeInt(u64, job.dst[off..][0..8], acc, .little);
+                                off += 8;
+                            }
+                        }
+                    },
+                    .rle_sorted => {
+                        var run_val = vals[0];
+                        for (vals[1..], 1..) |v, ri| {
+                            if (v != run_val) {
+                                std.mem.writeInt(u32, job.dst[off..][0..4], run_val, .little);
+                                std.mem.writeInt(u32, job.dst[off + 4 ..][0..4], @intCast(ri), .little);
+                                off += 8;
+                                run_val = v;
+                            }
+                        }
+                        std.mem.writeInt(u32, job.dst[off..][0..4], run_val, .little);
+                        std.mem.writeInt(u32, job.dst[off + 4 ..][0..4], @intCast(vals.len), .little);
+                        off += 8;
+                    },
+                }
+            }
+        }.go;
+
+        if (opts.pool != null and opts.pool.?.num_workers > 1 and ar > 1 and n >= 8192) {
+            const Ctx = struct {
+                js: []const ColJob,
+                next: std.atomic.Value(usize),
+            };
+            var ctx = Ctx{ .js = jobs[0..ar], .next = std.atomic.Value(usize).init(0) };
+            const wfn = struct {
+                fn run(raw: *anyopaque, _: usize, _: usize) void {
+                    const c: *Ctx = @ptrCast(@alignCast(raw));
+                    while (true) {
+                        const idx = c.next.fetchAdd(1, .monotonic);
+                        if (idx >= c.js.len) break;
+                        encodeOne(c.js[idx]);
+                    }
+                }
+            }.run;
+            opts.pool.?.dispatch(@ptrCast(&ctx), wfn);
+        } else {
+            for (jobs[0..ar]) |jb| encodeOne(jb);
+        }
+    }
+
+    std.debug.assert(pos == header_size + payload_len);
+    const digest = computeUnifiedDigest(out[0..pos], flags, opts.pool);
+    @memcpy(out[pos..][0..checksum_size], &digest);
+    return out;
+}
+
+/// Verifies an `EGRPH05` compressed snapshot's header and SHA-256 / parallel Merkle-SHA-256 checksum!
+pub noinline fn verifyDatabaseSnapshotEgrph05(
+    bytes: []const u8,
+    pool: ?*ParallelPool,
+) SnapshotError!UnifiedSnapshotHeader {
+    if (bytes.len < header_size + checksum_size) return error.TruncatedSnapshot;
+    if (!std.mem.eql(u8, bytes[0..8], &compressed_magic_bytes)) return error.InvalidMagic;
+
+    const version = std.mem.readInt(u32, bytes[8..12], .little);
+    if (version != compressed_format_version) return error.UnsupportedVersion;
+    const flags = std.mem.readInt(u32, bytes[12..16], .little);
+
+    const payload_end = bytes.len - checksum_size;
+    const computed = computeUnifiedDigest(bytes[0..payload_end], flags, pool);
+    const stored = bytes[payload_end..][0..checksum_size];
+    if (!std.crypto.timing_safe.eql([checksum_size]u8, computed, stored.*)) {
+        return error.ChecksumMismatch;
+    }
+
+    return .{
+        .version = version,
+        .flags = flags,
+        .num_tables = std.mem.readInt(u32, bytes[16..20], .little),
+        .total_rows = std.mem.readInt(u32, bytes[20..24], .little),
+        .uf_len = std.mem.readInt(u32, bytes[24..28], .little),
+        .eg_bytes_len = std.mem.readInt(u32, bytes[28..32], .little),
+        .sha256 = computed,
+    };
+}
+
+/// Loads a verified `EGRPH05` compressed columnar snapshot back into a live `relational.Database`!
+pub noinline fn loadDatabaseSnapshotEgrph05(
+    allocator: Allocator,
+    bytes: []const u8,
+) SnapshotError!rel_mod.Database {
+    const hdr = try verifyDatabaseSnapshotEgrph05(bytes, null);
+    const payload_end = bytes.len - checksum_size;
+    var pos: usize = header_size;
+
+    var db = rel_mod.Database.init(allocator);
+    errdefer db.deinit();
+
+    if (pos + 12 > payload_end) return error.TruncatedSnapshot;
+    db.epoch = std.mem.readInt(u64, bytes[pos..][0..8], .little);
+    pos += 8;
+    const uf_len = std.mem.readInt(u32, bytes[pos..][0..4], .little);
+    pos += 4;
+    if (pos + @as(usize, uf_len) * 4 + 4 > payload_end) return error.TruncatedSnapshot;
+    try db.uf.parents.ensureTotalCapacity(allocator, uf_len);
+    for (0..uf_len) |_| {
+        db.uf.parents.appendAssumeCapacity(std.mem.readInt(u32, bytes[pos..][0..4], .little));
+        pos += 4;
+    }
+    const disp_len = std.mem.readInt(u32, bytes[pos..][0..4], .little);
+    pos += 4;
+    if (pos + @as(usize, disp_len) * 4 > payload_end) return error.TruncatedSnapshot;
+    try db.uf.displaced.ensureTotalCapacity(allocator, disp_len);
+    for (0..disp_len) |_| {
+        db.uf.displaced.appendAssumeCapacity(std.mem.readInt(u32, bytes[pos..][0..4], .little));
+        pos += 4;
+    }
+
+    for (0..hdr.num_tables) |_| {
+        if (pos + 4 > payload_end) return error.TruncatedSnapshot;
+        const name_len = std.mem.readInt(u32, bytes[pos..][0..4], .little);
+        pos += 4;
+        if (pos + name_len + 8 + 16 + 12 > payload_end) return error.TruncatedSnapshot;
+        const name_src = bytes[pos .. pos + name_len];
+        pos += name_len;
+
+        const arity = bytes[pos];
+        const n_keys = bytes[pos + 1];
+        const eq_mask = std.mem.readInt(u16, bytes[pos + 2 ..][0..2], .little);
+        const mp = try decodeMergePolicy(bytes[pos + 4]);
+        pos += 8;
+        if (arity == 0 or arity > rel_mod.max_arity or n_keys > arity) return error.CorruptPayload;
+
+        try db.owned_table_names.ensureUnusedCapacity(allocator, 1);
+        const owned_name = try allocator.dupe(u8, name_src);
+        db.owned_table_names.appendAssumeCapacity(owned_name);
+        const tid = try db.addTable(.{
+            .name = owned_name,
+            .arity = arity,
+            .n_keys = n_keys,
+            .eq_sort_mask = eq_mask,
+            .merge = mp,
+        });
+        const tbl = db.getTableMut(tid);
+
+        const num_rows = std.mem.readInt(u32, bytes[pos..][0..4], .little);
+        const live_rows = std.mem.readInt(u32, bytes[pos + 4 ..][0..4], .little);
+        const sub_rows = std.mem.readInt(u32, bytes[pos + 8 ..][0..4], .little);
+        const rebuild_cursor = std.mem.readInt(u32, bytes[pos + 12 ..][0..4], .little);
+        pos += 16;
+
+        const ep_len = std.mem.readInt(u32, bytes[pos..][0..4], .little);
+        const alive_w = std.mem.readInt(u32, bytes[pos + 4 ..][0..4], .little);
+        const sub_w = std.mem.readInt(u32, bytes[pos + 8 ..][0..4], .little);
+        pos += 12;
+
+        const meta_bytes = @as(usize, ep_len) * 4 + @as(usize, alive_w) * 8 + @as(usize, sub_w) * 8;
+        if (pos + meta_bytes > payload_end) return error.TruncatedSnapshot;
+
+        tbl.num_rows = num_rows;
+        tbl.live_rows = live_rows;
+        tbl.subsumed_rows = sub_rows;
+        tbl.rebuild_cursor = rebuild_cursor;
+        tbl.epoch_offsets.clearRetainingCapacity();
+        try tbl.epoch_offsets.ensureTotalCapacity(allocator, ep_len);
+        for (0..ep_len) |_| {
+            tbl.epoch_offsets.appendAssumeCapacity(std.mem.readInt(u32, bytes[pos..][0..4], .little));
+            pos += 4;
+        }
+
+        const req_words = (@as(usize, num_rows) + 63) / 64;
+        try tbl.alive_bits.resize(allocator, req_words);
+        if (alive_w == 0) {
+            if (live_rows != num_rows) return error.CorruptPayload;
+            @memset(tbl.alive_bits.items, ~@as(u64, 0));
+            if (num_rows > 0 and (num_rows & 63) != 0) {
+                tbl.alive_bits.items[req_words - 1] = (@as(u64, 1) << @as(u6, @intCast(num_rows & 63))) - 1;
+            }
+        } else {
+            if (alive_w != req_words) return error.CorruptPayload;
+            for (0..alive_w) |wi| {
+                tbl.alive_bits.items[wi] = std.mem.readInt(u64, bytes[pos..][0..8], .little);
+                pos += 8;
+            }
+        }
+        if (sub_w == 0) {
+            if (sub_rows != 0) return error.CorruptPayload;
+            tbl.subsumed_bits.clearRetainingCapacity();
+        } else {
+            if (sub_w > req_words) return error.CorruptPayload;
+            try tbl.subsumed_bits.resize(allocator, sub_w);
+            for (0..sub_w) |wi| {
+                tbl.subsumed_bits.items[wi] = std.mem.readInt(u64, bytes[pos..][0..8], .little);
+                pos += 8;
+            }
+        }
+
+        for (0..arity) |c| {
+            if (pos + 12 > payload_end) return error.TruncatedSnapshot;
+            const enc_raw = bytes[pos];
+            if (enc_raw > 3) return error.CorruptPayload;
+            const enc: ColEncoding = @enumFromInt(enc_raw);
+            const bw = bytes[pos + 1];
+            const dict_len = std.mem.readInt(u16, bytes[pos + 2 ..][0..2], .little);
+            const meta_u32 = std.mem.readInt(u32, bytes[pos + 4 ..][0..4], .little);
+            const pay_len = std.mem.readInt(u32, bytes[pos + 8 ..][0..4], .little);
+            pos += 12;
+            if (pos + pay_len > payload_end) return error.TruncatedSnapshot;
+            const data_off = pos;
+            pos += pay_len;
+
+            try tbl.cols[c].ensureTotalCapacity(allocator, num_rows);
+            switch (enc) {
+                .raw_u32 => {
+                    if (pay_len != @as(usize, num_rows) * 4) return error.CorruptPayload;
+                    for (0..num_rows) |ri| {
+                        tbl.cols[c].appendAssumeCapacity(std.mem.readInt(u32, bytes[data_off + ri * 4 ..][0..4], .little));
+                    }
+                },
+                .bitpacked => {
+                    if (bw > 32) return error.CorruptPayload;
+                    const need_bytes: usize = if (bw == 0) 0 else ((@as(usize, num_rows) * @as(usize, bw) + 63) / 64) * 8;
+                    if (pay_len != need_bytes) return error.CorruptPayload;
+                    for (0..num_rows) |ri| {
+                        tbl.cols[c].appendAssumeCapacity(meta_u32 +% unpackBitsFromBytes(bytes, data_off, ri, bw));
+                    }
+                },
+                .dict_bitpacked => {
+                    if (dict_len == 0 or dict_len > 256 or bw > 8) return error.CorruptPayload;
+                    const dl: usize = dict_len;
+                    const code_off = data_off + dl * 4;
+                    const need_codes: usize = if (bw == 0) 0 else ((@as(usize, num_rows) * @as(usize, bw) + 63) / 64) * 8;
+                    if (pay_len != dl * 4 + need_codes) return error.CorruptPayload;
+                    for (0..num_rows) |ri| {
+                        const code = unpackBitsFromBytes(bytes, code_off, ri, bw);
+                        if (code >= dl) return error.CorruptPayload;
+                        tbl.cols[c].appendAssumeCapacity(std.mem.readInt(u32, bytes[data_off + @as(usize, code) * 4 ..][0..4], .little));
+                    }
+                },
+                .rle_sorted => {
+                    const num_runs = meta_u32;
+                    if (pay_len != @as(usize, num_runs) * 8) return error.CorruptPayload;
+                    var cur_row: usize = 0;
+                    for (0..num_runs) |ri| {
+                        const rv = std.mem.readInt(u32, bytes[data_off + ri * 8 ..][0..4], .little);
+                        const end_row = std.mem.readInt(u32, bytes[data_off + ri * 8 + 4 ..][0..4], .little);
+                        if (end_row < cur_row or end_row > num_rows) return error.CorruptPayload;
+                        while (cur_row < end_row) : (cur_row += 1) {
+                            tbl.cols[c].appendAssumeCapacity(rv);
+                        }
+                    }
+                    if (cur_row != num_rows) return error.CorruptPayload;
+                },
+            }
+        }
+
+        try tbl.rebuildKeyIndex(allocator);
+    }
+
+    if (pos + hdr.eg_bytes_len != payload_end) return error.CorruptPayload;
     return db;
 }

@@ -33,6 +33,8 @@ const hw_sched_mod = @import("extract_schedule.zig");
 const incr_mod = @import("extract_incremental.zig");
 const branch_cut_mod = @import("extract_branch_cut.zig");
 const ro_mod = @import("readonly_view.zig");
+const hybrid_mod = @import("hybrid.zig");
+const scoped_hybrid_mod = @import("scoped_hybrid.zig");
 const auto_mod = @import("extract_auto.zig");
 const hybrid_extract_mod = @import("extract_hybrid.zig");
 const free_join_mod = @import("free_join.zig");
@@ -3741,5 +3743,443 @@ pub export fn egraph_ro_group_by_sorted(
         sum.global_max = gmax;
     }
     out.* = sum;
+    return EGRAPH_OK;
+}
+
+// ============================================================================
+// G28 (v2.2.0): ScopedHybridEngine, IncrementalHybridExtractor & EGRPH05 ABI
+// ============================================================================
+
+pub const EGraphScopedHybrid = struct {
+    allocator: Allocator,
+    hybrid: hybrid_mod.HybridEngine(DynNode, NoAnalysis),
+    scoped: scoped_hybrid_mod.ScopedHybridEngine(DynNode, NoAnalysis),
+    owned_names: std.ArrayList([]u8) = .empty,
+};
+
+pub const EGraphIncrHybrid = struct {
+    allocator: Allocator,
+    ext: hybrid_extract_mod.IncrementalHybridExtractor(DynNode, NoAnalysis),
+};
+
+pub const EGraphIncrHybridReport = extern struct {
+    cost: f64 = 0.0,
+    total_classes: usize = 0,
+    active_separators: usize = 0,
+    two_vertex_cuts: usize = 0,
+    three_vertex_cuts: usize = 0,
+    num_regions: usize = 0,
+    dirty_tasks_solved: usize = 0,
+    clean_tasks_reused: usize = 0,
+    total_tasks: usize = 0,
+    solve_ns: u64 = 0,
+    max_cut_width: u8 = 0,
+    is_exact: u8 = 0,
+    _pad: [6]u8 = .{0} ** 6,
+};
+
+pub export fn egraph_hybrid_scope_new() callconv(.c) ?*EGraphScopedHybrid {
+    const alloc = defaultAllocator();
+    const h = alloc.create(EGraphScopedHybrid) catch return null;
+    h.allocator = alloc;
+    h.hybrid = hybrid_mod.HybridEngine(DynNode, NoAnalysis).init(alloc);
+    h.scoped = scoped_hybrid_mod.ScopedHybridEngine(DynNode, NoAnalysis).init(alloc, &h.hybrid);
+    h.owned_names = .empty;
+    h.scoped.enableProofs() catch {
+        h.scoped.deinit();
+        h.hybrid.deinit();
+        alloc.destroy(h);
+        return null;
+    };
+    return h;
+}
+
+pub export fn egraph_hybrid_scope_free(eng: ?*EGraphScopedHybrid) callconv(.c) void {
+    const h = eng orelse return;
+    const alloc = h.allocator;
+    h.scoped.deinit();
+    h.hybrid.deinit();
+    for (h.owned_names.items) |nm| alloc.free(nm);
+    h.owned_names.deinit(alloc);
+    alloc.destroy(h);
+}
+
+pub export fn egraph_hybrid_scope_add_node(
+    eng: ?*EGraphScopedHybrid,
+    op: u16,
+    payload: i64,
+    children: ?[*]const u32,
+    num_children: usize,
+    out_id: ?*u32,
+) callconv(.c) c_int {
+    const h = eng orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (num_children > DynNode.max_arity or (num_children > 0 and children == null)) return EGRAPH_ERR_INVALID_ARGS;
+    var node = DynNode{ .op = op, .payload = payload, .arity = @intCast(num_children) };
+    for (0..num_children) |i| {
+        const cid = children.?[i];
+        if (cid >= h.hybrid.egraph.slab_len) return EGRAPH_ERR_INVALID_ARGS;
+        node.children_buf[i] = @enumFromInt(cid);
+    }
+    const id = h.hybrid.egraph.add(node) catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    if (out_id) |o| o.* = @intFromEnum(id);
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_hybrid_scope_find(
+    eng: ?*const EGraphScopedHybrid,
+    id: u32,
+    out_canon: ?*u32,
+) callconv(.c) c_int {
+    const h = eng orelse return EGRAPH_ERR_INVALID_ARGS;
+    const out = out_canon orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (id >= h.hybrid.egraph.slab_len) return EGRAPH_ERR_INVALID_ARGS;
+    out.* = @intFromEnum(h.hybrid.egraph.find(@enumFromInt(id)));
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_hybrid_scope_add_table(
+    eng: ?*EGraphScopedHybrid,
+    name: ?[*]const u8,
+    name_len: usize,
+    arity: u8,
+    n_keys: u8,
+    eq_sort_mask: u16,
+    merge_policy: u8,
+    out_tid: ?*u32,
+) callconv(.c) c_int {
+    const h = eng orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (name == null or name_len == 0 or arity == 0 or arity > rel_mod.max_arity or n_keys == 0 or n_keys > arity) {
+        return EGRAPH_ERR_INVALID_ARGS;
+    }
+    const policy: rel_mod.MergePolicy = switch (merge_policy) {
+        EGRAPH_REL_MERGE_OVERWRITE => .overwrite,
+        EGRAPH_REL_MERGE_KEEP_OLD => .keep_old,
+        EGRAPH_REL_MERGE_MIN => .min,
+        EGRAPH_REL_MERGE_MAX => .max,
+        EGRAPH_REL_MERGE_SUM_SAT => .sum_sat,
+        EGRAPH_REL_MERGE_BIT_OR => .bit_or,
+        EGRAPH_REL_MERGE_BIT_AND => .bit_and,
+        EGRAPH_REL_MERGE_INTERVAL_MEET => .interval_meet,
+        EGRAPH_REL_MERGE_INTERVAL_JOIN => .interval_join,
+        else => return EGRAPH_ERR_INVALID_ARGS,
+    };
+    const nm = h.allocator.dupe(u8, name.?[0..name_len]) catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    h.owned_names.ensureUnusedCapacity(h.allocator, 1) catch {
+        h.allocator.free(nm);
+        return EGRAPH_ERR_OUT_OF_MEMORY;
+    };
+    const tid = h.hybrid.db.addTable(.{
+        .name = nm,
+        .arity = arity,
+        .n_keys = n_keys,
+        .eq_sort_mask = eq_sort_mask,
+        .merge = policy,
+    }) catch {
+        h.allocator.free(nm);
+        return EGRAPH_ERR_OUT_OF_MEMORY;
+    };
+    h.owned_names.appendAssumeCapacity(nm);
+    if (out_tid) |o| o.* = @intFromEnum(tid);
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_hybrid_scope_insert_fact(
+    eng: ?*EGraphScopedHybrid,
+    tid: u32,
+    row: ?[*]const u32,
+    len: usize,
+) callconv(.c) c_int {
+    const h = eng orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (row == null or tid >= h.hybrid.db.tables.items.len) return EGRAPH_ERR_INVALID_ARGS;
+    if (len != h.hybrid.db.getTable(@enumFromInt(tid)).spec.arity) return EGRAPH_ERR_INVALID_ARGS;
+    _ = h.hybrid.db.insert(@enumFromInt(tid), row.?[0..len]) catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_hybrid_scope_table_live_rows(
+    eng: ?*const EGraphScopedHybrid,
+    tid: u32,
+    out_live: ?*u32,
+) callconv(.c) c_int {
+    const h = eng orelse return EGRAPH_ERR_INVALID_ARGS;
+    const out = out_live orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (tid >= h.hybrid.db.tables.items.len) return EGRAPH_ERR_INVALID_ARGS;
+    out.* = @intCast(h.hybrid.db.getTable(@enumFromInt(tid)).live_rows);
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_hybrid_scope_push(
+    eng: ?*EGraphScopedHybrid,
+    block_id: u32,
+    out_depth: ?*usize,
+) callconv(.c) c_int {
+    const h = eng orelse return EGRAPH_ERR_INVALID_ARGS;
+    h.scoped.pushBlock(block_id, &.{}) catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    if (out_depth) |o| o.* = h.scoped.depth();
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_hybrid_scope_pop(eng: ?*EGraphScopedHybrid) callconv(.c) c_int {
+    const h = eng orelse return EGRAPH_ERR_INVALID_ARGS;
+    h.scoped.popBlock() catch |err| return switch (err) {
+        error.NoActiveBlock => EGRAPH_ERR_INVALID_ARGS,
+        else => EGRAPH_ERR_INTERNAL,
+    };
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_hybrid_scope_assume(
+    eng: ?*EGraphScopedHybrid,
+    lhs: u32,
+    rhs: u32,
+    reason: ?[*]const u8,
+    reason_len: usize,
+) callconv(.c) c_int {
+    const h = eng orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (lhs >= h.hybrid.egraph.slab_len or rhs >= h.hybrid.egraph.slab_len) return EGRAPH_ERR_INVALID_ARGS;
+    const r_str: []const u8 = if (reason != null and reason_len > 0) reason.?[0..reason_len] else "c99_assume";
+    const ca = h.hybrid.egraph.find(@enumFromInt(lhs));
+    const cb = h.hybrid.egraph.find(@enumFromInt(rhs));
+    if (ca != cb) {
+        _ = h.hybrid.egraph.unionWithReason(ca, cb, r_str) catch return EGRAPH_ERR_OUT_OF_MEMORY;
+        h.scoped.touched_eg_classes.append(h.allocator, ca) catch return EGRAPH_ERR_OUT_OF_MEMORY;
+        h.scoped.touched_eg_classes.append(h.allocator, cb) catch return EGRAPH_ERR_OUT_OF_MEMORY;
+        _ = h.hybrid.egraph.rebuild() catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    }
+    const ra = h.hybrid.ensureRelId(ca) catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    const rb = h.hybrid.ensureRelId(cb) catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    if (h.hybrid.db.find(ra) != h.hybrid.db.find(rb)) {
+        _ = h.hybrid.db.unionWithRule(ra, rb, r_str) catch return EGRAPH_ERR_OUT_OF_MEMORY;
+        _ = h.hybrid.db.rebuild() catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    }
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_hybrid_scope_sync_bidirectional(eng: ?*EGraphScopedHybrid) callconv(.c) c_int {
+    const h = eng orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (!h.hybrid.egraph.clean) _ = h.hybrid.egraph.rebuild() catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    _ = h.hybrid.db.rebuild() catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    _ = h.hybrid.syncEGraphToDb() catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    _ = h.hybrid.syncDbToEGraph() catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_hybrid_scope_extract_auto(
+    eng: ?*const EGraphScopedHybrid,
+    roots: ?[*]const u32,
+    num_roots: usize,
+    op_costs: ?[*]const f64,
+    num_ops: usize,
+    out_report: ?*EGraphAutoExtractReport,
+) callconv(.c) c_int {
+    const h = eng orelse return EGRAPH_ERR_INVALID_ARGS;
+    const rep = out_report orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (num_roots == 0 or roots == null or (num_ops > 0 and op_costs == null)) return EGRAPH_ERR_INVALID_ARGS;
+    const alloc = defaultAllocator();
+    const id_roots = alloc.alloc(Id, num_roots) catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    defer alloc.free(id_roots);
+    for (roots.?[0..num_roots], 0..) |r, i| {
+        if (r >= h.hybrid.egraph.slab_len) return EGRAPH_ERR_INVALID_ARGS;
+        id_roots[i] = @enumFromInt(r);
+    }
+    const cf = TableCost{ .costs = if (num_ops > 0) op_costs.?[0..num_ops] else &.{} };
+    var res = auto_mod.extractExactAuto(DynNode, NoAnalysis, TableCost, alloc, &h.hybrid.egraph, &cf, id_roots, .{}) catch |err| return switch (err) {
+        error.OutOfMemory => EGRAPH_ERR_OUT_OF_MEMORY,
+        error.EGraphNotClean, error.NoAcyclicExtraction, error.InvalidGraph => EGRAPH_ERR_INVALID_ARGS,
+        else => EGRAPH_ERR_INTERNAL,
+    };
+    defer res.deinit(alloc);
+    rep.* = .{
+        .cost = res.cost,
+        .num_nodes = res.dag.nodes.items.len,
+        .treewidth_bound = res.profile.treewidth_bound,
+        .articulation_cuts = res.profile.articulation_cuts,
+        .profile_ns = res.profile.profile_ns,
+        .solve_ns = res.solve_ns,
+        .chosen_solver = @intFromEnum(res.chosen_solver),
+        .has_cycles = if (res.profile.has_cycles) 1 else 0,
+        .is_exact = if (res.is_exact) 1 else 0,
+    };
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_hybrid_scope_export_proof(
+    eng: ?*EGraphScopedHybrid,
+    lhs: u32,
+    rhs: u32,
+    out_bytes: ?*?[*]u8,
+    out_len: ?*usize,
+) callconv(.c) c_int {
+    const h = eng orelse return EGRAPH_ERR_INVALID_ARGS;
+    const ob = out_bytes orelse return EGRAPH_ERR_INVALID_ARGS;
+    const ol = out_len orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (lhs >= h.hybrid.egraph.slab_len or rhs >= h.hybrid.egraph.slab_len) return EGRAPH_ERR_INVALID_ARGS;
+    const alloc = defaultAllocator();
+    const bytes = h.scoped.exportBlockProofBytes(alloc, @enumFromInt(lhs), @enumFromInt(rhs)) catch |err| return switch (err) {
+        error.OutOfMemory => EGRAPH_ERR_OUT_OF_MEMORY,
+        else => EGRAPH_ERR_INVALID_ARGS,
+    };
+    ob.* = if (bytes.len > 0) bytes.ptr else null;
+    ol.* = bytes.len;
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_incr_hybrid_new() callconv(.c) ?*EGraphIncrHybrid {
+    const alloc = defaultAllocator();
+    const h = alloc.create(EGraphIncrHybrid) catch return null;
+    h.* = .{
+        .allocator = alloc,
+        .ext = hybrid_extract_mod.IncrementalHybridExtractor(DynNode, NoAnalysis).init(alloc),
+    };
+    return h;
+}
+
+pub export fn egraph_incr_hybrid_free(ext: ?*EGraphIncrHybrid) callconv(.c) void {
+    const h = ext orelse return;
+    const alloc = h.allocator;
+    h.ext.deinit();
+    alloc.destroy(h);
+}
+
+pub export fn egraph_incr_hybrid_build(
+    ext: ?*EGraphIncrHybrid,
+    handle: ?*const EGraphHandle,
+    roots: ?[*]const u32,
+    num_roots: usize,
+    op_costs: ?[*]const f64,
+    num_ops: usize,
+    num_threads: usize,
+    out_report: ?*EGraphIncrHybridReport,
+) callconv(.c) c_int {
+    const x = ext orelse return EGRAPH_ERR_INVALID_ARGS;
+    const h = handle orelse return EGRAPH_ERR_INVALID_ARGS;
+    const rep = out_report orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (num_roots == 0 or roots == null or (num_ops > 0 and op_costs == null)) return EGRAPH_ERR_INVALID_ARGS;
+
+    const alloc = x.allocator;
+    const id_roots = alloc.alloc(Id, num_roots) catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    defer alloc.free(id_roots);
+    for (roots.?[0..num_roots], 0..) |r, i| {
+        if (r >= h.egraph.slab_len) return EGRAPH_ERR_INVALID_ARGS;
+        id_roots[i] = @enumFromInt(r);
+    }
+
+    var pool_opt: ?*parallel_mod.ParallelPool = null;
+    if (num_threads > 1) {
+        pool_opt = parallel_mod.ParallelPool.init(alloc, num_threads) catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    }
+    defer if (pool_opt) |p| p.deinit();
+
+    const cf = TableCost{ .costs = if (num_ops > 0) op_costs.?[0..num_ops] else &.{} };
+    var res = x.ext.build(TableCost, &h.egraph, &cf, id_roots, .{ .pool = pool_opt }) catch |err| return switch (err) {
+        error.OutOfMemory => EGRAPH_ERR_OUT_OF_MEMORY,
+        error.EGraphNotClean, error.NoAcyclicExtraction, error.InvalidGraph => EGRAPH_ERR_INVALID_ARGS,
+        else => EGRAPH_ERR_INTERNAL,
+    };
+    defer res.deinit(alloc);
+
+    rep.* = .{
+        .cost = res.cost,
+        .total_classes = res.stats.total_classes,
+        .active_separators = res.stats.active_separators,
+        .two_vertex_cuts = res.stats.two_vertex_cuts,
+        .three_vertex_cuts = res.stats.three_vertex_cuts,
+        .num_regions = res.stats.num_regions,
+        .dirty_tasks_solved = x.ext.regions.len,
+        .clean_tasks_reused = 0,
+        .total_tasks = x.ext.regions.len,
+        .solve_ns = res.stats.solve_ns,
+        .max_cut_width = res.stats.max_cut_width,
+        .is_exact = if (res.is_exact) 1 else 0,
+    };
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_incr_hybrid_update_costs(
+    ext: ?*EGraphIncrHybrid,
+    handle: ?*const EGraphHandle,
+    op_costs: ?[*]const f64,
+    num_ops: usize,
+    num_threads: usize,
+    out_report: ?*EGraphIncrHybridReport,
+) callconv(.c) c_int {
+    const x = ext orelse return EGRAPH_ERR_INVALID_ARGS;
+    const h = handle orelse return EGRAPH_ERR_INVALID_ARGS;
+    const rep = out_report orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (num_ops > 0 and op_costs == null) return EGRAPH_ERR_INVALID_ARGS;
+
+    const alloc = x.allocator;
+    var pool_opt: ?*parallel_mod.ParallelPool = null;
+    if (num_threads > 1) {
+        pool_opt = parallel_mod.ParallelPool.init(alloc, num_threads) catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    }
+    defer if (pool_opt) |p| p.deinit();
+
+    const cf = TableCost{ .costs = if (num_ops > 0) op_costs.?[0..num_ops] else &.{} };
+    var res = x.ext.updateCosts(TableCost, &h.egraph, &cf, .{ .pool = pool_opt }) catch |err| return switch (err) {
+        error.OutOfMemory => EGRAPH_ERR_OUT_OF_MEMORY,
+        error.EGraphNotClean, error.NoAcyclicExtraction, error.InvalidGraph => EGRAPH_ERR_INVALID_ARGS,
+        else => EGRAPH_ERR_INTERNAL,
+    };
+    defer res.deinit(alloc);
+
+    rep.* = .{
+        .cost = res.cost,
+        .total_classes = res.stats.total_classes,
+        .active_separators = res.stats.active_separators,
+        .two_vertex_cuts = res.stats.two_vertex_cuts,
+        .three_vertex_cuts = res.stats.three_vertex_cuts,
+        .num_regions = res.stats.num_regions,
+        .dirty_tasks_solved = res.dirty_tasks_solved,
+        .clean_tasks_reused = res.clean_tasks_reused,
+        .total_tasks = res.total_tasks,
+        .solve_ns = res.stats.solve_ns,
+        .max_cut_width = res.stats.max_cut_width,
+        .is_exact = if (res.is_exact) 1 else 0,
+    };
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_rel_save_snapshot_v5(
+    db: ?*const EGraphRelDb,
+    merkle_sha256: c_int,
+    num_threads: usize,
+    out_bytes: ?*?[*]u8,
+    out_len: ?*usize,
+) callconv(.c) c_int {
+    const h = db orelse return EGRAPH_ERR_INVALID_ARGS;
+    const ob = out_bytes orelse return EGRAPH_ERR_INVALID_ARGS;
+    const ol = out_len orelse return EGRAPH_ERR_INVALID_ARGS;
+    const alloc = defaultAllocator();
+
+    var pool_opt: ?*parallel_mod.ParallelPool = null;
+    if (num_threads > 1) {
+        pool_opt = parallel_mod.ParallelPool.init(alloc, num_threads) catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    }
+    defer if (pool_opt) |p| p.deinit();
+
+    const bytes = snap.saveDatabaseSnapshotEgrph05(alloc, &h.db, .{
+        .merkle_sha256 = merkle_sha256 != 0,
+        .pool = pool_opt,
+    }) catch |err| return switch (err) {
+        error.OutOfMemory => EGRAPH_ERR_OUT_OF_MEMORY,
+        else => EGRAPH_ERR_INVALID_SNAPSHOT,
+    };
+    ob.* = if (bytes.len > 0) bytes.ptr else null;
+    ol.* = bytes.len;
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_ro_col_encoding(
+    view: ?*const EGraphRoView,
+    table_idx: usize,
+    col: usize,
+    out_encoding: ?*u8,
+) callconv(.c) c_int {
+    const v = view orelse return EGRAPH_ERR_INVALID_ARGS;
+    const out = out_encoding orelse return EGRAPH_ERR_INVALID_ARGS;
+    const tv = v.view.table(table_idx) orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (col >= tv.arity) return EGRAPH_ERR_INVALID_ARGS;
+    out.* = @intFromEnum(tv.colEncoding(col));
     return EGRAPH_OK;
 }

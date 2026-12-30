@@ -977,6 +977,135 @@ int egraph_ro_group_by_sorted(
     size_t val_col,
     EGraphRoGroupBySummary *out_summary);
 
+/* ============================================================================
+ * G28 (v2.2.0): ScopedHybridEngine, IncrementalHybridExtractor & EGRPH05 ABI
+ * ============================================================================ */
+
+typedef struct EGraphScopedHybrid EGraphScopedHybrid;
+typedef struct EGraphIncrHybrid EGraphIncrHybrid;
+
+typedef struct {
+    double cost;
+    size_t total_classes;
+    size_t active_separators;
+    size_t two_vertex_cuts;
+    size_t three_vertex_cuts;
+    size_t num_regions;
+    size_t dirty_tasks_solved;
+    size_t clean_tasks_reused;
+    size_t total_tasks;
+    uint64_t solve_ns;
+    uint8_t max_cut_width;
+    uint8_t is_exact;
+    uint8_t _pad[6];
+} EGraphIncrHybridReport;
+
+/* Unified CFG Dominator-Scoped Hybrid Engine (EGraph + Relational Database + EGPRF02) */
+EGraphScopedHybrid *egraph_hybrid_scope_new(void);
+void egraph_hybrid_scope_free(EGraphScopedHybrid *eng);
+
+int egraph_hybrid_scope_add_node(
+    EGraphScopedHybrid *eng,
+    uint16_t op,
+    int64_t payload,
+    const EGraphId *children,
+    size_t num_children,
+    EGraphId *out_id);
+
+int egraph_hybrid_scope_find(
+    const EGraphScopedHybrid *eng,
+    EGraphId id,
+    EGraphId *out_canon);
+
+int egraph_hybrid_scope_add_table(
+    EGraphScopedHybrid *eng,
+    const char *name,
+    size_t name_len,
+    uint8_t arity,
+    uint8_t n_keys,
+    uint16_t eq_sort_mask,
+    uint8_t merge_policy,
+    uint32_t *out_tid);
+
+int egraph_hybrid_scope_insert_fact(
+    EGraphScopedHybrid *eng,
+    uint32_t tid,
+    const uint32_t *row,
+    size_t len);
+
+int egraph_hybrid_scope_table_live_rows(
+    const EGraphScopedHybrid *eng,
+    uint32_t tid,
+    uint32_t *out_live);
+
+int egraph_hybrid_scope_push(
+    EGraphScopedHybrid *eng,
+    uint32_t block_id,
+    size_t *out_depth);
+
+int egraph_hybrid_scope_pop(EGraphScopedHybrid *eng);
+
+int egraph_hybrid_scope_assume(
+    EGraphScopedHybrid *eng,
+    EGraphId lhs,
+    EGraphId rhs,
+    const char *reason,
+    size_t reason_len);
+
+int egraph_hybrid_scope_sync_bidirectional(EGraphScopedHybrid *eng);
+
+int egraph_hybrid_scope_extract_auto(
+    const EGraphScopedHybrid *eng,
+    const EGraphId *roots,
+    size_t num_roots,
+    const double *op_costs,
+    size_t num_ops,
+    EGraphAutoExtractReport *out_report);
+
+int egraph_hybrid_scope_export_proof(
+    EGraphScopedHybrid *eng,
+    EGraphId lhs,
+    EGraphId rhs,
+    uint8_t **out_bytes,
+    size_t *out_len);
+
+/* Persistent Incremental k<=3 Hybrid Extractor */
+EGraphIncrHybrid *egraph_incr_hybrid_new(void);
+void egraph_incr_hybrid_free(EGraphIncrHybrid *ext);
+
+int egraph_incr_hybrid_build(
+    EGraphIncrHybrid *ext,
+    const EGraphHandle *handle,
+    const EGraphId *roots,
+    size_t num_roots,
+    const double *op_costs,
+    size_t num_ops,
+    size_t num_threads,
+    EGraphIncrHybridReport *out_report);
+
+int egraph_incr_hybrid_update_costs(
+    EGraphIncrHybrid *ext,
+    const EGraphHandle *handle,
+    const double *op_costs,
+    size_t num_ops,
+    size_t num_threads,
+    EGraphIncrHybridReport *out_report);
+
+/* Compressed Columnar Bit-Packed / Dictionary / RLE EGRPH05 Persistence */
+int egraph_rel_save_snapshot_v5(
+    const EGraphRelDb *db,
+    int merkle_sha256,
+    size_t num_threads,
+    uint8_t **out_bytes,
+    size_t *out_len);
+
+/* Returns column encoding tag (0=raw_u32, 1=bitpacked, 2=dict_bitpacked, 3=rle_sorted) */
+int egraph_ro_col_encoding(
+    const EGraphRoView *view,
+    size_t table_idx,
+    size_t col,
+    uint8_t *out_encoding);
+
 /* Standalone S-Expression DSL Evaluator (returns 0 on success, non-zero on error) */
 int egraph_dsl_eval(
     const char *src,

@@ -181,6 +181,11 @@ pub const ScopeSaturationReport = scoped_egraph.ScopeSaturationReport;
 pub const DomTreeBlock = scoped_egraph.DomTreeBlock;
 pub const ScopedEGraph = scoped_egraph.ScopedEGraph;
 pub const saveDatabaseSnapshotParallel = snapshot.saveDatabaseSnapshotParallel;
+pub const ColEncoding = snapshot.ColEncoding;
+pub const Egrph05Options = snapshot.Egrph05Options;
+pub const saveDatabaseSnapshotEgrph05 = snapshot.saveDatabaseSnapshotEgrph05;
+pub const verifyDatabaseSnapshotEgrph05 = snapshot.verifyDatabaseSnapshotEgrph05;
+pub const loadDatabaseSnapshotEgrph05 = snapshot.loadDatabaseSnapshotEgrph05;
 pub const saveUnifiedSnapshotParallel = snapshot.saveUnifiedSnapshotParallel;
 pub const saveDatabaseSnapshotParallelMerkle = snapshot.saveDatabaseSnapshotParallelMerkle;
 pub const saveDatabaseSnapshotParallelMerkleInto = snapshot.saveDatabaseSnapshotParallelMerkleInto;
@@ -193,6 +198,8 @@ pub const HybridExtractConfig = extract_hybrid.HybridExtractConfig;
 pub const HybridStats = extract_hybrid.HybridStats;
 pub const HybridExtractResult = extract_hybrid.HybridExtractResult;
 pub const extractHybridTreewidthIlp = extract_hybrid.extractHybridTreewidthIlp;
+pub const IncrementalHybridExtractor = extract_hybrid.IncrementalHybridExtractor;
+pub const IncrementalHybridUpdateResult = extract_hybrid.IncrementalHybridUpdateResult;
 pub const scoped_db = @import("scoped_db.zig");
 pub const scoped_hybrid = @import("scoped_hybrid.zig");
 pub const ScopedDbError = scoped_db.ScopedDbError;
@@ -385,4 +392,5 @@ test {
     _ = @import("tests_g25.zig");
     _ = @import("tests_g26.zig");
     _ = @import("tests_g27.zig");
+    _ = @import("tests_g28.zig");
 }

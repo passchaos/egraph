@@ -555,6 +555,20 @@ pub const DslSession = struct {
                 else => return error.SyntaxError,
             };
             return self.cmdSaveDbMerkle(path, out_buf);
+        } else if (std.mem.eql(u8, head, "save-db-v5")) {
+            if (list.len != 2) return error.ArityMismatch;
+            const path = switch (list[1]) {
+                .str => |s| s,
+                else => return error.SyntaxError,
+            };
+            return self.cmdSaveDbV5(path, out_buf);
+        } else if (std.mem.eql(u8, head, "ro-format")) {
+            if (list.len != 2) return error.ArityMismatch;
+            const path = switch (list[1]) {
+                .str => |s| s,
+                else => return error.SyntaxError,
+            };
+            return self.cmdRoFormat(path, out_buf);
         } else if (std.mem.eql(u8, head, "hybrid-scope-push")) {
             if (list.len != 2) return error.ArityMismatch;
             const label = switch (list[1]) {
@@ -1632,11 +1646,12 @@ pub const DslSession = struct {
             .{},
         );
         defer res.deinit(self.allocator);
-        try out_buf.print(self.allocator, "hybrid cost={d:.3} regions={d} seps={d} k2_cuts={d} tw_regs={d} bc_regs={d} exact={s} nodes={d}\n", .{
+        try out_buf.print(self.allocator, "hybrid cost={d:.3} regions={d} seps={d} k2_cuts={d} k3_cuts={d} tw_regs={d} bc_regs={d} exact={s} nodes={d}\n", .{
             res.cost,
             res.stats.num_regions,
             res.stats.active_separators,
             res.stats.two_vertex_cuts,
+            res.stats.three_vertex_cuts,
             res.stats.corridor_regions_tw,
             res.stats.pocket_regions_bc,
             if (res.is_exact) "true" else "false",
@@ -1663,6 +1678,27 @@ pub const DslSession = struct {
         const blen = bytes.len;
         try self.writeSnapBytes(path, bytes);
         try out_buf.print(self.allocator, "ok save-db-merkle bytes={d}\n", .{blen});
+    }
+
+    noinline fn cmdSaveDbV5(self: *DslSession, path: []const u8, out_buf: *std.ArrayList(u8)) DslError!void {
+        _ = try self.db.rebuild();
+        const bytes = try snap.saveDatabaseSnapshotEgrph05(self.allocator, &self.db, .{ .merkle_sha256 = true });
+        const blen = bytes.len;
+        try self.writeSnapBytes(path, bytes);
+        try out_buf.print(self.allocator, "ok save-db-v5 bytes={d}\n", .{blen});
+    }
+
+    noinline fn cmdRoFormat(self: *DslSession, path: []const u8, out_buf: *std.ArrayList(u8)) DslError!void {
+        var owned: ?[]u8 = null;
+        defer if (owned) |b| self.allocator.free(b);
+        const bytes = try self.readSnapBytes(path, &owned);
+        var view = try ro_mod.ReadOnlyView.openWithAllocator(self.allocator, bytes, .{ .verify_sha256 = true });
+        defer view.deinit();
+        try out_buf.print(self.allocator, "ok ro-format fmt={s} tables={d} rows={d}\n", .{
+            @tagName(view.format),
+            view.tableCount(),
+            view.totalRows(),
+        });
     }
 
     noinline fn cmdHybridScopePush(self: *DslSession, label: []const u8, out_buf: *std.ArrayList(u8)) DslError!void {

@@ -49,6 +49,7 @@ pub const GraphProfile = struct {
     articulation_cuts: usize = 0,
     articulation_cut_ratio: f64 = 0.0,
     two_vertex_cuts: usize = 0,
+    three_vertex_cuts: usize = 0,
     has_cycles: bool = false,
     cyclic_classes: usize = 0,
     cycle_density: f64 = 0.0,
@@ -137,10 +138,11 @@ pub fn chooseSolver(profile: GraphProfile, config: AutoExtractConfig) SolverKind
     // 2. G26 Hybrid Treewidth + Local ILP Branch-and-Cut Decomposition:
     //    Large graphs or pipelines with localized dense/cyclic pockets separated by articulation
     //    cuts decompose cleanly into sparse Treewidth corridors + independent Branch-and-Cut pockets!
-    if ((profile.articulation_cuts > 0 or profile.two_vertex_cuts > 0) and
+    const total_small_cuts = profile.articulation_cuts + profile.two_vertex_cuts + profile.three_vertex_cuts;
+    if (total_small_cuts > 0 and
         (profile.has_cycles or profile.treewidth_bound > config.max_treewidth_dp) and
         (profile.num_classes > config.max_branch_cut_classes or
-            ((profile.articulation_cuts + profile.two_vertex_cuts) >= 2 and profile.num_classes > 24 and profile.cyclic_classes < profile.num_classes)))
+            (total_small_cuts >= 2 and profile.num_classes > 24 and profile.cyclic_classes < profile.num_classes)))
     {
         return .hybrid;
     }
@@ -431,6 +433,7 @@ pub noinline fn profileReachableGraph(
     // 4b. Fast O(V + E) BFS depth-frontier 2-vertex cut count (two_vertex_cuts, for dual-stream graphs
     //     such as Pre-Norm Residual + KV-Cache pipelines that have 0 single-vertex articulation points!).
     var two_cut_count: usize = 0;
+    var three_cut_count: usize = 0;
     if (art_count == 0 and n >= 6) {
         const bdist = try aa.alloc(u32, n);
         @memset(bdist, invalid_u32);
@@ -473,7 +476,7 @@ pub noinline fn profileReachableGraph(
                     }
                 }
                 d_count[d] = f_cnt;
-                if (f_cnt == 2) two_cut_count += 1;
+                if (f_cnt == 2) two_cut_count += 1 else if (f_cnt == 3) three_cut_count += 1;
             }
         }
     }
@@ -501,6 +504,7 @@ pub noinline fn profileReachableGraph(
         .articulation_cuts = art_count,
         .articulation_cut_ratio = @as(f64, @floatFromInt(art_count)) / nf,
         .two_vertex_cuts = two_cut_count,
+        .three_vertex_cuts = three_cut_count,
         .has_cycles = cyclic_classes > 0,
         .cyclic_classes = cyclic_classes,
         .cycle_density = @as(f64, @floatFromInt(cyclic_classes)) / nf,

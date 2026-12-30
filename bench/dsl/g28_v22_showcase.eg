@@ -1,0 +1,37 @@
+; G28 (v2.2.0) Showcase: k<=3 Hybrid + Compressed Columnar EGRPH05 + Zero-Copy SIMD ReadOnlyView + Scoped Hybrid CFG!
+(datatype Expr
+  (Num i64)
+  (Add Expr Expr)
+  (Mul Expr Expr))
+
+(let x (Num 1))
+(let y (Num 2))
+(let z (Num 3))
+(let r0 (Add (Mul x y) z))
+(rewrite (Add ?a ?b) (Add ?b ?a))
+(run 2)
+(extract-hybrid r0)
+
+(relation Sched (i64 i64 i64))
+(relation Hot (i64))
+(Sched 0 12 64)
+(Sched 0 24 128)
+(Sched 0 48 64)
+(Sched 1 18 256)
+(Sched 1 90 128)
+(Sched 2 35 64)
+(Sched 2 70 256)
+(Hot 0)
+(Hot 2)
+
+(hybrid-scope-push "bb_then")
+(Sched 9 999 64)
+(check (Sched 9 999 64))
+(hybrid-scope-pop)
+
+; Persist in compressed columnar EGRPH05 (RLE-sorted + bit-packed + dict) & query zero-copy via ReadOnlyView!
+(save-db-v5 "/tmp/egraph_g28_showcase.egrph05")
+(ro-format "/tmp/egraph_g28_showcase.egrph05")
+(ro-range "/tmp/egraph_g28_showcase.egrph05" Sched 1 20 80)
+(ro-semijoin "/tmp/egraph_g28_showcase.egrph05" Sched 0 Hot 0)
+(ro-groupby "/tmp/egraph_g28_showcase.egrph05" Sched 0 1)

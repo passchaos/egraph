@@ -976,3 +976,53 @@ git diff --check
 "$ZIG" build bench -Doptimize=ReleaseFast
 "$ZIG" build bench-vs -Doptimize=ReleaseFast
 ```
+
+---
+
+## G28 (`v2.2.0`): General `k <= 3` Multi-Stream Hybrid + `IncrementalHybridExtractor`, Compressed `EGRPH05`, and C99 `ScopedHybridEngine` ABI
+
+G28 delivers **`egraph v2.2.0`** (zero external dependencies in `build.zig.zon`, Zig `0.16.0`, 100% consumer API compatibility for `Axiom`/`Forge`/`Elen`, `src/proof_verifier.zig` completely untouched at **248 lines < 250**):
+
+1. **General `k <= 3` Multi-Stream Hybrid Decomposition + Persistent `IncrementalHybridExtractor` (`src/extract_hybrid.zig`, wired into `src/extract_auto.zig`):**
+   - Extends G27's `k <= 2` Chain DP to **`k <= 3` (`O(2^3) = 8` boundary masks)** supporting 3-highway ML architectures (Residual + KV-Cache + GDN/State-Space recurrent state with **0 articulation points and 0 2-vertex cuts!**), with automatic `k=1 -> k=2 -> k=3` minimal-cut hierarchy and parallel task dispatch across `ParallelPool`.
+   - Adds **`IncrementalHybridExtractor(Language, Analysis)`** preserving the exact `k <= 3` decomposition topology and cached per-segment `RegionSolution` tables so localized cost updates (`updateCosts`) re-solve **ONLY the dirty corridor or pocket segment(s)** in microseconds while keeping untouched dense cyclic pockets 100% cached with bit-exact `exact = true` global optimality and strong OOM exception safety.
+2. **Compressed Columnar Bit-Packed / Dictionary / RLE-Sorted `EGRPH05` Persistence + Zero-Copy SIMD `ReadOnlyView` (`src/snapshot.zig`, `src/readonly_view.zig`):**
+   - Adds opt-in compressed columnar snapshot tier **`EGRPH05`** (backward-compatible alongside `EGRPH01`–`EGRPH04` with parallel Merkle-SHA-256 and seamless auto-dispatch in `loadDatabaseSnapshot`, `verifyDatabaseSnapshotParallel`, `captureDeltaBase`, and `ReadOnlyDeltaOverlay`).
+   - Auto-selects the strictly smallest encoding per column with zero-allocation streaming `u64` bit-packing and parallel multi-column encoding: `.rle_sorted` (`(val, end_row)`), `.bitpacked` (Frame-of-Reference fixed-width), `.dict_bitpacked` (sorted `<=256`-entry dictionary + bit-packed codes), or `.raw_u32`, plus zero-byte omitted alive bitsets when `live_rows == num_rows`.
+   - Upgrades `ReadOnlyView` (`ViewFormat.database_v5`, `0` heap allocs) with **direct NEON `@Vector(4, u32)` SIMD compressed bit-packed & dictionary range scans** (comparing directly in delta/code space without decompressing!) and **`O(num_runs)` RLE-direct streaming Group-By, Semi-Join, and Anti-Join** (both all-alive and deletion-aware!), achieving **`7.42×–7.86×` smaller footprints** AND **`2.24×–2.51×` faster queries than uncompressed `EGRPH03`**!
+3. **Full C99 `ScopedHybridEngine` + `IncrementalHybridExtractor` + `EGRPH05` ABI & CLI `v2.2.0` (`include/egraph.h`, `src/c_abi.zig`, `src/cli.zig`, `src/cli_dsl.zig`):**
+   - Exports `egraph_hybrid_scope_{new,free,add_node,find,add_table,insert_fact,table_live_rows,push,pop,assume,sync_bidirectional,extract_auto,export_proof}`, `egraph_incr_hybrid_{new,free,build,update_costs}`, `egraph_rel_save_snapshot_v5`, and `egraph_ro_col_encoding`, plus CLI `v2.2.0` `(save-db-v5 ...)` and `(ro-format ...)`.
+
+### 1. Paired Head-to-Head Results (3 Linux `wait4` Trials)
+
+Comparing standalone ReleaseFast Zig G28 (`bench/g28.zig` modes `g28a`, `g28b_200k`, `g28b_2m`, `g28c`) against unmodified Rust `egg 0.11.0` (`73975c98`, `--release`) & Rust `egglog 3.0.0` (`04249aea`, `--release`) via [`bench/egg_egglog_g28_v22_k3_egrph05.rs`](bench/egg_egglog_g28_v22_k3_egrph05.rs):
+
+| Workload (3 paired `wait4` trials) | **Zig `egraph v2.2.0` ReleaseFast** | Paired Baseline / Unmodified Rust `egg` & `egglog` | Speedup & Exactness |
+| --- | ---: | ---: | --- |
+| **G28a.1 3-Highway `64L+1×(6×4 Cyc)` (`227` cls, `art=0, k2=0, k3=3`)** | **1T: 3.29–3.45 ms** (`exact=true, cost=240.4`) · **IncrUpdate: 246.6–253.7 µs** (`1/4` dirty, `cost=225.4`) | Global BnB: **527.08–528.85 ms** (`exact=false`, hit 2M cap, suboptimal `cost=259.0`) | **`153×–161×` faster** & proven exact; **`13.3×`** incremental |
+| **G28a.2 3-Highway `256L+4×(6×4 Cyc)` (`881` cls, `k3=15, regs=16`)** | **1T: 11.95–12.86 ms · 4T: 6.47–7.55 ms** (`cost=914.4`) · **IncrUpdate: 528.3–535.4 µs** (`1/16` dirty, RSS `10.65–13.11 MiB`) | Pure TW fails (`CycleDetected`); global BC > cap | **`1.70×–1.86×` 4T** · **`22×–24×` incremental** (`exact=true`) |
+| **G28b. `EGRPH05` (`200k` rows, 8T Merkle-SHA-256)** | **0.29 MiB** (`7.86×` smaller) · 8T save `1.55–1.56 ms` / verify **0.18 ms** · RO-SIMD: **487.3–494.3 µs** (RSS **11.74 MiB**) | `EGRPH03`: `2.31 MiB`, `1,107.9–1,123.8 µs` · Rust `egglog 3.0.0`: **1,838.1–1,857.8 ms** (RSS `290.38 MiB`) | **`7.86×` smaller · `2.24×–2.31×` vs `EGRPH03` · `3,718×–3,812×` & `24.7×` less RSS vs `egglog`** |
+| **G28b. `EGRPH05` (`2,000,000` live rows, 8T Merkle)** | **3.12 MiB** (`7.42×` smaller) · 8T save `13.62–13.67 ms` / verify **0.35 ms** · RO-SIMD: **4,435.7–4,441.7 µs** | Uncompressed `EGRPH03`: `23.13 MiB`, `10,996.4–11,153.9 µs` | **`7.42×` smaller & `2.48×–2.51×` faster SIMD query** |
+| **G28c. `ScopedHybridEngine` 64-Branch CFG Proof (`1,026` nodes)** | **5,658.9–5,727.5 µs** (`88.4–89.5 µs/branch`, incl. `EGPRF02` SHA-256 verify, RSS **8.41 MiB**) | Rust `egg 0.11.0` `clone+union+explain`: **56,724.8–57,701.0 µs** (`886–902 µs/branch`, RSS `8.42 MiB`) | **`9.90×–10.19×` faster** WITH zero-trust proof audit |
+
+### 2. Final G28 (`v2.2.0`) Validation & Reproducible Commands
+
+- **Debug & ReleaseSafe full suite:** **211/211 passed** (0 leaks), including oracle parity across mandatory & optional `k <= 3` 8-state DP, `IncrementalHybridExtractor`, all 4 `EGRPH05` column encodings, `EGRPH05 + EGRPH04` overlay, & exhaustive `checkAllAllocationFailures` OOM across all 3 G28 pillars.
+- **Standalone `ProofVerifier` size:** **248 lines** (`< 250` lines, completely untouched).
+- **ReleaseSafe build:** **8/8 steps** (`zig-out/bin/egraph` v2.2.0, `libegraph.a`, `libegraph.so`, `include/egraph.h`).
+- **Strict C99 dynamic link:** `cc -std=c99 -O2 -Wall -Wextra -Werror` passes all **14/14** suites: `bench/c99_g14.c` through `bench/c99_g28.c` (`C99_G28_K3_INCR_EGRPH05_SCOPED_HYBRID_OK`).
+- **CLI v2.2.0 checks:** `--version` (`2.2.0`), **18/18** `bench/dsl/*.eg` scripts (incl. `g28_v22_showcase.eg`), `--format json` positive & negative error JSON (`SnapshotIoError`, exit `1`).
+
+```bash
+cd /home/passchaos/project-z/egraph
+ZIG=/nav_env/tmp/opencode/zig-aarch64-linux-0.16.0/zig
+wc -l src/proof_verifier.zig
+"$ZIG" fmt --check src/ bench/ build.zig build.zig.zon
+/nav_env/.cargo/bin/rustfmt --check bench/*.rs
+git diff --check
+"$ZIG" build test --summary all
+"$ZIG" build test -Doptimize=ReleaseSafe --summary all
+"$ZIG" build -Doptimize=ReleaseSafe --summary all
+"$ZIG" build bench -Doptimize=ReleaseFast
+"$ZIG" build bench-vs -Doptimize=ReleaseFast
+```
