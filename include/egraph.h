@@ -911,6 +911,72 @@ int egraph_rel_verify_snapshot_parallel(
     int *out_is_merkle,
     uint32_t *out_total_rows);
 
+/* G27 (v2.1.0): 2-Vertex Cut (k<=2) Hybrid Extractor & Zero-Alloc SIMD RO Range / Semi-Join / Group-By */
+typedef struct {
+    double cost;
+    size_t num_nodes;
+    size_t total_classes;
+    size_t active_separators;
+    size_t two_vertex_cuts;
+    size_t two_cut_dp_states;
+    size_t num_regions;
+    size_t corridor_regions_tw;
+    size_t pocket_regions_bc;
+    size_t fallback_regions_bnb;
+    uint64_t decompose_ns;
+    uint64_t solve_ns;
+    uint8_t is_exact;
+    uint8_t _pad[7];
+} EGraphHybridK2Report;
+
+int egraph_extract_hybrid_k2(
+    const EGraphHandle *handle,
+    const EGraphId *roots,
+    size_t num_roots,
+    const double *op_costs,
+    size_t num_ops,
+    size_t num_threads,
+    EGraphHybridK2Report *out_report);
+
+int egraph_ro_scan_range_count(
+    const EGraphRoView *view,
+    size_t table_idx,
+    size_t col,
+    uint32_t lo,
+    uint32_t hi,
+    uint64_t *out_hits);
+
+int egraph_ro_semi_join_count(
+    const EGraphRoView *view,
+    size_t left_table_idx,
+    size_t left_col,
+    size_t right_table_idx,
+    size_t right_col,
+    uint64_t *out_hits);
+
+int egraph_ro_anti_join_count(
+    const EGraphRoView *view,
+    size_t left_table_idx,
+    size_t left_col,
+    size_t right_table_idx,
+    size_t right_col,
+    uint64_t *out_hits);
+
+typedef struct {
+    uint64_t num_groups;
+    uint64_t total_rows;
+    uint32_t global_min;
+    uint32_t global_max;
+    uint64_t total_sum;
+} EGraphRoGroupBySummary;
+
+int egraph_ro_group_by_sorted(
+    const EGraphRoView *view,
+    size_t table_idx,
+    size_t key_col,
+    size_t val_col,
+    EGraphRoGroupBySummary *out_summary);
+
 /* Standalone S-Expression DSL Evaluator (returns 0 on success, non-zero on error) */
 int egraph_dsl_eval(
     const char *src,

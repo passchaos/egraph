@@ -48,6 +48,7 @@ pub const GraphProfile = struct {
     treewidth_bound: usize = 0,
     articulation_cuts: usize = 0,
     articulation_cut_ratio: f64 = 0.0,
+    two_vertex_cuts: usize = 0,
     has_cycles: bool = false,
     cyclic_classes: usize = 0,
     cycle_density: f64 = 0.0,
@@ -136,10 +137,10 @@ pub fn chooseSolver(profile: GraphProfile, config: AutoExtractConfig) SolverKind
     // 2. G26 Hybrid Treewidth + Local ILP Branch-and-Cut Decomposition:
     //    Large graphs or pipelines with localized dense/cyclic pockets separated by articulation
     //    cuts decompose cleanly into sparse Treewidth corridors + independent Branch-and-Cut pockets!
-    if (profile.articulation_cuts > 0 and
+    if ((profile.articulation_cuts > 0 or profile.two_vertex_cuts > 0) and
         (profile.has_cycles or profile.treewidth_bound > config.max_treewidth_dp) and
         (profile.num_classes > config.max_branch_cut_classes or
-            (profile.articulation_cuts >= 2 and profile.num_classes > 24 and profile.cyclic_classes < profile.num_classes)))
+            ((profile.articulation_cuts + profile.two_vertex_cuts) >= 2 and profile.num_classes > 24 and profile.cyclic_classes < profile.num_classes)))
     {
         return .hybrid;
     }
@@ -427,6 +428,56 @@ pub noinline fn profileReachableGraph(
         if (flag) art_count += 1;
     }
 
+    // 4b. Fast O(V + E) BFS depth-frontier 2-vertex cut count (two_vertex_cuts, for dual-stream graphs
+    //     such as Pre-Norm Residual + KV-Cache pipelines that have 0 single-vertex articulation points!).
+    var two_cut_count: usize = 0;
+    if (art_count == 0 and n >= 6) {
+        const bdist = try aa.alloc(u32, n);
+        @memset(bdist, invalid_u32);
+        var bq: std.ArrayList(u32) = .empty;
+        for (roots) |r| {
+            const ri = id_to_idx.get(egraph.find(r)).?;
+            if (bdist[ri] == invalid_u32) {
+                bdist[ri] = 0;
+                try bq.append(aa, ri);
+            }
+        }
+        var max_d: u32 = 0;
+        var qh: usize = 0;
+        while (qh < bq.items.len) : (qh += 1) {
+            const u = bq.items[qh];
+            for (dir_adj[u].items) |v| {
+                if (bdist[v] == invalid_u32) {
+                    bdist[v] = bdist[u] + 1;
+                    if (bdist[v] > max_d) max_d = bdist[v];
+                    try bq.append(aa, v);
+                }
+            }
+        }
+        if (max_d >= 2) {
+            const d_count = try aa.alloc(u32, max_d + 1);
+            @memset(d_count, 0);
+            const cross_seen = try aa.alloc(u32, n);
+            @memset(cross_seen, 0);
+            for (1..max_d) |d| {
+                var f_cnt: u32 = 0;
+                const d_u32: u32 = @intCast(d);
+                for (0..n) |u| {
+                    if (bdist[u] < d_u32) {
+                        for (undir_adj[u].items) |v| {
+                            if (bdist[v] >= d_u32 and cross_seen[v] != d_u32) {
+                                cross_seen[v] = d_u32;
+                                f_cnt += 1;
+                            }
+                        }
+                    }
+                }
+                d_count[d] = f_cnt;
+                if (f_cnt == 2) two_cut_count += 1;
+            }
+        }
+    }
+
     // 5. Min-Fill treewidth upper bound over primal moralized graph!
     var tw_bound: usize = 0;
     if (n > 1 and n <= 4096) {
@@ -449,6 +500,7 @@ pub noinline fn profileReachableGraph(
         .treewidth_bound = tw_bound,
         .articulation_cuts = art_count,
         .articulation_cut_ratio = @as(f64, @floatFromInt(art_count)) / nf,
+        .two_vertex_cuts = two_cut_count,
         .has_cycles = cyclic_classes > 0,
         .cyclic_classes = cyclic_classes,
         .cycle_density = @as(f64, @floatFromInt(cyclic_classes)) / nf,

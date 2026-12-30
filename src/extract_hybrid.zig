@@ -62,6 +62,8 @@ pub const HybridStats = struct {
     total_classes: usize = 0,
     total_enodes: usize = 0,
     active_separators: usize = 0,
+    two_vertex_cuts: usize = 0,
+    two_cut_dp_states: usize = 0,
     num_regions: usize = 0,
     corridor_regions_tw: usize = 0,
     pocket_regions_bc: usize = 0,
@@ -302,9 +304,105 @@ const RegionSpec = struct {
     own_classes: []u32,
     /// Original class indices appearing as 0-cost exit separator sinks inside this region.
     sink_classes: []u32,
+    /// Optional forbidden lower separator sinks (for `k = 2` optional boundary masks where a
+    /// stream is deactivated: any e-node referencing a forbidden sink is pruned cleanly!).
+    forbidden_sinks: []const u32 = &.{},
     /// Original class indices (subset of `own_classes`) that are mandatory entry roots of this region.
     region_roots: []u32,
 };
+
+const TwoCutPair = struct {
+    a: u32,
+    b: u32,
+    mand_a: bool,
+    mand_b: bool,
+    upper_count: usize,
+    /// `upper_mask[v] == true` iff vertex `v` lies strictly above `{a, b}` (in root side of `U \ {a, b}`).
+    upper_mask: []bool,
+};
+
+/// Verifies strict unidirectional orientation at candidate 2-vertex cut pair `{a, b}`:
+///   - Removing `{a, b}` from `U` separates `is_upper` (root side) from non-empty `lower`.
+///   - Condition (i): no e-node of `a` or `b` has a child in `is_upper`.
+///   - Condition (ii): no vertex in `lower` has an e-node pointing back up to `a` or `b`.
+///   - Condition (iii): no direct edge between `a` and `b` (clean independent parallel streams!).
+fn isCleanUnidirectionalPair(
+    n: usize,
+    a: u32,
+    b: u32,
+    root_indices: []const u32,
+    undir_adj: []const std.ArrayList(u32),
+    cls_enode_start: []const u32,
+    cls_enode_end: []const u32,
+    enodes: []const FlatEnodeInfo,
+    children_pool: []const u32,
+    is_upper: []bool,
+    bfs_q: *std.ArrayList(u32),
+    aa: Allocator,
+) Allocator.Error!?usize {
+    if (a == b) return null;
+    // Condition (iii): no direct edge between `a` and `b`.
+    if (std.mem.indexOfScalar(u32, undir_adj[a].items, b) != null) return null;
+
+    @memset(is_upper, false);
+    bfs_q.clearRetainingCapacity();
+
+    for (root_indices) |r| {
+        if (r != a and r != b and !is_upper[r]) {
+            is_upper[r] = true;
+            try bfs_q.append(aa, r);
+        }
+    }
+    var qh: usize = 0;
+    while (qh < bfs_q.items.len) : (qh += 1) {
+        const u = bfs_q.items[qh];
+        for (undir_adj[u].items) |v| {
+            if (v == a or v == b or is_upper[v]) continue;
+            is_upper[v] = true;
+            try bfs_q.append(aa, v);
+        }
+    }
+
+    const upper_cnt = bfs_q.items.len;
+    if (upper_cnt == 0) return null;
+    if (upper_cnt + 2 >= n) return null; // no lower component
+
+    // Ensure BOTH `a` and `b` actually touch BOTH upper and lower sides (minimal 2-cut!).
+    var a_up = false;
+    var a_lo = false;
+    var b_up = false;
+    var b_lo = false;
+    for (undir_adj[a].items) |nb| {
+        if (is_upper[nb]) a_up = true else if (nb != b) a_lo = true;
+    }
+    for (undir_adj[b].items) |nb| {
+        if (is_upper[nb]) b_up = true else if (nb != a) b_lo = true;
+    }
+    if (!a_up or !a_lo or !b_up or !b_lo) return null;
+
+    // Condition (i): neither `a` nor `b` has an e-node with a child in `is_upper`.
+    for ([2]u32{ a, b }) |p| {
+        for (cls_enode_start[p]..cls_enode_end[p]) |ei| {
+            const en = enodes[ei];
+            for (children_pool[en.child_start .. en.child_start + en.child_len]) |ch| {
+                if (is_upper[ch]) return null;
+            }
+        }
+    }
+
+    // Condition (ii): no lower vertex has an e-node pointing back up to `a` or `b`.
+    for (0..n) |v| {
+        if (v == a or v == b or is_upper[v]) continue;
+        for (cls_enode_start[v]..cls_enode_end[v]) |ei| {
+            const en = enodes[ei];
+            for (children_pool[en.child_start .. en.child_start + en.child_len]) |ch| {
+                if (ch == a or ch == b) return null;
+            }
+        }
+    }
+
+    return upper_cnt;
+}
 
 const RegionSolution = struct {
     chosen_flat_enodes: []u32 = &.{},
@@ -329,25 +427,146 @@ fn solveSingleRegion(
     defer arena.deinit();
     const aa = arena.allocator();
 
-    const n_own = reg.own_classes.len;
-    const n_sink = reg.sink_classes.len;
-    const n_local = n_own + n_sink;
-    if (n_own == 0 or reg.region_roots.len == 0) {
+    if (reg.own_classes.len == 0 or reg.region_roots.len == 0) {
         return .{ .is_exact = true, .solver_used = .treewidth };
     }
+
+    // When `reg.forbidden_sinks` is non-empty (optional `k = 2` boundary mask), filter out any
+    // e-nodes referencing forbidden sinks and keep only classes with a valid finite derivation!
+    var active_own: []const u32 = reg.own_classes;
+    var active_sinks: []const u32 = reg.sink_classes;
+    var kept_own_list: std.ArrayList(u32) = .empty;
+    var kept_sink_list: std.ArrayList(u32) = .empty;
+    var valid_enode_set: ?std.AutoHashMapUnmanaged(u32, void) = null;
+
+    if (reg.forbidden_sinks.len > 0) {
+        var forbid_map: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        for (reg.forbidden_sinks) |fs| try forbid_map.put(aa, fs, {});
+        var allowed_sink_map: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        for (reg.sink_classes) |sc| try allowed_sink_map.put(aa, sc, {});
+
+        var init_own_map: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+        try init_own_map.ensureTotalCapacity(aa, @intCast(reg.own_classes.len));
+        for (reg.own_classes, 0..) |oc, i| init_own_map.putAssumeCapacity(oc, @intCast(i));
+
+        // Bottom-up Horn-SAT over owned classes to find all classes derivable without forbidden sinks!
+        const deriv = try aa.alloc(bool, reg.own_classes.len);
+        @memset(deriv, false);
+        var progress = true;
+        while (progress) {
+            progress = false;
+            for (reg.own_classes, 0..) |oc, oi| {
+                if (deriv[oi]) continue;
+                for (cls_enode_start[oc]..cls_enode_end[oc]) |ei| {
+                    const en = enodes[ei];
+                    const chs = children_pool[en.child_start .. en.child_start + en.child_len];
+                    var ok = true;
+                    for (chs) |ch| {
+                        if (ch == oc or forbid_map.contains(ch)) {
+                            ok = false;
+                            break;
+                        }
+                        if (allowed_sink_map.contains(ch)) continue;
+                        if (init_own_map.get(ch)) |ci| {
+                            if (!deriv[ci]) {
+                                ok = false;
+                                break;
+                            }
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (ok) {
+                        deriv[oi] = true;
+                        progress = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Verify every requested root of this region is derivable!
+        for (reg.region_roots) |rr| {
+            const ri = init_own_map.get(rr) orelse return error.NoAcyclicExtraction;
+            if (!deriv[ri]) return error.NoAcyclicExtraction;
+        }
+
+        // Reachability BFS from `region_roots` over derivable classes + valid e-nodes!
+        var keep_cls: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        var keep_snk: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        var ve: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        for (reg.region_roots) |rr| {
+            if (!keep_cls.contains(rr)) {
+                try keep_cls.put(aa, rr, {});
+                try kept_own_list.append(aa, rr);
+            }
+        }
+        var kh: usize = 0;
+        while (kh < kept_own_list.items.len) : (kh += 1) {
+            const oc = kept_own_list.items[kh];
+            for (cls_enode_start[oc]..cls_enode_end[oc]) |ei| {
+                const en = enodes[ei];
+                const chs = children_pool[en.child_start .. en.child_start + en.child_len];
+                var ok = true;
+                for (chs) |ch| {
+                    if (forbid_map.contains(ch)) {
+                        ok = false;
+                        break;
+                    }
+                    if (ch == oc or allowed_sink_map.contains(ch)) continue;
+                    if (init_own_map.get(ch)) |ci| {
+                        if (!deriv[ci]) {
+                            ok = false;
+                            break;
+                        }
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok) continue;
+                try ve.put(aa, @intCast(ei), {});
+                for (chs) |ch| {
+                    if (ch == oc) continue;
+                    if (allowed_sink_map.contains(ch)) {
+                        if (!keep_snk.contains(ch)) {
+                            try keep_snk.put(aa, ch, {});
+                            try kept_sink_list.append(aa, ch);
+                        }
+                    } else if (!keep_cls.contains(ch)) {
+                        try keep_cls.put(aa, ch, {});
+                        try kept_own_list.append(aa, ch);
+                    }
+                }
+            }
+        }
+        active_own = kept_own_list.items;
+        active_sinks = kept_sink_list.items;
+        valid_enode_set = ve;
+    }
+
+    const n_own = active_own.len;
+    const n_sink = active_sinks.len;
+    const n_local = n_own + n_sink;
+    if (n_own == 0) return error.NoAcyclicExtraction;
 
     // Map original class idx -> local slot `0..n_own-1` (owned) or `n_own..n_local-1` (sink).
     var own_map: std.AutoHashMapUnmanaged(u32, u32) = .empty;
     var sink_map: std.AutoHashMapUnmanaged(u32, u32) = .empty;
     try own_map.ensureTotalCapacity(aa, @intCast(n_own));
     try sink_map.ensureTotalCapacity(aa, @intCast(n_sink));
-    for (reg.own_classes, 0..) |oc, i| own_map.putAssumeCapacity(oc, @intCast(i));
-    for (reg.sink_classes, 0..) |sc, i| sink_map.putAssumeCapacity(sc, @intCast(n_own + i));
+    for (active_own, 0..) |oc, i| own_map.putAssumeCapacity(oc, @intCast(i));
+    for (active_sinks, 0..) |sc, i| sink_map.putAssumeCapacity(sc, @intCast(n_own + i));
 
-    // Count total SubNodes (all real e-nodes of owned classes + 1 zero-cost sentinel leaf per sink).
+    // Count total SubNodes (valid real e-nodes of owned classes + 1 zero-cost sentinel leaf per sink).
     var total_sub_nodes: usize = n_sink;
-    for (reg.own_classes) |oc| {
-        const cnt = cls_enode_end[oc] - cls_enode_start[oc];
+    for (active_own) |oc| {
+        var cnt: usize = 0;
+        for (cls_enode_start[oc]..cls_enode_end[oc]) |ei| {
+            if (valid_enode_set) |*ve| if (!ve.contains(@intCast(ei))) continue;
+            cnt += 1;
+        }
         if (cnt == 0) return error.NoAcyclicExtraction;
         total_sub_nodes += cnt;
     }
@@ -364,11 +583,8 @@ fn solveSingleRegion(
         canon_roots[l] = Id.fromIndex(l);
     }
 
-    // Helper to map an original child class `ch` from an owned e-node to its local canonical Id.
     const mapChild = struct {
         fn go(ch: u32, sm: *const std.AutoHashMapUnmanaged(u32, u32), om: *const std.AutoHashMapUnmanaged(u32, u32), lrid: []const Id) Id {
-            // If `ch` is an exit sink of this region (even if it were also self? Wait: self-loops
-            // stay in `own_map`! Only cross-region edges to split separators use `sink_map`!).
             if (sm.get(ch)) |sl| return lrid[sl];
             const ol = om.get(ch).?;
             return lrid[ol];
@@ -376,16 +592,17 @@ fn solveSingleRegion(
     }.go;
 
     var extra_cursor: usize = n_local;
-    for (reg.own_classes, 0..) |oc, l| {
+    for (active_own, 0..) |oc, l| {
         const es = cls_enode_start[oc];
         const ee = cls_enode_end[oc];
-        for (es..ee, 0..) |ei, j| {
+        var j: usize = 0;
+        for (es..ee) |ei| {
+            if (valid_enode_set) |*ve| if (!ve.contains(@intCast(ei))) continue;
             const en = enodes[ei];
             const chs = children_pool[en.child_start .. en.child_start + en.child_len];
             var kids: lang_mod.SmallIds(max_sub_arity) = .{};
             kids.len = @intCast(chs.len);
             for (chs, 0..) |ch, k| {
-                // Self-loop on an owned class always points to its own local root, NOT a sink!
                 const cid = if (ch == oc) local_root_id[l] else mapChild(ch, &sink_map, &own_map, local_root_id);
                 kids.buf[k] = cid;
             }
@@ -397,6 +614,7 @@ fn solveSingleRegion(
                 origin_nodes[extra_cursor] = sn;
                 extra_cursor += 1;
             }
+            j += 1;
         }
     }
     for (0..n_sink) |si| {
@@ -1018,21 +1236,22 @@ pub noinline fn extractHybridTreewidthIlp(
         }
     }
 
-    // 5. Exact Vertex-Splitting Decomposition into independent regions!
-    //    Each active separator `s` gets two virtual vertices:
-    //      - `s` (`0..n-1`): `s_src` (owns all e-nodes of `s`, outgoing edges only!)
-    //      - `n + sep_slot[s]`: `s_sink` (0-cost exit leaf, incoming edges only!)
+    // 5. Exact Decomposition:
+    //    - Case A (`active_sep_count > 0`): 1-vertex mandatory articulation vertex-splitting (`k = 1`).
+    //    - Case B (`active_sep_count == 0`): G27 (`v2.1.0`) 2-vertex separator (`k = 2`) discovery
+    //      & exact `2x2` boundary-coupling Chain DP (`O(2^2)` states per cut pair), handling parallel
+    //      dual-stream Pre-Norm Residual + KV-Cache ML pipelines with 0 articulation cuts!
+    const K2TaskMeta = struct {
+        seg_idx: usize,
+        top_mask: u8, // bit 0 => `a`, bit 1 => `b`; topmost segment uses `3` for global roots
+        bot_mask: u8, // bit 0 => lower `a` allowed as 0-cost sink, bit 1 => lower `b` allowed
+    };
     var regions: std.ArrayList(RegionSpec) = .empty;
-    if (active_sep_count == 0) {
-        // Single region = entire reachable graph!
-        const all_own = try aa.alloc(u32, n);
-        for (0..n) |i| all_own[i] = @intCast(i);
-        try regions.append(aa, .{
-            .own_classes = all_own,
-            .sink_classes = &.{},
-            .region_roots = root_indices.items,
-        });
-    } else {
+    var k2_tasks: std.ArrayList(K2TaskMeta) = .empty;
+    var k2_num_cuts: usize = 0;
+    var k2_num_segs: usize = 0;
+
+    if (active_sep_count > 0) {
         const sep_slot = try aa.alloc(u32, n);
         const sink_to_orig = try aa.alloc(u32, active_sep_count);
         @memset(sep_slot, invalid_u32);
@@ -1066,7 +1285,6 @@ pub noinline fn extractHybridTreewidthIlp(
             }
         }
 
-        // Connected components of the split graph!
         const comp_id = try aa.alloc(u32, n_split);
         @memset(comp_id, invalid_u32);
         var comp_q: std.ArrayList(u32) = .empty;
@@ -1111,11 +1329,378 @@ pub noinline fn extractHybridTreewidthIlp(
                 });
             }
         }
+    } else if (n >= 6) {
+        // G27 (`v2.1.0`): Fast O(V + E) 2-vertex cut-pair discovery (`{a, b}`) for dual-stream graphs!
+        // Mark vertices inside cyclic pockets or dense high-degree clusters so we prioritize cut pairs
+        // bordering hard pockets (avoiding splitting sparse corridors into tiny slices!).
+        var any_hard = false;
+        const hard_v = try aa.alloc(bool, n);
+        for (0..n) |v| {
+            hard_v[v] = in_cycle[v];
+            if (hard_v[v]) any_hard = true;
+        }
+        if (!any_hard) {
+            for (0..n) |v| {
+                if (touches_hard_block[v] and undir_adj[v].items.len >= 4) {
+                    hard_v[v] = true;
+                    any_hard = true;
+                }
+            }
+        }
+        // Flood-expand hard pockets across contiguous dense mesh vertices (`undir_deg >= 3`)
+        // so the entire dense cyclic pocket (including its entry/exit rows!) is grouped cleanly
+        // and cuts land RIGHT AT the sparse 2-vertex corridor boundaries!
+        if (any_hard) {
+            scratch_q.clearRetainingCapacity();
+            for (0..n) |v| {
+                if (hard_v[v]) try scratch_q.append(aa, @intCast(v));
+            }
+            var fq_h: usize = 0;
+            while (fq_h < scratch_q.items.len) : (fq_h += 1) {
+                const u = scratch_q.items[fq_h];
+                for (undir_adj[u].items) |nb| {
+                    if (!hard_v[nb] and undir_adj[nb].items.len >= 3) {
+                        hard_v[nb] = true;
+                        try scratch_q.append(aa, nb);
+                    }
+                }
+            }
+        }
+
+        // Collect unique candidate 2-vertex pairs from:
+        //   (1) BFS cross-depth frontiers `|F_lo(d)| == 2` and `|F_up(d)| == 2`
+        //   (2) Upper/lower 2-vertex boundaries of each connected hard pocket `H`!
+        var cand_seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        var cand_pairs: std.ArrayList([2]u32) = .empty;
+        const addCand = struct {
+            fn go(alloc: Allocator, seen: *std.AutoHashMapUnmanaged(u64, void), list: *std.ArrayList([2]u32), u: u32, v: u32) Allocator.Error!void {
+                if (u == v) return;
+                const lo = @min(u, v);
+                const hi = @max(u, v);
+                const key: u64 = (@as(u64, lo) << 32) | hi;
+                if (!seen.contains(key)) {
+                    try seen.put(alloc, key, {});
+                    try list.append(alloc, .{ lo, hi });
+                }
+            }
+        }.go;
+
+        // (1) BFS depth frontiers from roots
+        const bdist = try aa.alloc(u32, n);
+        @memset(bdist, invalid_u32);
+        scratch_q.clearRetainingCapacity();
+        for (root_indices.items) |ri| {
+            if (bdist[ri] == invalid_u32) {
+                bdist[ri] = 0;
+                try scratch_q.append(aa, ri);
+            }
+        }
+        var max_d: u32 = 0;
+        var qh: usize = 0;
+        while (qh < scratch_q.items.len) : (qh += 1) {
+            const u = scratch_q.items[qh];
+            for (dir_adj[u].items) |v| {
+                if (bdist[v] == invalid_u32) {
+                    bdist[v] = bdist[u] + 1;
+                    if (bdist[v] > max_d) max_d = bdist[v];
+                    try scratch_q.append(aa, v);
+                }
+            }
+        }
+        if (max_d >= 2) {
+            const mark_lo = try aa.alloc(u32, n);
+            const mark_up = try aa.alloc(u32, n);
+            @memset(mark_lo, 0);
+            @memset(mark_up, 0);
+            for (1..max_d) |d| {
+                const du: u32 = @intCast(d);
+                var lo_f: [3]u32 = undefined;
+                var lo_cnt: usize = 0;
+                var up_f: [3]u32 = undefined;
+                var up_cnt: usize = 0;
+                for (0..n) |u| {
+                    if (bdist[u] < du) {
+                        for (undir_adj[u].items) |v| {
+                            if (bdist[v] >= du) {
+                                if (mark_lo[v] != du) {
+                                    mark_lo[v] = du;
+                                    if (lo_cnt < 3) lo_f[lo_cnt] = v;
+                                    lo_cnt += 1;
+                                }
+                                if (mark_up[u] != du) {
+                                    mark_up[u] = du;
+                                    if (up_cnt < 3) up_f[up_cnt] = @intCast(u);
+                                    up_cnt += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (lo_cnt == 2) try addCand(aa, &cand_seen, &cand_pairs, lo_f[0], lo_f[1]);
+                if (up_cnt == 2) try addCand(aa, &cand_seen, &cand_pairs, up_f[0], up_f[1]);
+            }
+        }
+
+        // (2) Exact 2-vertex entry/exit boundaries of connected hard pockets!
+        if (any_hard) {
+            const h_vis = try aa.alloc(bool, n);
+            @memset(h_vis, false);
+            var h_comp: std.ArrayList(u32) = .empty;
+            var b_up: std.ArrayList(u32) = .empty;
+            var b_lo: std.ArrayList(u32) = .empty;
+            for (0..n) |sv| {
+                if (!hard_v[sv] or h_vis[sv]) continue;
+                h_comp.clearRetainingCapacity();
+                b_up.clearRetainingCapacity();
+                b_lo.clearRetainingCapacity();
+                h_vis[sv] = true;
+                try h_comp.append(aa, @intCast(sv));
+                var ch_i: usize = 0;
+                while (ch_i < h_comp.items.len) : (ch_i += 1) {
+                    const u = h_comp.items[ch_i];
+                    for (undir_adj[u].items) |v| {
+                        if (hard_v[v] and !h_vis[v]) {
+                            h_vis[v] = true;
+                            try h_comp.append(aa, v);
+                        }
+                    }
+                }
+                // Check non-hard vertices sending edges INTO `h_comp` (`b_up`) and receiving edges FROM `h_comp` (`b_lo`)!
+                for (0..n) |u| {
+                    if (hard_v[u]) continue;
+                    for (dir_adj[u].items) |v| {
+                        if (hard_v[v] and std.mem.indexOfScalar(u32, h_comp.items, v) != null) {
+                            if (std.mem.indexOfScalar(u32, b_up.items, @intCast(u)) == null) try b_up.append(aa, @intCast(u));
+                        }
+                    }
+                }
+                for (h_comp.items) |u| {
+                    for (dir_adj[u].items) |v| {
+                        if (!hard_v[v]) {
+                            if (std.mem.indexOfScalar(u32, b_lo.items, v) == null) try b_lo.append(aa, v);
+                        }
+                    }
+                }
+                if (b_up.items.len == 2) try addCand(aa, &cand_seen, &cand_pairs, b_up.items[0], b_up.items[1]);
+                if (b_lo.items.len == 2) try addCand(aa, &cand_seen, &cand_pairs, b_lo.items[0], b_lo.items[1]);
+            }
+        }
+
+        // Validate clean unidirectional 2-vertex cut pairs!
+        var valid_pairs: std.ArrayList(TwoCutPair) = .empty;
+        for (cand_pairs.items) |pr| {
+            const a = pr[0];
+            const b = pr[1];
+            // Keep cuts strictly at hard-pocket boundaries (never split inside a dense pocket and
+            // never over-fragment sparse dual-stream corridors into hundreds of 2-class slices!).
+            var touches_pocket = false;
+            if (any_hard) {
+                // Skip cuts where BOTH endpoints lie strictly inside a hard pocket!
+                if (hard_v[a] and hard_v[b]) {
+                    var a_has_sparse = false;
+                    var b_has_sparse = false;
+                    for (undir_adj[a].items) |nb| if (!hard_v[nb]) {
+                        a_has_sparse = true;
+                        break;
+                    };
+                    for (undir_adj[b].items) |nb| if (!hard_v[nb]) {
+                        b_has_sparse = true;
+                        break;
+                    };
+                    if (!a_has_sparse or !b_has_sparse) continue;
+                    touches_pocket = true;
+                } else {
+                    var a_t = hard_v[a];
+                    if (!a_t) for (undir_adj[a].items) |nb| if (hard_v[nb]) {
+                        a_t = true;
+                        break;
+                    };
+                    var b_t = hard_v[b];
+                    if (!b_t) for (undir_adj[b].items) |nb| if (hard_v[nb]) {
+                        b_t = true;
+                        break;
+                    };
+                    touches_pocket = a_t and b_t;
+                }
+                if (!touches_pocket) continue;
+            }
+            const up_cnt_opt = try isCleanUnidirectionalPair(
+                n,
+                a,
+                b,
+                root_indices.items,
+                undir_adj,
+                cls_enode_start,
+                cls_enode_end,
+                enodes.items,
+                children_pool.items,
+                is_upper,
+                &scratch_q,
+                aa,
+            );
+            if (up_cnt_opt) |up_cnt| {
+                const ma = try isStrictlyMandatory(
+                    root_indices.items,
+                    is_root,
+                    enodes.items,
+                    children_pool.items,
+                    parent_enode_head,
+                    parent_enode_next.items,
+                    parent_enode_id.items,
+                    a,
+                    derivable,
+                    rem_deps,
+                    &scratch_q,
+                    aa,
+                );
+                const mb = try isStrictlyMandatory(
+                    root_indices.items,
+                    is_root,
+                    enodes.items,
+                    children_pool.items,
+                    parent_enode_head,
+                    parent_enode_next.items,
+                    parent_enode_id.items,
+                    b,
+                    derivable,
+                    rem_deps,
+                    &scratch_q,
+                    aa,
+                );
+                try valid_pairs.append(aa, .{
+                    .a = a,
+                    .b = b,
+                    .mand_a = ma,
+                    .mand_b = mb,
+                    .upper_count = up_cnt,
+                    .upper_mask = try aa.dupe(bool, is_upper),
+                });
+            }
+        }
+
+        // Sort descending by `upper_count` (deepest cut closest to leaves first -> shallowest closest to roots last)
+        // and extract a strictly nested non-crossing chain `P_0, P_1, ..., P_{M-1}`!
+        std.mem.sort(TwoCutPair, valid_pairs.items, {}, struct {
+            fn lessThan(_: void, lhs: TwoCutPair, rhs: TwoCutPair) bool {
+                return lhs.upper_count > rhs.upper_count;
+            }
+        }.lessThan);
+
+        var chain: std.ArrayList(TwoCutPair) = .empty;
+        for (valid_pairs.items) |cand| {
+            if (chain.items.len == 0) {
+                try chain.append(aa, cand);
+            } else {
+                const prev = chain.items[chain.items.len - 1];
+                // Must be strictly disjoint from `prev`, both endpoints strictly inside `prev.upper_mask`,
+                // and `cand.upper_mask` strictly a subset of `prev.upper_mask`!
+                if (!prev.upper_mask[cand.a] or !prev.upper_mask[cand.b]) continue;
+                var subset_ok = true;
+                for (0..n) |v| {
+                    if (cand.upper_mask[v] and !prev.upper_mask[v]) {
+                        subset_ok = false;
+                        break;
+                    }
+                }
+                if (!subset_ok) continue;
+                try chain.append(aa, cand);
+            }
+        }
+
+        if (chain.items.len > 0) {
+            const m_cuts = chain.items.len;
+            k2_num_cuts = m_cuts;
+            k2_num_segs = m_cuts + 1;
+
+            // Build each disjoint segment `S_0 .. S_M` and enqueue its exact `(top_mask, bot_mask)` tasks!
+            for (0..k2_num_segs) |seg_idx| {
+                var seg_own: std.ArrayList(u32) = .empty;
+                for (0..n) |v| {
+                    const vu: u32 = @intCast(v);
+                    const in_seg = if (seg_idx == 0)
+                        (!chain.items[0].upper_mask[v]) // includes `lower(P_0) ∪ {a_0, b_0}`
+                    else if (seg_idx == m_cuts)
+                        chain.items[m_cuts - 1].upper_mask[v] // strictly above `P_{M-1}`
+                    else
+                        (chain.items[seg_idx - 1].upper_mask[v] and !chain.items[seg_idx].upper_mask[v]);
+                    if (in_seg) try seg_own.append(aa, vu);
+                }
+                const own_slice = try aa.dupe(u32, seg_own.items);
+
+                const bot_min_mask: u8 = if (seg_idx == 0) 0 else blk: {
+                    const bp = chain.items[seg_idx - 1];
+                    break :blk (@as(u8, if (bp.mand_a) 1 else 0)) | (@as(u8, if (bp.mand_b) 2 else 0));
+                };
+                const top_min_mask: u8 = if (seg_idx == m_cuts) 3 else blk: {
+                    const tp = chain.items[seg_idx];
+                    break :blk (@as(u8, if (tp.mand_a) 1 else 0)) | (@as(u8, if (tp.mand_b) 2 else 0));
+                };
+
+                const bot_end: u8 = if (seg_idx == 0) 1 else 4;
+                const top_start: u8 = if (seg_idx == m_cuts) 3 else 1;
+
+                var tm: u8 = top_start;
+                while (tm < 4) : (tm += 1) {
+                    if ((tm & top_min_mask) != top_min_mask) continue;
+
+                    // Determine roots for this segment under `tm`
+                    var r_list: std.ArrayList(u32) = .empty;
+                    if (seg_idx == m_cuts) {
+                        for (root_indices.items) |ri| {
+                            if (std.mem.indexOfScalar(u32, own_slice, ri) != null) try r_list.append(aa, ri);
+                        }
+                    } else {
+                        const tp = chain.items[seg_idx];
+                        if ((tm & 1) != 0) try r_list.append(aa, tp.a);
+                        if ((tm & 2) != 0) try r_list.append(aa, tp.b);
+                        // Also include any global root lying inside this segment!
+                        for (root_indices.items) |ri| {
+                            if (std.mem.indexOfScalar(u32, own_slice, ri) != null and
+                                std.mem.indexOfScalar(u32, r_list.items, ri) == null)
+                            {
+                                try r_list.append(aa, ri);
+                            }
+                        }
+                    }
+                    const roots_slice = try aa.dupe(u32, r_list.items);
+
+                    var bm: u8 = 0;
+                    while (bm < bot_end) : (bm += 1) {
+                        if ((bm & bot_min_mask) != bot_min_mask) continue;
+
+                        var sinks_list: std.ArrayList(u32) = .empty;
+                        var forbid_list: std.ArrayList(u32) = .empty;
+                        if (seg_idx > 0) {
+                            const bp = chain.items[seg_idx - 1];
+                            if ((bm & 1) != 0) try sinks_list.append(aa, bp.a) else try forbid_list.append(aa, bp.a);
+                            if ((bm & 2) != 0) try sinks_list.append(aa, bp.b) else try forbid_list.append(aa, bp.b);
+                        }
+                        try regions.append(aa, .{
+                            .own_classes = own_slice,
+                            .sink_classes = try aa.dupe(u32, sinks_list.items),
+                            .forbidden_sinks = try aa.dupe(u32, forbid_list.items),
+                            .region_roots = roots_slice,
+                        });
+                        try k2_tasks.append(aa, .{ .seg_idx = seg_idx, .top_mask = tm, .bot_mask = bm });
+                    }
+                }
+            }
+        }
+    }
+
+    if (regions.items.len == 0) {
+        const all_own = try aa.alloc(u32, n);
+        for (0..n) |i| all_own[i] = @intCast(i);
+        try regions.append(aa, .{
+            .own_classes = all_own,
+            .sink_classes = &.{},
+            .region_roots = root_indices.items,
+        });
     }
 
     const t_dec_end = monotonicNs();
 
-    // 6. Solve every independent region (in parallel across `config.pool` when >1 region)!
+    // 6. Solve every independent region / `k = 2` boundary task (in parallel across `config.pool` when >1)!
     const n_regs = regions.items.len;
     const sols = try aa.alloc(RegionSolution, n_regs);
     for (sols) |*s| s.* = .{};
@@ -1125,10 +1710,6 @@ pub noinline fn extractHybridTreewidthIlp(
         }
     }
 
-    // Per-region allocators: when running in parallel, give each region its own thread-safe
-    // child allocator (Wait: `allocator` might be `testing.allocator` or `GeneralPurposeAllocator`,
-    // which is thread-safe in Zig `std.heap.DebugAllocator` / `smp_allocator`, and `ArenaAllocator`
-    // is NOT thread-safe across workers — so each worker creates its own local Arena over `allocator`!).
     if (config.pool != null and config.pool.?.num_workers > 1 and n_regs > 1) {
         const ParCtx = struct {
             base_alloc: Allocator,
@@ -1180,7 +1761,7 @@ pub noinline fn extractHybridTreewidthIlp(
         config.pool.?.dispatch(@ptrCast(&pctx), worker);
     } else {
         for (regions.items, 0..) |reg, idx| {
-            sols[idx] = try solveSingleRegion(
+            if (solveSingleRegion(
                 allocator,
                 reg,
                 enodes.items,
@@ -1189,13 +1770,25 @@ pub noinline fn extractHybridTreewidthIlp(
                 cls_enode_start,
                 cls_enode_end,
                 config,
-            );
+            )) |sol| {
+                sols[idx] = sol;
+            } else |err| {
+                // In `k = 2` optional boundary DP, `NoAcyclicExtraction` simply marks that
+                // `(top_mask, bot_mask)` boundary transition infeasible (`+inf`)!
+                if (k2_num_cuts > 0 and err == error.NoAcyclicExtraction) {
+                    sols[idx] = .{ .err = err };
+                } else {
+                    return err;
+                }
+            }
         }
     }
 
-    // Check if any parallel worker returned an error.
+    // Check errors: propagate OOM/system errors always; for `k = 1`, propagate all errors!
     for (sols) |s| {
-        if (s.err) |e| return e;
+        if (s.err) |e| {
+            if (k2_num_cuts == 0 or e != error.NoAcyclicExtraction) return e;
+        }
     }
 
     // 7. Assemble global chosen e-node table (`chosen_node_for_cls[orig_cls] = node_idx`) & stitch `DagExpr(Language)`!
@@ -1206,24 +1799,85 @@ pub noinline fn extractHybridTreewidthIlp(
         .total_classes = n,
         .total_enodes = enodes.items.len,
         .active_separators = active_sep_count,
-        .num_regions = n_regs,
+        .two_vertex_cuts = k2_num_cuts,
+        .two_cut_dp_states = k2_tasks.items.len,
+        .num_regions = if (k2_num_cuts > 0) k2_num_segs else n_regs,
         .decompose_ns = t_dec_end - t_dec0,
         .solve_ns = monotonicNs() - t_dec_end,
     };
 
     var all_exact = true;
-    for (regions.items, sols) |reg, sol| {
-        const reg_sz = reg.own_classes.len + reg.sink_classes.len;
-        if (reg_sz > stats.max_region_classes) stats.max_region_classes = reg_sz;
-        if (!sol.is_exact) all_exact = false;
-        switch (sol.solver_used) {
-            .treewidth => stats.corridor_regions_tw += 1,
-            .branch_cut => stats.pocket_regions_bc += 1,
-            .branch_and_bound => stats.fallback_regions_bnb += 1,
+    if (k2_num_cuts > 0) {
+        // Exact O(M * 16) bottom-up 2x2 boundary-coupling Chain DP!
+        const inf = std.math.inf(f64);
+        const dp_cost = try aa.alloc([4]f64, k2_num_segs);
+        const dp_task = try aa.alloc([4]usize, k2_num_segs);
+        const dp_prev_bot = try aa.alloc([4]u8, k2_num_segs);
+        for (0..k2_num_segs) |si| {
+            dp_cost[si] = .{ inf, inf, inf, inf };
+            dp_task[si] = .{ invalid_u32, invalid_u32, invalid_u32, invalid_u32 };
+            dp_prev_bot[si] = .{ 0, 0, 0, 0 };
         }
-        for (sol.chosen_flat_enodes) |flat_ei| {
-            const en = enodes.items[flat_ei];
-            chosen_node_for_cls[en.orig_class] = en.node_idx;
+        // Zero-usage lower state `mask == 0` costs `0.0` at every segment below top!
+        for (0..k2_num_segs - 1) |si| dp_cost[si][0] = 0.0;
+
+        // Index tasks by `(seg_idx, top_mask, bot_mask)` in segment order `0 .. k2_num_segs - 1`.
+        for (k2_tasks.items, 0..) |tm, tidx| {
+            const sol = sols[tidx];
+            if (sol.err != null) continue;
+            if (!sol.is_exact) all_exact = false;
+            const reg_sz = regions.items[tidx].own_classes.len + regions.items[tidx].sink_classes.len;
+            if (reg_sz > stats.max_region_classes) stats.max_region_classes = reg_sz;
+
+            const prev_c: f64 = if (tm.seg_idx == 0) 0.0 else dp_cost[tm.seg_idx - 1][tm.bot_mask];
+            if (!std.math.isFinite(prev_c)) continue;
+            const cand_c = sol.cost + prev_c;
+            if (cand_c < dp_cost[tm.seg_idx][tm.top_mask]) {
+                dp_cost[tm.seg_idx][tm.top_mask] = cand_c;
+                dp_task[tm.seg_idx][tm.top_mask] = tidx;
+                dp_prev_bot[tm.seg_idx][tm.top_mask] = tm.bot_mask;
+            }
+        }
+
+        const top_seg = k2_num_segs - 1;
+        if (!std.math.isFinite(dp_cost[top_seg][3])) return error.NoAcyclicExtraction;
+
+        // Backtrack optimal boundary mask sequence from `top_seg` down to `0`!
+        var cur_mask: u8 = 3;
+        var si: usize = top_seg;
+        while (true) {
+            if (cur_mask != 0) {
+                const win_tidx = dp_task[si][cur_mask];
+                if (win_tidx == invalid_u32) return error.NoAcyclicExtraction;
+                const sol = sols[win_tidx];
+                switch (sol.solver_used) {
+                    .treewidth => stats.corridor_regions_tw += 1,
+                    .branch_cut => stats.pocket_regions_bc += 1,
+                    .branch_and_bound => stats.fallback_regions_bnb += 1,
+                }
+                for (sol.chosen_flat_enodes) |flat_ei| {
+                    const en = enodes.items[flat_ei];
+                    chosen_node_for_cls[en.orig_class] = en.node_idx;
+                }
+                cur_mask = dp_prev_bot[si][cur_mask];
+            }
+            if (si == 0) break;
+            si -= 1;
+        }
+    } else {
+        for (regions.items, sols) |reg, sol| {
+            const reg_sz = reg.own_classes.len + reg.sink_classes.len;
+            if (reg_sz > stats.max_region_classes) stats.max_region_classes = reg_sz;
+            if (!sol.is_exact) all_exact = false;
+            switch (sol.solver_used) {
+                .treewidth => stats.corridor_regions_tw += 1,
+                .branch_cut => stats.pocket_regions_bc += 1,
+                .branch_and_bound => stats.fallback_regions_bnb += 1,
+            }
+            for (sol.chosen_flat_enodes) |flat_ei| {
+                const en = enodes.items[flat_ei];
+                chosen_node_for_cls[en.orig_class] = en.node_idx;
+            }
         }
     }
 

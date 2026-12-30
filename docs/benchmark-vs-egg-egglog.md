@@ -927,3 +927,52 @@ git diff --check
 "$ZIG" build bench -Doptimize=ReleaseFast
 "$ZIG" build bench-vs -Doptimize=ReleaseFast
 ```
+
+---
+
+## G27 (`v2.1.0`): 2-Vertex Cut Hybrid Decomposition, `ScopedHybridEngine`, and SIMD `ReadOnlyView` Aggregates
+
+G27 delivers **`egraph v2.1.0`** (zero external dependencies in `build.zig.zon`, Zig `0.16.0`, 100% consumer API compatibility for `Axiom`/`Forge`/`Elen`, `src/proof_verifier.zig` completely untouched at **248 lines < 250**):
+
+1. **2-Vertex Separator (`k <= 2`) Hybrid Treewidth + Local ILP Decomposition (`src/extract_hybrid.zig`, wired into `src/extract_auto.zig`):**
+   - Extends G26's 1-vertex articulation decomposition to graphs with **0 single-vertex articulation points** (such as parallel dual-stream Pre-Norm Transformer Residual + KV-Cache highways!) via `O(V + E)` BFS depth-frontier & dense-pocket boundary discovery (`isCleanUnidirectionalPair`), nested non-crossing chain selection, and exact **`2×2` boundary-coupling Chain DP (`O(2^2)` boundary masks `{∅, {a}, {b}, {a, b}}`)** with parallel task dispatch across `ParallelPool`.
+   - Wired into `extractExactAuto` (`GraphProfile.two_vertex_cuts`), C99 (`egraph_extract_hybrid_k2`), and CLI (`(extract-hybrid expr)` reporting `k2_cuts`). Verified bit-exact against an exhaustive brute-force acyclic enumerator oracle across both mandatory dual-stream AND optional/coupled stream-skipping regimes.
+2. **Unified `ScopedHybridEngine` (`EGraph + Database` Synchronized CFG Dominator Scoping, `src/scoped_hybrid.zig`):**
+   - Wraps `HybridEngine` under atomic `O(delta)` `pushBlock`/`popBlock` CFG dominator-tree scoping synchronizing algebraic `eg_eq` unions (mirrored into `Database`), alignment/interval guards, relational facts/semilattices/deletions, cached E-Machine `O(delta)` dirty-class matching, `O(delta)` forward touched-class sync, `displaced[]`-driven `O(delta)` reverse sync, iterative DFS `optimizeDominatorTree`, and per-block zero-trust `EGPRF02` proofs audited by the untouched **248-line** `src/proof_verifier.zig`.
+   - Also hardened `RelProofForest.recordCongruenceEdge` (`src/relational_proof.zig`) so cross-boundary multi-constructor e-class projections never emit malformed `.congruence` edges.
+3. **Zero-Alloc `ReadOnlyView` SIMD Filtered Scans, Range Queries, Semi-Join/Anti-Join & Hash-Free Sorted-Key Group-By (`src/readonly_view.zig`):**
+   - Adds `0`-heap ARM64 NEON `@Vector(4, u32)` `scanRange` & compound `scanFilter`, `O(|L|+|R|)` monotone merge / NEON `ReadOnlySemiJoin` & `ReadOnlyAntiJoin`, hash-free sorted-key `ReadOnlyGroupByCursor` (`min`/`max`/`sum`/`count`), `O(log N + K)` `groupByKeyAgg`, and live `ReadOnlyDeltaOverlay` (`EGRPH03`+`EGRPH04`) queries.
+   - Exposed via C99 (`egraph_ro_scan_range_count`, `egraph_ro_semi_join_count`, `egraph_ro_anti_join_count`, `egraph_ro_group_by_sorted`) and CLI `v2.1.0` (`(hybrid-scope-push/pop)`, `(ro-range ...)`, `(ro-semijoin ...)`, `(ro-groupby ...)`).
+
+### 1. Paired Head-to-Head Results (3 Linux `wait4` Trials)
+
+Comparing standalone ReleaseFast Zig G27 (`bench/g27.zig` modes `g27a`, `g27b`, `g27c`) against unmodified Rust `egglog 3.0.0` (`04249aea`, `--release`) via [`bench/egg_egglog_g27_v21_k2_roagg.rs`](bench/egg_egglog_g27_v21_k2_roagg.rs):
+
+| Workload (3 paired `wait4` trials) | **Zig `egraph v2.1.0` ReleaseFast** | Paired Baseline / Unmodified Rust `egglog 3.0.0` | Speedup & Exactness |
+| --- | ---: | ---: | --- |
+| **G27a. Dual-Stream `64L+1×(6×4 Cyc)` (`158` cls, `art=0`)** | **15.551–17.196 ms** (`k2=4`, `regs=5 [tw=4,bc=1]`, `cost=169.9`, `auto=hybrid`) | Global BnB: **22.655–32.152 ms** (`cost=169.9`, `exact=true`) | **`1.32×–2.07×` faster**, bit-exact (`exact=true`) |
+| **G27a. Dual-Stream `256L+4×(6×4 Cyc)` (`618` cls, `art=0`)** | **1T: 61.981–67.473 ms · 4T: 25.333–26.962 ms** (`k2=16`, `regs=17 [tw=13,bc=4]`, `cost=662.6`) | Pure TW fails (`CycleDetected`); global BC > cap | **`2.30×–2.63×` 4T speedup**, proven `exact=true` |
+| **G27b. `ScopedHybridEngine` 63-Blk DomTree (`2.0k` EG + `4.1k` DB)** | **1.346–1.477 ms** (`blks=63, eq_hits=62, cost_sum=930, restored=true`, RSS **`10.25–10.50 MiB`**) | Rust `egglog 3.0.0` `EGraph::clone`: **787.212–867.726 ms** (`eq_hits=62, cost_sum=930`, RSS `138.88–139.01 MiB`) | **`533×–609×` faster & `13.2×–13.6×` less RSS** |
+| **G27c. `ReadOnlyView` 200k-Row SIMD Range+SemiJoin+GroupBy (`2.31 MiB`)** | **669.9–675.9 µs** (`0`-alloc, `range=40400, semi=100000, grps=1000, sum=7899520`, RSS **`17.09 MiB`**) | Zig full load: **11.533–11.891 ms** · Rust `egglog 3.0.0`: **2,100.10–2,113.07 ms** (`40400/100000/1000`, RSS `290.25 MiB`) | **`17.1×–17.7×` vs load · `3,126×–3,153×` & `17.0×` less RSS vs `egglog`** |
+
+### 2. Final G27 (`v2.1.0`) Validation & Reproducible Commands
+
+- **Debug & ReleaseSafe full suite:** **206/206 passed** (0 leaks), including brute-force enumerator oracle parity (mandatory + optional `2×2` DP regimes), cross-boundary per-block `EGPRF02` zero-trust proofs, SIMD/merge/sorted/unsorted/overlay `ReadOnlyView` parity, and exhaustive `checkAllAllocationFailures` OOM across all 3 G27 pillars.
+- **Standalone `ProofVerifier` size:** **248 lines** (`< 250` lines, completely untouched).
+- **ReleaseSafe build:** **8/8 steps** (`zig-out/bin/egraph` v2.1.0, `libegraph.a`, `libegraph.so`, `include/egraph.h`).
+- **Strict C99 dynamic link:** `cc -std=c99 -O2 -Wall -Wextra -Werror` passes all **13/13** suites: `bench/c99_g14.c` through `bench/c99_g27.c` (`C99_G27_K2_HYBRID_RO_AGG_OK`).
+- **CLI v2.1.0 checks:** `--version` (`2.1.0`), **17/17** `bench/dsl/*.eg` scripts (incl. `g27_v21_showcase.eg`), `--format json` positive & negative error JSON (`SnapshotIoError`, exit `1`).
+
+```bash
+cd /home/passchaos/project-z/egraph
+ZIG=/nav_env/tmp/opencode/zig-aarch64-linux-0.16.0/zig
+wc -l src/proof_verifier.zig
+"$ZIG" fmt --check src/ bench/ build.zig build.zig.zon
+/nav_env/.cargo/bin/rustfmt --check bench/*.rs
+git diff --check
+"$ZIG" build test --summary all
+"$ZIG" build test -Doptimize=ReleaseSafe --summary all
+"$ZIG" build -Doptimize=ReleaseSafe --summary all
+"$ZIG" build bench -Doptimize=ReleaseFast
+"$ZIG" build bench-vs -Doptimize=ReleaseFast
+```

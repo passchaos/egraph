@@ -555,6 +555,26 @@ pub const DslSession = struct {
                 else => return error.SyntaxError,
             };
             return self.cmdSaveDbMerkle(path, out_buf);
+        } else if (std.mem.eql(u8, head, "hybrid-scope-push")) {
+            if (list.len != 2) return error.ArityMismatch;
+            const label = switch (list[1]) {
+                .str => |s| s,
+                .sym => |s| s,
+                else => return error.SyntaxError,
+            };
+            return self.cmdHybridScopePush(label, out_buf);
+        } else if (std.mem.eql(u8, head, "hybrid-scope-pop")) {
+            if (list.len != 1) return error.ArityMismatch;
+            return self.cmdHybridScopePop(out_buf);
+        } else if (std.mem.eql(u8, head, "ro-range")) {
+            if (list.len != 6) return error.ArityMismatch;
+            return self.cmdRoRange(list[1..], out_buf);
+        } else if (std.mem.eql(u8, head, "ro-semijoin")) {
+            if (list.len != 6) return error.ArityMismatch;
+            return self.cmdRoSemiJoin(list[1..], out_buf);
+        } else if (std.mem.eql(u8, head, "ro-groupby")) {
+            if (list.len != 5) return error.ArityMismatch;
+            return self.cmdRoGroupBy(list[1..], out_buf);
         } else if (std.mem.eql(u8, head, "extract-budget") or std.mem.eql(u8, head, "extract-multi-budget")) {
             return self.cmdExtractBudget(list[1..], out_buf);
         } else if (std.mem.eql(u8, head, "peak-extract")) {
@@ -1612,10 +1632,11 @@ pub const DslSession = struct {
             .{},
         );
         defer res.deinit(self.allocator);
-        try out_buf.print(self.allocator, "hybrid cost={d:.3} regions={d} seps={d} tw_regs={d} bc_regs={d} exact={s} nodes={d}\n", .{
+        try out_buf.print(self.allocator, "hybrid cost={d:.3} regions={d} seps={d} k2_cuts={d} tw_regs={d} bc_regs={d} exact={s} nodes={d}\n", .{
             res.cost,
             res.stats.num_regions,
             res.stats.active_separators,
+            res.stats.two_vertex_cuts,
             res.stats.corridor_regions_tw,
             res.stats.pocket_regions_bc,
             if (res.is_exact) "true" else "false",
@@ -1642,6 +1663,128 @@ pub const DslSession = struct {
         const blen = bytes.len;
         try self.writeSnapBytes(path, bytes);
         try out_buf.print(self.allocator, "ok save-db-merkle bytes={d}\n", .{blen});
+    }
+
+    noinline fn cmdHybridScopePush(self: *DslSession, label: []const u8, out_buf: *std.ArrayList(u8)) DslError!void {
+        if (!self.egraph.clean) _ = try self.egraph.rebuild();
+        _ = try self.db.rebuild();
+        const eg_tok = try self.egraph.checkpoint();
+        errdefer self.egraph.rollback(eg_tok) catch {};
+        const db_tok = try self.db.checkpoint();
+        try out_buf.print(self.allocator, "ok hybrid-scope-push label={s} eg_depth={d} db_depth={d}\n", .{ label, eg_tok.depth, db_tok.depth });
+    }
+
+    noinline fn cmdHybridScopePop(self: *DslSession, out_buf: *std.ArrayList(u8)) DslError!void {
+        const eg_d = self.egraph.checkpointDepth();
+        const db_d = self.db.checkpointDepth();
+        if (eg_d == 0 or db_d == 0) return error.InvalidArguments;
+        try self.egraph.rollback(.{ .depth = eg_d });
+        try self.db.rollback(.{ .depth = db_d });
+        try out_buf.print(self.allocator, "ok hybrid-scope-pop eg_depth={d} db_depth={d}\n", .{ self.egraph.checkpointDepth(), self.db.checkpointDepth() });
+    }
+
+    noinline fn cmdRoRange(self: *DslSession, args: []const SExpr, out_buf: *std.ArrayList(u8)) DslError!void {
+        const path = switch (args[0]) {
+            .str => |s| s,
+            else => return error.SyntaxError,
+        };
+        const tname = switch (args[1]) {
+            .sym => |s| s,
+            .str => |s| s,
+            else => return error.SyntaxError,
+        };
+        const col: usize = switch (args[2]) {
+            .int => |v| if (v >= 0) @intCast(v) else return error.SyntaxError,
+            else => return error.SyntaxError,
+        };
+        const lo: u32 = switch (args[3]) {
+            .int => |v| if (v >= 0) @intCast(v) else return error.SyntaxError,
+            else => return error.SyntaxError,
+        };
+        const hi: u32 = switch (args[4]) {
+            .int => |v| if (v >= 0) @intCast(v) else return error.SyntaxError,
+            else => return error.SyntaxError,
+        };
+        var owned: ?[]u8 = null;
+        defer if (owned) |b| self.allocator.free(b);
+        const bytes = try self.readSnapBytes(path, &owned);
+        var view = try ro_mod.ReadOnlyView.openWithAllocator(self.allocator, bytes, .{ .verify_sha256 = true });
+        defer view.deinit();
+        const f = view.findTable(tname) orelse return error.UnknownSymbol;
+        var cur = f.view.scanRange(col, lo, hi, null);
+        const hits = cur.countAll();
+        try out_buf.print(self.allocator, "ok ro-range hits={d}\n", .{hits});
+    }
+
+    noinline fn cmdRoSemiJoin(self: *DslSession, args: []const SExpr, out_buf: *std.ArrayList(u8)) DslError!void {
+        const path = switch (args[0]) {
+            .str => |s| s,
+            else => return error.SyntaxError,
+        };
+        const t1_name = switch (args[1]) {
+            .sym => |s| s,
+            .str => |s| s,
+            else => return error.SyntaxError,
+        };
+        const c1: usize = switch (args[2]) {
+            .int => |v| if (v >= 0) @intCast(v) else return error.SyntaxError,
+            else => return error.SyntaxError,
+        };
+        const t2_name = switch (args[3]) {
+            .sym => |s| s,
+            .str => |s| s,
+            else => return error.SyntaxError,
+        };
+        const c2: usize = switch (args[4]) {
+            .int => |v| if (v >= 0) @intCast(v) else return error.SyntaxError,
+            else => return error.SyntaxError,
+        };
+        var owned: ?[]u8 = null;
+        defer if (owned) |b| self.allocator.free(b);
+        const bytes = try self.readSnapBytes(path, &owned);
+        var view = try ro_mod.ReadOnlyView.openWithAllocator(self.allocator, bytes, .{ .verify_sha256 = true });
+        defer view.deinit();
+        const f1 = view.findTable(t1_name) orelse return error.UnknownSymbol;
+        const f2 = view.findTable(t2_name) orelse return error.UnknownSymbol;
+        var cur = ro_mod.ReadOnlySemiJoin.init(f1.view, c1, f2.view, c2);
+        const hits = cur.countAll();
+        try out_buf.print(self.allocator, "ok ro-semijoin hits={d}\n", .{hits});
+    }
+
+    noinline fn cmdRoGroupBy(self: *DslSession, args: []const SExpr, out_buf: *std.ArrayList(u8)) DslError!void {
+        const path = switch (args[0]) {
+            .str => |s| s,
+            else => return error.SyntaxError,
+        };
+        const tname = switch (args[1]) {
+            .sym => |s| s,
+            .str => |s| s,
+            else => return error.SyntaxError,
+        };
+        const kcol: usize = switch (args[2]) {
+            .int => |v| if (v >= 0) @intCast(v) else return error.SyntaxError,
+            else => return error.SyntaxError,
+        };
+        const vcol: usize = switch (args[3]) {
+            .int => |v| if (v >= 0) @intCast(v) else return error.SyntaxError,
+            else => return error.SyntaxError,
+        };
+        var owned: ?[]u8 = null;
+        defer if (owned) |b| self.allocator.free(b);
+        const bytes = try self.readSnapBytes(path, &owned);
+        var view = try ro_mod.ReadOnlyView.openWithAllocator(self.allocator, bytes, .{ .verify_sha256 = true });
+        defer view.deinit();
+        const f = view.findTable(tname) orelse return error.UnknownSymbol;
+        var cur = f.view.groupBySorted(kcol, vcol);
+        var groups: u64 = 0;
+        var total_rows: u64 = 0;
+        var total_sum: u64 = 0;
+        while (cur.next()) |g| {
+            groups += 1;
+            total_rows += g.count;
+            total_sum += g.sum_val;
+        }
+        try out_buf.print(self.allocator, "ok ro-groupby groups={d} rows={d} sum={d}\n", .{ groups, total_rows, total_sum });
     }
 
     noinline fn cmdExtractTreewidth(self: *DslSession, args: []const SExpr, out_buf: *std.ArrayList(u8)) DslError!void {

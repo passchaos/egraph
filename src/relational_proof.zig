@@ -279,7 +279,17 @@ pub const RelProofForest = struct {
     }
 
     pub fn recordCongruenceEdge(self: *RelProofForest, a: Value, b: Value) Allocator.Error!void {
-        try self.addEdge(a, b, .congruence);
+        if (a == b) return;
+        if (a < self.origins.items.len and b < self.origins.items.len) {
+            const oa = self.origins.items[a];
+            const ob = self.origins.items[b];
+            if (oa.valid and ob.valid and oa.op == ob.op and oa.payload == ob.payload and oa.child_len == ob.child_len) {
+                return self.addEdge(a, b, .congruence);
+            }
+        }
+        // In cross-boundary HybridEngine projection, an e-class ID may carry an origin from a
+        // different constructor in the same class; never emit a malformed congruence edge!
+        try self.addEdge(a, b, .external);
     }
 
     pub fn recordAcCanonEdge(self: *RelProofForest, a: Value, b: Value, ac_op: u16, identity_val: ?Value) Allocator.Error!void {

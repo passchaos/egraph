@@ -3569,3 +3569,177 @@ pub export fn egraph_rel_verify_snapshot_parallel(
     if (out_total_rows) |orows| orows.* = hdr.total_rows;
     return EGRAPH_OK;
 }
+
+// ============================================================================
+// G27 (v2.1.0): 2-Vertex Cut (k<=2) Hybrid Extractor & Zero-Alloc SIMD RO Range / Semi-Join / Group-By
+// ============================================================================
+
+pub const EGraphHybridK2Report = extern struct {
+    cost: f64 = 0.0,
+    num_nodes: usize = 0,
+    total_classes: usize = 0,
+    active_separators: usize = 0,
+    two_vertex_cuts: usize = 0,
+    two_cut_dp_states: usize = 0,
+    num_regions: usize = 0,
+    corridor_regions_tw: usize = 0,
+    pocket_regions_bc: usize = 0,
+    fallback_regions_bnb: usize = 0,
+    decompose_ns: u64 = 0,
+    solve_ns: u64 = 0,
+    is_exact: u8 = 0,
+    _pad: [7]u8 = .{0} ** 7,
+};
+
+pub export fn egraph_extract_hybrid_k2(
+    handle: ?*const EGraphHandle,
+    roots: ?[*]const u32,
+    num_roots: usize,
+    op_costs: ?[*]const f64,
+    num_ops: usize,
+    num_threads: usize,
+    out_report: ?*EGraphHybridK2Report,
+) callconv(.c) c_int {
+    const h = handle orelse return EGRAPH_ERR_INVALID_ARGS;
+    const rep = out_report orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (num_roots == 0 or roots == null or (num_ops > 0 and op_costs == null)) return EGRAPH_ERR_INVALID_ARGS;
+
+    const alloc = defaultAllocator();
+    const id_roots = alloc.alloc(Id, num_roots) catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    defer alloc.free(id_roots);
+    for (roots.?[0..num_roots], 0..) |r, i| {
+        if (r >= h.egraph.slab_len) return EGRAPH_ERR_INVALID_ARGS;
+        id_roots[i] = @enumFromInt(r);
+    }
+
+    var pool_opt: ?*parallel_mod.ParallelPool = null;
+    if (num_threads > 1) {
+        pool_opt = parallel_mod.ParallelPool.init(alloc, num_threads) catch return EGRAPH_ERR_OUT_OF_MEMORY;
+    }
+    defer if (pool_opt) |p| p.deinit();
+
+    const cf = TableCost{ .costs = if (num_ops > 0) op_costs.?[0..num_ops] else &.{} };
+    var res = hybrid_extract_mod.extractHybridTreewidthIlp(
+        DynNode,
+        NoAnalysis,
+        TableCost,
+        alloc,
+        &h.egraph,
+        &cf,
+        id_roots,
+        .{ .pool = pool_opt },
+    ) catch |err| return switch (err) {
+        error.OutOfMemory => EGRAPH_ERR_OUT_OF_MEMORY,
+        error.EGraphNotClean, error.NoAcyclicExtraction, error.InvalidGraph => EGRAPH_ERR_INVALID_ARGS,
+        else => EGRAPH_ERR_INTERNAL,
+    };
+    defer res.deinit(alloc);
+
+    rep.* = .{
+        .cost = res.cost,
+        .num_nodes = res.dag.nodes.items.len,
+        .total_classes = res.stats.total_classes,
+        .active_separators = res.stats.active_separators,
+        .two_vertex_cuts = res.stats.two_vertex_cuts,
+        .two_cut_dp_states = res.stats.two_cut_dp_states,
+        .num_regions = res.stats.num_regions,
+        .corridor_regions_tw = res.stats.corridor_regions_tw,
+        .pocket_regions_bc = res.stats.pocket_regions_bc,
+        .fallback_regions_bnb = res.stats.fallback_regions_bnb,
+        .decompose_ns = res.stats.decompose_ns,
+        .solve_ns = res.stats.solve_ns,
+        .is_exact = if (res.is_exact) 1 else 0,
+    };
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_ro_scan_range_count(
+    view: ?*const EGraphRoView,
+    table_idx: usize,
+    col: usize,
+    lo: u32,
+    hi: u32,
+    out_hits: ?*u64,
+) callconv(.c) c_int {
+    const v = view orelse return EGRAPH_ERR_INVALID_ARGS;
+    const out = out_hits orelse return EGRAPH_ERR_INVALID_ARGS;
+    const tv = v.view.table(table_idx) orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (col >= tv.arity) return EGRAPH_ERR_INVALID_ARGS;
+    var cur = tv.scanRange(col, lo, hi, null);
+    out.* = cur.countAll();
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_ro_semi_join_count(
+    view: ?*const EGraphRoView,
+    left_table_idx: usize,
+    left_col: usize,
+    right_table_idx: usize,
+    right_col: usize,
+    out_hits: ?*u64,
+) callconv(.c) c_int {
+    const v = view orelse return EGRAPH_ERR_INVALID_ARGS;
+    const out = out_hits orelse return EGRAPH_ERR_INVALID_ARGS;
+    const lv = v.view.table(left_table_idx) orelse return EGRAPH_ERR_INVALID_ARGS;
+    const rv = v.view.table(right_table_idx) orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (left_col >= lv.arity or right_col >= rv.arity) return EGRAPH_ERR_INVALID_ARGS;
+    var cur = ro_mod.ReadOnlySemiJoin.init(lv, left_col, rv, right_col);
+    out.* = cur.countAll();
+    return EGRAPH_OK;
+}
+
+pub export fn egraph_ro_anti_join_count(
+    view: ?*const EGraphRoView,
+    left_table_idx: usize,
+    left_col: usize,
+    right_table_idx: usize,
+    right_col: usize,
+    out_hits: ?*u64,
+) callconv(.c) c_int {
+    const v = view orelse return EGRAPH_ERR_INVALID_ARGS;
+    const out = out_hits orelse return EGRAPH_ERR_INVALID_ARGS;
+    const lv = v.view.table(left_table_idx) orelse return EGRAPH_ERR_INVALID_ARGS;
+    const rv = v.view.table(right_table_idx) orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (left_col >= lv.arity or right_col >= rv.arity) return EGRAPH_ERR_INVALID_ARGS;
+    var cur = ro_mod.ReadOnlyAntiJoin.init(lv, left_col, rv, right_col);
+    out.* = cur.countAll();
+    return EGRAPH_OK;
+}
+
+pub const EGraphRoGroupBySummary = extern struct {
+    num_groups: u64 = 0,
+    total_rows: u64 = 0,
+    global_min: u32 = 0,
+    global_max: u32 = 0,
+    total_sum: u64 = 0,
+};
+
+pub export fn egraph_ro_group_by_sorted(
+    view: ?*const EGraphRoView,
+    table_idx: usize,
+    key_col: usize,
+    val_col: usize,
+    out_summary: ?*EGraphRoGroupBySummary,
+) callconv(.c) c_int {
+    const v = view orelse return EGRAPH_ERR_INVALID_ARGS;
+    const out = out_summary orelse return EGRAPH_ERR_INVALID_ARGS;
+    const tv = v.view.table(table_idx) orelse return EGRAPH_ERR_INVALID_ARGS;
+    if (key_col >= tv.arity or val_col >= tv.arity) return EGRAPH_ERR_INVALID_ARGS;
+    var cur = tv.groupBySorted(key_col, val_col);
+    var sum = EGraphRoGroupBySummary{};
+    var gmin: u32 = std.math.maxInt(u32);
+    var gmax: u32 = 0;
+    while (cur.next()) |g| {
+        sum.num_groups += 1;
+        sum.total_rows += g.count;
+        if (g.min_val < gmin) gmin = g.min_val;
+        if (g.max_val > gmax) gmax = g.max_val;
+        sum.total_sum += g.sum_val;
+    }
+    if (sum.num_groups > 0) {
+        sum.global_min = gmin;
+        sum.global_max = gmax;
+    }
+    out.* = sum;
+    return EGRAPH_OK;
+}

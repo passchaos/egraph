@@ -291,6 +291,553 @@ pub const TableView = struct {
             .sorted = col_is_sorted,
         };
     }
+
+    /// Returns `true` iff at least one alive row satisfies `table[col] == needle` (`0` heap bytes!).
+    pub fn existsEq(self: *const TableView, col: usize, needle: u32, col_is_sorted: bool) bool {
+        var cur = self.scanEq(col, needle, col_is_sorted);
+        return cur.next() != null;
+    }
+
+    /// G27 (`v2.1.0`): Zero-allocation NEON `@Vector(4, u32)` range-scan cursor (`lo <= table[col] <= hi`).
+    /// Uses `O(log N + K)` binary search when `sorted == true` and 4-wide SIMD vectorized range probing otherwise!
+    pub const ColRangeCursor = struct {
+        table: *const TableView,
+        col: usize,
+        lo: u32,
+        hi: u32,
+        pos: u32,
+        sorted: bool,
+
+        pub fn next(self: *ColRangeCursor) ?u32 {
+            const t = self.table;
+            if (self.col >= t.arity or self.lo > self.hi) return null;
+            const n = t.num_rows;
+            const base = t.col_offs[self.col];
+
+            if (self.sorted) {
+                while (self.pos < n) {
+                    const row = self.pos;
+                    const v = readU32(t.bytes, base + @as(usize, row) * 4);
+                    if (v > self.hi) {
+                        self.pos = n;
+                        return null;
+                    }
+                    self.pos = row + 1;
+                    if (v >= self.lo and t.isAlive(row)) return row;
+                }
+                return null;
+            }
+
+            const V = @Vector(4, u32);
+            const lo_v: V = @splat(self.lo);
+            const hi_v: V = @splat(self.hi);
+            var i: usize = self.pos;
+            while (i + 4 <= n) : (i += 4) {
+                const v: V = .{
+                    readU32(t.bytes, base + i * 4),
+                    readU32(t.bytes, base + (i + 1) * 4),
+                    readU32(t.bytes, base + (i + 2) * 4),
+                    readU32(t.bytes, base + (i + 3) * 4),
+                };
+                const hit = (v >= lo_v) & (v <= hi_v);
+                if (@reduce(.Or, hit)) {
+                    inline for (0..4) |lane| {
+                        if (hit[lane]) {
+                            const row: u32 = @intCast(i + lane);
+                            if (t.isAlive(row)) {
+                                self.pos = row + 1;
+                                return row;
+                            }
+                        }
+                    }
+                }
+            }
+            while (i < n) : (i += 1) {
+                const v = readU32(t.bytes, base + i * 4);
+                if (v >= self.lo and v <= self.hi) {
+                    const row: u32 = @intCast(i);
+                    if (t.isAlive(row)) {
+                        self.pos = row + 1;
+                        return row;
+                    }
+                }
+            }
+            self.pos = n;
+            return null;
+        }
+
+        /// Fast SIMD-vectorized total match count without per-row iterator call overhead (`0` heap bytes!).
+        pub fn countAll(self: *ColRangeCursor) u64 {
+            const t = self.table;
+            if (self.col >= t.arity or self.lo > self.hi) return 0;
+            const n = t.num_rows;
+            const base = t.col_offs[self.col];
+            const all_alive = (t.live_rows == n);
+
+            if (self.sorted) {
+                const hi_pos: usize = if (self.hi == std.math.maxInt(u32)) n else t.lowerBoundCol(self.col, self.hi + 1);
+                const start: usize = @min(@as(usize, self.pos), hi_pos);
+                self.pos = n;
+                if (all_alive) return @intCast(hi_pos - start);
+                var cnt: u64 = 0;
+                var r: usize = start;
+                while (r < hi_pos) : (r += 1) {
+                    if (t.isAlive(@intCast(r))) cnt += 1;
+                }
+                return cnt;
+            }
+
+            var cnt: u64 = 0;
+            const V = @Vector(4, u32);
+            const lo_v: V = @splat(self.lo);
+            const hi_v: V = @splat(self.hi);
+            var i: usize = self.pos;
+            if (all_alive) {
+                while (i + 4 <= n) : (i += 4) {
+                    const v: V = .{
+                        readU32(t.bytes, base + i * 4),
+                        readU32(t.bytes, base + (i + 1) * 4),
+                        readU32(t.bytes, base + (i + 2) * 4),
+                        readU32(t.bytes, base + (i + 3) * 4),
+                    };
+                    const hit = (v >= lo_v) & (v <= hi_v);
+                    const bits: u4 = @bitCast(hit);
+                    cnt += @popCount(bits);
+                }
+                while (i < n) : (i += 1) {
+                    const v = readU32(t.bytes, base + i * 4);
+                    if (v >= self.lo and v <= self.hi) cnt += 1;
+                }
+            } else {
+                while (i + 4 <= n) : (i += 4) {
+                    const v: V = .{
+                        readU32(t.bytes, base + i * 4),
+                        readU32(t.bytes, base + (i + 1) * 4),
+                        readU32(t.bytes, base + (i + 2) * 4),
+                        readU32(t.bytes, base + (i + 3) * 4),
+                    };
+                    const hit = (v >= lo_v) & (v <= hi_v);
+                    if (@reduce(.Or, hit)) {
+                        inline for (0..4) |lane| {
+                            if (hit[lane] and t.isAlive(@intCast(i + lane))) cnt += 1;
+                        }
+                    }
+                }
+                while (i < n) : (i += 1) {
+                    const v = readU32(t.bytes, base + i * 4);
+                    if (v >= self.lo and v <= self.hi and t.isAlive(@intCast(i))) cnt += 1;
+                }
+            }
+            self.pos = n;
+            return cnt;
+        }
+    };
+
+    /// Open a zero-allocation range-scan cursor over `lo <= col <= hi` (`is_sorted_hint == null` auto-detects).
+    pub fn scanRange(self: *const TableView, col: usize, lo: u32, hi: u32, is_sorted_hint: ?bool) ColRangeCursor {
+        const sorted = is_sorted_hint orelse self.isColMonotonic(col);
+        const start: u32 = if (sorted and col < self.arity and lo <= hi) self.lowerBoundCol(col, lo) else 0;
+        return .{ .table = self, .col = col, .lo = lo, .hi = hi, .pos = start, .sorted = sorted };
+    }
+
+    /// G27 (`v2.1.0`): Zero-allocation multi-predicate SIMD-accelerated filtered scan cursor!
+    pub const FilterCursor = struct {
+        table: *const TableView,
+        filters: [4]ColFilter = undefined,
+        num_filters: u8 = 0,
+        pos: u32 = 0,
+
+        pub fn next(self: *FilterCursor) ?u32 {
+            const t = self.table;
+            const n = t.num_rows;
+            if (self.num_filters == 0) {
+                while (self.pos < n) {
+                    const r = self.pos;
+                    self.pos += 1;
+                    if (t.isAlive(r)) return r;
+                }
+                return null;
+            }
+            const f0 = self.filters[0];
+            if (f0.col >= t.arity) return null;
+            const base0 = t.col_offs[f0.col];
+            const V = @Vector(4, u32);
+            const lo0: V = @splat(f0.lo);
+            const hi0: V = @splat(f0.hi);
+
+            var i: usize = self.pos;
+            while (i + 4 <= n) : (i += 4) {
+                const v0: V = .{
+                    readU32(t.bytes, base0 + i * 4),
+                    readU32(t.bytes, base0 + (i + 1) * 4),
+                    readU32(t.bytes, base0 + (i + 2) * 4),
+                    readU32(t.bytes, base0 + (i + 3) * 4),
+                };
+                const m0 = evalFilterSimd(f0.op, v0, lo0, hi0);
+                if (@reduce(.Or, m0)) {
+                    inline for (0..4) |lane| {
+                        if (m0[lane]) {
+                            const row: u32 = @intCast(i + lane);
+                            if (t.isAlive(row) and self.matchRest(row)) {
+                                self.pos = row + 1;
+                                return row;
+                            }
+                        }
+                    }
+                }
+            }
+            while (i < n) : (i += 1) {
+                const row: u32 = @intCast(i);
+                const val0 = readU32(t.bytes, base0 + i * 4);
+                if (f0.evalScalar(val0) and t.isAlive(row) and self.matchRest(row)) {
+                    self.pos = row + 1;
+                    return row;
+                }
+            }
+            self.pos = n;
+            return null;
+        }
+
+        fn matchRest(self: *const FilterCursor, row: u32) bool {
+            const t = self.table;
+            var fi: usize = 1;
+            while (fi < self.num_filters) : (fi += 1) {
+                const flt = self.filters[fi];
+                if (flt.col >= t.arity) return false;
+                const val = readU32(t.bytes, t.col_offs[flt.col] + @as(usize, row) * 4);
+                if (!flt.evalScalar(val)) return false;
+            }
+            return true;
+        }
+
+        pub fn countAll(self: *FilterCursor) u64 {
+            var cnt: u64 = 0;
+            while (self.next() != null) cnt += 1;
+            return cnt;
+        }
+    };
+
+    /// Open a zero-allocation multi-predicate SIMD filtered scan cursor (up to 4 column predicates).
+    pub fn scanFilter(self: *const TableView, filters: []const ColFilter) FilterCursor {
+        var cur = FilterCursor{ .table = self };
+        const nf = @min(filters.len, 4);
+        cur.num_filters = @intCast(nf);
+        for (0..nf) |i| cur.filters[i] = filters[i];
+        return cur;
+    }
+
+    /// Open a zero-allocation hash-free sorted-key streaming Group-By cursor (`min`, `max`, `sum`, `count`).
+    pub fn groupBySorted(self: *const TableView, key_col: usize, val_col: usize) ReadOnlyGroupByCursor {
+        return ReadOnlyGroupByCursor.init(self, key_col, val_col);
+    }
+
+    /// `O(log N + K)` zero-allocation single-key aggregate (`count`, `min`, `max`, `sum`) on a
+    /// sorted `key_col` directly over `EGRPH03` bytes!
+    pub fn groupByKeyAgg(self: *const TableView, key_col: usize, val_col: usize, target_key: u32) ?GroupAgg {
+        if (key_col >= self.arity or val_col >= self.arity) return null;
+        const n = self.num_rows;
+        const kbase = self.col_offs[key_col];
+        const vbase = self.col_offs[val_col];
+        var r: usize = self.lowerBoundCol(key_col, target_key);
+        var count: u64 = 0;
+        var min_v: u32 = std.math.maxInt(u32);
+        var max_v: u32 = 0;
+        var sum_v: u64 = 0;
+        while (r < n) : (r += 1) {
+            const k = readU32(self.bytes, kbase + r * 4);
+            if (k != target_key) break;
+            if (!self.isAlive(@intCast(r))) continue;
+            const v = readU32(self.bytes, vbase + r * 4);
+            count += 1;
+            if (v < min_v) min_v = v;
+            if (v > max_v) max_v = v;
+            sum_v += v;
+        }
+        if (count == 0) return null;
+        return .{ .key = target_key, .count = count, .min_val = min_v, .max_val = max_v, .sum_val = sum_v };
+    }
+};
+
+/// G27 (`v2.1.0`): Column filter predicate for zero-allocation NEON SIMD `TableView.scanFilter`.
+pub const ColFilter = struct {
+    pub const Op = enum(u8) { eq, neq, lt, le, gt, ge, between };
+    col: usize,
+    op: Op,
+    lo: u32,
+    hi: u32 = 0,
+
+    pub fn eq(col: usize, val: u32) ColFilter {
+        return .{ .col = col, .op = .eq, .lo = val, .hi = val };
+    }
+    pub fn between(col: usize, lo: u32, hi: u32) ColFilter {
+        return .{ .col = col, .op = .between, .lo = lo, .hi = hi };
+    }
+    pub fn ge(col: usize, val: u32) ColFilter {
+        return .{ .col = col, .op = .ge, .lo = val };
+    }
+    pub fn le(col: usize, val: u32) ColFilter {
+        return .{ .col = col, .op = .le, .lo = val };
+    }
+    pub fn gt(col: usize, val: u32) ColFilter {
+        return .{ .col = col, .op = .gt, .lo = val };
+    }
+    pub fn lt(col: usize, val: u32) ColFilter {
+        return .{ .col = col, .op = .lt, .lo = val };
+    }
+
+    pub inline fn evalScalar(self: ColFilter, v: u32) bool {
+        return switch (self.op) {
+            .eq => v == self.lo,
+            .neq => v != self.lo,
+            .lt => v < self.lo,
+            .le => v <= self.lo,
+            .gt => v > self.lo,
+            .ge => v >= self.lo,
+            .between => v >= self.lo and v <= self.hi,
+        };
+    }
+};
+
+inline fn evalFilterSimd(op: ColFilter.Op, v: @Vector(4, u32), lo: @Vector(4, u32), hi: @Vector(4, u32)) @Vector(4, bool) {
+    return switch (op) {
+        .eq => v == lo,
+        .neq => v != lo,
+        .lt => v < lo,
+        .le => v <= lo,
+        .gt => v > lo,
+        .ge => v >= lo,
+        .between => (v >= lo) & (v <= hi),
+    };
+}
+
+/// G27 (`v2.1.0`): Streaming Group-By aggregate result emitted by `ReadOnlyGroupByCursor`.
+pub const GroupAgg = struct {
+    key: u32,
+    count: u64,
+    min_val: u32,
+    max_val: u32,
+    sum_val: u64,
+};
+
+/// G27 (`v2.1.0`): Zero-allocation, hash-free sorted-key streaming Group-By cursor (`min`, `max`, `sum`, `count`).
+/// Streams `GroupAgg` entries in a single sequential cache-friendly pass directly over immutable `EGRPH03`
+/// columnar slices (`0` hash maps, `0` heap bytes!).
+pub const ReadOnlyGroupByCursor = struct {
+    table: *const TableView,
+    key_col: usize,
+    val_col: usize,
+    pos: u32 = 0,
+
+    pub fn init(table: *const TableView, key_col: usize, val_col: usize) ReadOnlyGroupByCursor {
+        return .{ .table = table, .key_col = key_col, .val_col = val_col, .pos = 0 };
+    }
+
+    pub fn next(self: *ReadOnlyGroupByCursor) ?GroupAgg {
+        const t = self.table;
+        if (self.key_col >= t.arity or self.val_col >= t.arity) return null;
+        const n = t.num_rows;
+        const kbase = t.col_offs[self.key_col];
+        const vbase = t.col_offs[self.val_col];
+        const all_alive = (t.live_rows == n);
+
+        while (self.pos < n and !all_alive and !t.isAlive(self.pos)) : (self.pos += 1) {}
+        if (self.pos >= n) return null;
+
+        const first_r = self.pos;
+        const key = readU32(t.bytes, kbase + @as(usize, first_r) * 4);
+        const v0 = readU32(t.bytes, vbase + @as(usize, first_r) * 4);
+        var count: u64 = 1;
+        var min_v: u32 = v0;
+        var max_v: u32 = v0;
+        var sum_v: u64 = v0;
+        var r: usize = first_r + 1;
+
+        if (all_alive) {
+            while (r < n) : (r += 1) {
+                const k = readU32(t.bytes, kbase + r * 4);
+                if (k != key) break;
+                const v = readU32(t.bytes, vbase + r * 4);
+                count += 1;
+                if (v < min_v) min_v = v;
+                if (v > max_v) max_v = v;
+                sum_v += v;
+            }
+        } else {
+            while (r < n) : (r += 1) {
+                if (!t.isAlive(@intCast(r))) continue;
+                const k = readU32(t.bytes, kbase + r * 4);
+                if (k != key) break;
+                const v = readU32(t.bytes, vbase + r * 4);
+                count += 1;
+                if (v < min_v) min_v = v;
+                if (v > max_v) max_v = v;
+                sum_v += v;
+            }
+        }
+        self.pos = @intCast(r);
+        return .{ .key = key, .count = count, .min_val = min_v, .max_val = max_v, .sum_val = sum_v };
+    }
+};
+
+/// G27 (`v2.1.0`): Zero-allocation streaming Semi-Join cursor (`left ⋉ right` on `left[lc] == right[rc]`).
+/// Emits each alive row `r` of `left` at most once iff at least one alive matching row exists in `right`!
+/// Uses an `O(|L| + |R|)` two-pointer merge fast path when both columns are monotonic, `O(log |R|)`
+/// binary search when `right` is monotonic, and NEON `@Vector(4, u32)` probing otherwise (`0` heap bytes!).
+pub const ReadOnlySemiJoin = struct {
+    left: *const TableView,
+    left_col: usize,
+    right: *const TableView,
+    right_col: usize,
+    left_sorted: bool,
+    right_sorted: bool,
+    left_pos: u32 = 0,
+    right_pos: u32 = 0,
+
+    pub fn init(left: *const TableView, left_col: usize, right: *const TableView, right_col: usize) ReadOnlySemiJoin {
+        return .{
+            .left = left,
+            .left_col = left_col,
+            .right = right,
+            .right_col = right_col,
+            .left_sorted = left.isColMonotonic(left_col),
+            .right_sorted = right.isColMonotonic(right_col),
+        };
+    }
+
+    pub fn initWithSortHints(
+        left: *const TableView,
+        left_col: usize,
+        right: *const TableView,
+        right_col: usize,
+        left_sorted: bool,
+        right_sorted: bool,
+    ) ReadOnlySemiJoin {
+        return .{
+            .left = left,
+            .left_col = left_col,
+            .right = right,
+            .right_col = right_col,
+            .left_sorted = left_sorted,
+            .right_sorted = right_sorted,
+        };
+    }
+
+    pub fn next(self: *ReadOnlySemiJoin) ?u32 {
+        const l = self.left;
+        const r = self.right;
+        if (self.left_col >= l.arity or self.right_col >= r.arity) return null;
+        const lbase = l.col_offs[self.left_col];
+        const rbase = r.col_offs[self.right_col];
+
+        if (self.left_sorted and self.right_sorted) {
+            const rn = r.num_rows;
+            while (self.left_pos < l.num_rows) {
+                const lr = self.left_pos;
+                self.left_pos += 1;
+                if (!l.isAlive(lr)) continue;
+                const lk = readU32(l.bytes, lbase + @as(usize, lr) * 4);
+                while (self.right_pos < rn) {
+                    const rk = readU32(r.bytes, rbase + @as(usize, self.right_pos) * 4);
+                    if (rk < lk or !r.isAlive(self.right_pos)) {
+                        self.right_pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if (self.right_pos >= rn) {
+                    self.left_pos = l.num_rows;
+                    return null;
+                }
+                const rk = readU32(r.bytes, rbase + @as(usize, self.right_pos) * 4);
+                if (rk == lk) return lr;
+            }
+            return null;
+        }
+
+        while (self.left_pos < l.num_rows) {
+            const lr = self.left_pos;
+            self.left_pos += 1;
+            if (!l.isAlive(lr)) continue;
+            const lk = readU32(l.bytes, lbase + @as(usize, lr) * 4);
+            if (r.existsEq(self.right_col, lk, self.right_sorted)) return lr;
+        }
+        return null;
+    }
+
+    pub fn countAll(self: *ReadOnlySemiJoin) u64 {
+        var c: u64 = 0;
+        while (self.next() != null) c += 1;
+        return c;
+    }
+};
+
+/// G27 (`v2.1.0`): Zero-allocation streaming Anti-Join cursor (`left ▷ right`: rows of `left`
+/// with NO alive matching row in `right`, `0` heap bytes!).
+pub const ReadOnlyAntiJoin = struct {
+    left: *const TableView,
+    left_col: usize,
+    right: *const TableView,
+    right_col: usize,
+    left_sorted: bool,
+    right_sorted: bool,
+    left_pos: u32 = 0,
+    right_pos: u32 = 0,
+
+    pub fn init(left: *const TableView, left_col: usize, right: *const TableView, right_col: usize) ReadOnlyAntiJoin {
+        return .{
+            .left = left,
+            .left_col = left_col,
+            .right = right,
+            .right_col = right_col,
+            .left_sorted = left.isColMonotonic(left_col),
+            .right_sorted = right.isColMonotonic(right_col),
+        };
+    }
+
+    pub fn next(self: *ReadOnlyAntiJoin) ?u32 {
+        const l = self.left;
+        const r = self.right;
+        if (self.left_col >= l.arity or self.right_col >= r.arity) return null;
+        const lbase = l.col_offs[self.left_col];
+        const rbase = r.col_offs[self.right_col];
+
+        if (self.left_sorted and self.right_sorted) {
+            const rn = r.num_rows;
+            while (self.left_pos < l.num_rows) {
+                const lr = self.left_pos;
+                self.left_pos += 1;
+                if (!l.isAlive(lr)) continue;
+                const lk = readU32(l.bytes, lbase + @as(usize, lr) * 4);
+                while (self.right_pos < rn) {
+                    const rk = readU32(r.bytes, rbase + @as(usize, self.right_pos) * 4);
+                    if (rk < lk or !r.isAlive(self.right_pos)) {
+                        self.right_pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if (self.right_pos >= rn) return lr;
+                const rk = readU32(r.bytes, rbase + @as(usize, self.right_pos) * 4);
+                if (rk != lk) return lr;
+            }
+            return null;
+        }
+
+        while (self.left_pos < l.num_rows) {
+            const lr = self.left_pos;
+            self.left_pos += 1;
+            if (!l.isAlive(lr)) continue;
+            const lk = readU32(l.bytes, lbase + @as(usize, lr) * 4);
+            if (!r.existsEq(self.right_col, lk, self.right_sorted)) return lr;
+        }
+        return null;
+    }
+
+    pub fn countAll(self: *ReadOnlyAntiJoin) u64 {
+        var c: u64 = 0;
+        while (self.next() != null) c += 1;
+        return c;
+    }
 };
 
 /// Zero-copy slice-backed view over an `EGRPH01` E-Graph payload (standalone or embedded inside `EGRPH03`).
@@ -1158,5 +1705,120 @@ pub const ReadOnlyDeltaOverlay = struct {
             }
         }
         return hits;
+    }
+
+    /// G27 (`v2.1.0`): Zero-allocation live range count (`lo <= table[col] <= hi`) across
+    /// BOTH `EGRPH03` base rows (respecting `EGRPH04` deletions & semilattice cell updates)
+    /// AND newly appended `EGRPH04` delta rows (`0` heap bytes!).
+    pub fn scanRangeCount(self: *const ReadOnlyDeltaOverlay, ti: usize, col: usize, lo: u32, hi: u32) u64 {
+        const tv = self.base.table(ti) orelse return 0;
+        if (col >= tv.arity or lo > hi) return 0;
+        var cnt: u64 = 0;
+
+        if (ti < self.indexed_tables and self.table_deltas[ti].deleted_count == 0 and self.table_deltas[ti].val_upd_count == 0) {
+            var cur = tv.scanRange(col, lo, hi, null);
+            cnt += cur.countAll();
+        } else {
+            var r: u32 = 0;
+            while (r < tv.num_rows) : (r += 1) {
+                const v = self.getEffectiveBaseCell(ti, col, r) orelse continue;
+                if (v >= lo and v <= hi) cnt += 1;
+            }
+        }
+
+        if (ti < self.indexed_tables) {
+            const td = &self.table_deltas[ti];
+            var ar: u32 = 0;
+            while (ar < td.added_count) : (ar += 1) {
+                const v = td.getAddedCell(self.delta_bytes, ar, col) orelse continue;
+                if (v >= lo and v <= hi) cnt += 1;
+            }
+        }
+        return cnt;
+    }
+
+    /// G27 (`v2.1.0`): Zero-allocation live single-key aggregate (`count`, `min`, `max`, `sum`)
+    /// across BOTH `EGRPH03` base rows and `EGRPH04` delta updates/deletions/insertions (`0` heap bytes!).
+    pub fn groupByKeyAgg(self: *const ReadOnlyDeltaOverlay, ti: usize, key_col: usize, val_col: usize, target_key: u32) ?GroupAgg {
+        const tv = self.base.table(ti) orelse return null;
+        if (key_col >= tv.arity or val_col >= tv.arity) return null;
+        var count: u64 = 0;
+        var min_v: u32 = std.math.maxInt(u32);
+        var max_v: u32 = 0;
+        var sum_v: u64 = 0;
+
+        var r: u32 = 0;
+        while (r < tv.num_rows) : (r += 1) {
+            const k = self.getEffectiveBaseCell(ti, key_col, r) orelse continue;
+            if (k != target_key) continue;
+            const v = self.getEffectiveBaseCell(ti, val_col, r) orelse continue;
+            count += 1;
+            if (v < min_v) min_v = v;
+            if (v > max_v) max_v = v;
+            sum_v += v;
+        }
+        if (ti < self.indexed_tables) {
+            const td = &self.table_deltas[ti];
+            var ar: u32 = 0;
+            while (ar < td.added_count) : (ar += 1) {
+                const k = td.getAddedCell(self.delta_bytes, ar, key_col) orelse continue;
+                if (k != target_key) continue;
+                const v = td.getAddedCell(self.delta_bytes, ar, val_col) orelse continue;
+                count += 1;
+                if (v < min_v) min_v = v;
+                if (v > max_v) max_v = v;
+                sum_v += v;
+            }
+        }
+        if (count == 0) return null;
+        return .{ .key = target_key, .count = count, .min_val = min_v, .max_val = max_v, .sum_val = sum_v };
+    }
+
+    fn existsLiveValue(self: *const ReadOnlyDeltaOverlay, ti: usize, col: usize, needle: u32) bool {
+        const tv = self.base.table(ti) orelse return false;
+        if (col >= tv.arity) return false;
+        if (ti < self.indexed_tables and self.table_deltas[ti].deleted_count == 0 and self.table_deltas[ti].val_upd_count == 0) {
+            if (tv.existsEq(col, needle, tv.isColMonotonic(col))) return true;
+        } else {
+            var r: u32 = 0;
+            while (r < tv.num_rows) : (r += 1) {
+                if (self.getEffectiveBaseCell(ti, col, r)) |v| {
+                    if (v == needle) return true;
+                }
+            }
+        }
+        if (ti < self.indexed_tables) {
+            const td = &self.table_deltas[ti];
+            var ar: u32 = 0;
+            while (ar < td.added_count) : (ar += 1) {
+                if (td.getAddedCell(self.delta_bytes, ar, col)) |v| {
+                    if (v == needle) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /// G27 (`v2.1.0`): Zero-allocation live Semi-Join count (`t_left[c_left] ∈ t_right[c_right]`)
+    /// directly over `EGRPH03` + `EGRPH04` delta overlay (`0` heap bytes!).
+    pub fn semiJoinCount(self: *const ReadOnlyDeltaOverlay, tl: usize, cl: usize, tr: usize, cr: usize) u64 {
+        const tv_l = self.base.table(tl) orelse return 0;
+        const tv_r = self.base.table(tr) orelse return 0;
+        if (cl >= tv_l.arity or cr >= tv_r.arity) return 0;
+        var cnt: u64 = 0;
+        var r: u32 = 0;
+        while (r < tv_l.num_rows) : (r += 1) {
+            const k = self.getEffectiveBaseCell(tl, cl, r) orelse continue;
+            if (self.existsLiveValue(tr, cr, k)) cnt += 1;
+        }
+        if (tl < self.indexed_tables) {
+            const td = &self.table_deltas[tl];
+            var ar: u32 = 0;
+            while (ar < td.added_count) : (ar += 1) {
+                const k = td.getAddedCell(self.delta_bytes, ar, cl) orelse continue;
+                if (self.existsLiveValue(tr, cr, k)) cnt += 1;
+            }
+        }
+        return cnt;
     }
 };
