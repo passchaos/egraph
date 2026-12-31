@@ -61,6 +61,8 @@ pub const HwScheduleMetrics = struct {
     peak_bytes: u64,
     peak_regs: u32,
     peak_live_values: u32,
+    /// G36 distinct cross-lane edges; zero for the default G35 model.
+    sync_events: u32 = 0,
 };
 
 pub const HwParetoConfig = struct {
@@ -3327,7 +3329,8 @@ pub fn paretoBetterMetrics(a: HwScheduleMetrics, b: HwScheduleMetrics) bool {
     if (a.cost != b.cost) return a.cost < b.cost;
     if (a.peak_bytes != b.peak_bytes) return a.peak_bytes < b.peak_bytes;
     if (a.peak_regs != b.peak_regs) return a.peak_regs < b.peak_regs;
-    return a.peak_live_values < b.peak_live_values;
+    if (a.peak_live_values != b.peak_live_values) return a.peak_live_values < b.peak_live_values;
+    return a.sync_events < b.sync_events;
 }
 
 pub fn paretoPrimaryEqual(objectives: ParetoObjectives, a: HwScheduleMetrics, b: HwScheduleMetrics) bool {
@@ -3436,6 +3439,8 @@ fn solveFixedDagParetoScheduleImpl(
     multi_config: ?MultiLaneParetoConfig,
 ) HwDagRefineError!ParetoScheduleResult {
     const max_lanes: u8 = if (multi_config != null) 8 else 2;
+    const transfers = if (multi_config) |mc| mc.transfers else MultiLaneSpec{};
+    try transfers.validate();
     if (config.num_streams == 0 or config.num_streams > max_lanes) return error.InvalidStreams;
     const n = dag.nodes.items.len;
     if (n == 0 or dag.roots.items.len == 0) return error.InvalidGraph;
@@ -3490,6 +3495,9 @@ fn solveFixedDagParetoScheduleImpl(
         var sum = multi_lane.ExactPositiveSum{};
         for (models) |m| try sum.add(m.duration);
         total_cost = try sum.finish();
+        if (transfers.active()) for (lm) |m| for (0..config.num_streams) |x| for (0..config.num_streams) |y| {
+            _ = try transfers.transferLatency(@intCast(x), @intCast(y), m.out_bytes);
+        };
         if (multi_config.?.enable_lane_symmetry) {
             if (multi_config.?.homogeneous_lane_groups) |groups| {
                 for (0..config.num_streams) |x| for (0..config.num_streams) |y| {
@@ -3498,7 +3506,7 @@ fn solveFixedDagParetoScheduleImpl(
                     for (lm) |m| {
                         const ax = m.lane_mask & (@as(u8, 1) << @as(u3, @intCast(x))) != 0;
                         const ay = m.lane_mask & (@as(u8, 1) << @as(u3, @intCast(y))) != 0;
-                        if (ax != ay or (ax and m.onLane(@intCast(x)) != m.onLane(@intCast(y)))) {
+                        if (ax != ay or (ax and m.onLane(@intCast(x)) != m.onLane(@intCast(y))) or !transfers.equivalent(@intCast(x), @intCast(y), config.num_streams, m.out_bytes)) {
                             same = false;
                             break;
                         }
@@ -3591,6 +3599,36 @@ fn solveFixedDagParetoScheduleImpl(
         for (parents[u].items) |p| after = @max(after, min_tail[p]);
         min_tail_after[u] = after;
         min_tail[u] = paretoF64AddDown(models[u].duration, after);
+    }
+
+    // Lane-conditioned suffixes include the minimum permissible edge delay.
+    // Keep the default path byte-for-byte numerically compatible with G35.
+    const lane_tail = if (transfers.active()) try a.alloc([8]f64, n) else null;
+    if (lane_tail) |lt| {
+        @memset(lt, @splat(0.0));
+        ti = n;
+        while (ti > 0) : (ti -= 1) {
+            const u = topo[ti - 1];
+            min_tail[u] = std.math.inf(f64);
+            min_tail_after[u] = std.math.inf(f64);
+            for (0..config.num_streams) |l| {
+                var after: f64 = 0;
+                for (parents[u].items) |v| {
+                    var best = std.math.inf(f64);
+                    for (0..config.num_streams) |k| if (models[v].stream_mask & (@as(u8, 1) << @as(u3, @intCast(k))) != 0) {
+                        const delay = try transfers.transferLatency(@intCast(l), @intCast(k), models[u].out_bytes);
+                        const suffix = paretoF64AddDown(lane_models.?[v].onLane(@intCast(k)), lt[v][k]);
+                        best = @min(best, paretoF64AddDown(delay, suffix));
+                    };
+                    after = @max(after, best);
+                }
+                lt[u][l] = after;
+                if (models[u].stream_mask & (@as(u8, 1) << @as(u3, @intCast(l))) != 0) {
+                    min_tail[u] = @min(min_tail[u], paretoF64AddDown(lane_models.?[u].onLane(@intCast(l)), after));
+                    min_tail_after[u] = @min(min_tail_after[u], after);
+                }
+            }
+        }
     }
 
     var root_lb_mk: f64 = 0.0;
@@ -3715,6 +3753,8 @@ fn solveFixedDagParetoScheduleImpl(
         parents: []const std.ArrayList(u32),
         min_tail: []const f64,
         min_tail_after: []const f64,
+        lane_tail: ?[]const [8]f64,
+        transfers: MultiLaneSpec,
         excl_stream: []const u8,
         final_root_bytes: u128,
         final_root_regs: u64,
@@ -3768,6 +3808,47 @@ fn solveFixedDagParetoScheduleImpl(
         pruned_budget: usize = 0,
         pruned_symmetry: usize = 0,
 
+        fn arrival(self: *@This(), u: u32, lane: u8) ?f64 {
+            if (!self.transfers.active()) return 0;
+            var time: f64 = 0;
+            for (self.deps[u]) |v| {
+                const delay = self.transfers.transferLatency(self.streams[v], lane, self.models[v].out_bytes) catch {
+                    self.precision_fallback = true;
+                    return null;
+                };
+                if (!paretoIsDurationRepresentable(self.finishes[v], delay)) {
+                    self.precision_fallback = true;
+                    return null;
+                }
+                time = @max(time, self.finishes[v] + delay);
+            }
+            return time;
+        }
+        fn syncForLane(self: *const @This(), u: u32, lane: u8) u64 {
+            if (!self.transfers.active()) return 0;
+            var count: u64 = 0;
+            for (self.deps[u]) |v| if (self.streams[v] != lane) {
+                count += 1;
+            };
+            return count;
+        }
+        fn currentSync(self: *const @This()) u64 {
+            var count: u64 = 0;
+            for (self.status, 0..) |st, u| if (st != 0) {
+                count += self.syncForLane(@intCast(u), self.streams[u]);
+            };
+            return count;
+        }
+        fn nextEvent(self: *@This(), now: f64) f64 {
+            var next = std.math.inf(f64);
+            for (self.running_list[0..self.running_len]) |u| next = @min(next, self.finishes[u]);
+            if (self.transfers.active()) for (self.ready_list.items) |u| for (0..self.config.num_streams) |l| {
+                if (self.models[u].stream_mask & (@as(u8, 1) << @as(u3, @intCast(l))) == 0) continue;
+                const time = self.arrival(u, @intCast(l)) orelse continue;
+                if (time > now) next = @min(next, time);
+            };
+            return next;
+        }
         fn durationOnLane(self: *const @This(), u: u32, lane: u8) f64 {
             return if (self.lane_models) |m| m[u].onLane(lane) else self.models[u].duration;
         }
@@ -3826,7 +3907,7 @@ fn solveFixedDagParetoScheduleImpl(
             var stream_avail: [8]f64 = @splat(now);
             for (0..self.running_len) |i| {
                 const u = self.running_list[i];
-                lb = @max(lb, paretoF64AddDown(self.finishes[u], self.min_tail_after[u]));
+                lb = @max(lb, paretoF64AddDown(self.finishes[u], if (self.lane_tail) |lt| lt[u][self.streams[u]] else self.min_tail_after[u]));
                 stream_avail[self.streams[u]] = @max(stream_avail[self.streams[u]], self.finishes[u]);
             }
             for (0..self.config.num_streams) |s| {
@@ -3940,6 +4021,25 @@ fn solveFixedDagParetoScheduleImpl(
                     try self.key_scratch.append(self.a, (@as(u64, @intCast(u)) << 32) | self.streams[u]);
                 };
             }
+            if (self.transfers.active()) {
+                try self.key_scratch.append(self.a, 0x7a36_0000_0000_0000);
+                // Advancing to a transfer arrival may complete no operation.
+                // Do not let the earlier state's label prune its own wait edge.
+                try self.key_scratch.append(self.a, @bitCast(now));
+                // A completed producer's finish, as well as lane, can delay an
+                // unscheduled consumer. Exact bits avoid rounded-arrival collisions.
+                for (self.status, 0..) |st, u| if (st == 2) {
+                    var pending = false;
+                    for (self.parents[u].items) |v| if (self.status[v] == 0) {
+                        pending = true;
+                        break;
+                    };
+                    if (pending) {
+                        try self.key_scratch.append(self.a, (@as(u64, @intCast(u)) << 32) | self.streams[u]);
+                        try self.key_scratch.append(self.a, @bitCast(self.finishes[u]));
+                    }
+                };
+            }
             return self.key_scratch.items;
         }
 
@@ -3990,13 +4090,16 @@ fn solveFixedDagParetoScheduleImpl(
         ) HwDagRefineError!void {
             var approx_metrics = approx_metrics_in;
             if (self.lane_models) |models_| {
-                approx_metrics.cost = exactLaneModelCost(models_, streams) catch |err| switch (err) {
+                const exact = exactLaneDagCost(L, self.dag, models_, streams, self.transfers) catch |err| switch (err) {
                     error.InvalidCost => {
                         self.precision_fallback = true;
                         return;
                     },
                     else => return err,
                 };
+                approx_metrics.cost = exact.cost;
+                approx_metrics.sync_events = exact.sync_events;
+                if (self.transfers.max_sync_events) |cap| if (exact.sync_events > cap) return;
             }
             // Fast-path skip if already dominated by an existing verified frontier point.
             for (self.frontier.items) |*ex| {
@@ -4012,7 +4115,7 @@ fn solveFixedDagParetoScheduleImpl(
                 return;
             }
 
-            const ver: HwDagVerifiedMetrics = if (preverified) |pv| pv else ((if (self.multi_config != null) verifyMultiLaneDagScheduleStrictOrdered(L, CF, self.allocator, self.cf, self.dag, starts, finishes, streams, order, self.config.num_streams) else verifyDagScheduleStrictOrdered(
+            const ver: HwDagVerifiedMetrics = if (preverified) |pv| pv else ((if (self.multi_config != null) verifyMultiLaneDagScheduleStrictOrdered(L, CF, self.allocator, self.cf, self.dag, starts, finishes, streams, order, self.multi_config.?) else verifyDagScheduleStrictOrdered(
                 L,
                 CF,
                 self.allocator,
@@ -4306,6 +4409,12 @@ fn solveFixedDagParetoScheduleImpl(
                             self.pruned_symmetry += 1;
                             continue;
                         }
+                        const arrive = self.arrival(u, s) orelse continue;
+                        if (arrive > now) continue;
+                        if (self.transfers.max_sync_events) |cap| if (self.currentSync() + self.syncForLane(u, s) > cap) {
+                            self.pruned_budget += 1;
+                            continue;
+                        };
                         const duration = self.durationOnLane(u, s);
                         if (!paretoIsDurationRepresentable(now, duration)) {
                             self.precision_fallback = true;
@@ -4370,12 +4479,8 @@ fn solveFixedDagParetoScheduleImpl(
             }
 
             // Branch B: advance simulation clock to earliest running finish (deliberate idling supported!).
-            if (self.running_len > 0) {
-                var next_t = std.math.inf(f64);
-                for (0..self.running_len) |i| {
-                    const f_t = self.finishes[self.running_list[i]];
-                    if (f_t < next_t) next_t = f_t;
-                }
+            const next_t = self.nextEvent(now);
+            if (std.math.isFinite(next_t) and next_t > now) {
                 var fin_nodes: [8]u32 = undefined;
                 var fin_len: usize = 0;
                 for (0..self.running_len) |i| {
@@ -4400,6 +4505,8 @@ fn solveFixedDagParetoScheduleImpl(
         const WarmMode = enum { critical_path, mem_relief, reg_relief };
 
         fn runWarmStartPass(self: *@This(), mode: WarmMode) HwDagRefineError!void {
+            // Old greedy seeds do not model transfer events; exact DFS does.
+            if (self.transfers.active()) return;
             const g_status = try self.a.alloc(u8, self.n);
             @memset(g_status, 0);
             const g_rem_deps = try self.a.alloc(u32, self.n);
@@ -4606,6 +4713,8 @@ fn solveFixedDagParetoScheduleImpl(
         .parents = parents,
         .min_tail = min_tail,
         .min_tail_after = min_tail_after,
+        .lane_tail = lane_tail,
+        .transfers = transfers,
         .excl_stream = excl_stream,
         .final_root_bytes = final_root_bytes,
         .final_root_regs = final_root_regs,
@@ -4780,12 +4889,15 @@ pub fn refineDagHardwareParetoScheduleWithBaseOrder(
 // G35: Exact 1..8-lane heterogeneous Pareto scheduling and proof-carrying replay.
 // ============================================================================
 pub const MultiLaneNodeHwModel = multi_lane.MultiLaneNodeHwModel;
+pub const MultiLaneSpec = multi_lane.MultiLaneSpec;
 pub const exactMultiLaneCost = multi_lane.exactPositiveCost;
 pub const MultiLaneParetoPoint = ParetoSchedulePoint;
 pub const MultiLaneParetoResult = ParetoScheduleResult;
 
 pub const MultiLaneParetoConfig = struct {
     num_lanes: u8 = 2,
+    /// Independent edge barriers; zero/null preserves G35 exactly.
+    transfers: MultiLaneSpec = .{},
     memory_budget: u64 = std.math.maxInt(u64),
     register_budget: u32 = std.math.maxInt(u32),
     max_live_values: u32 = std.math.maxInt(u32),
@@ -4846,6 +4958,28 @@ fn exactLaneModelCost(models: []const MultiLaneNodeHwModel, lanes: []const u8) H
     return sum.finish();
 }
 
+fn exactLaneDagCost(comptime L: type, dag: *const lang.DagExpr(L), models: []const MultiLaneNodeHwModel, lanes: []const u8, spec: MultiLaneSpec) HwDagRefineError!struct { cost: f64, sync_events: u32 } {
+    if (!spec.active()) return .{ .cost = try exactLaneModelCost(models, lanes), .sync_events = 0 };
+    var sum = multi_lane.ExactPositiveSum{};
+    var events: u64 = 0;
+    for (models, 0..) |m, u| {
+        try sum.add(m.onLane(lanes[u]));
+        const kids = dag.nodes.items[u].children();
+        for (kids, 0..) |c, i| {
+            if (std.mem.indexOfScalar(Id, kids[0..i], c) != null) continue;
+            const v = c.index();
+            if (lanes[v] != lanes[u]) events += 1;
+            try sum.add(try spec.transferLatency(lanes[v], lanes[u], models[v].out_bytes));
+        }
+    }
+    return .{ .cost = try sum.finish(), .sync_events = std.math.cast(u32, events) orelse return error.InvalidGraph };
+}
+
+fn verificationConfig(request: anytype) MultiLaneParetoConfig {
+    if (@TypeOf(request) == MultiLaneParetoConfig) return request;
+    return .{ .num_lanes = @intCast(request) };
+}
+
 /// Zero-trust 1..8-lane verifier. Reuses G34's topological, three-phase resource
 /// and root-digest replay, with strictly selected lane-local durations and one
 /// exact, permutation-independent total-cost rounding. No supplied metric is trusted.
@@ -4859,8 +4993,13 @@ pub fn verifyMultiLaneDagScheduleStrictOrdered(
     finishes: []const f64,
     lanes: []const u8,
     order: []const u32,
-    num_lanes: u8,
+    request: anytype,
 ) HwDagRefineError!HwDagVerifiedMetrics {
+    const config = verificationConfig(request);
+    const num_lanes = config.num_lanes;
+    try config.transfers.validate();
+    if (std.math.isNan(config.makespan_budget) or config.makespan_budget == -std.math.inf(f64)) return error.InvalidCost;
+    if (config.makespan_budget < 0) return error.InfeasibleBudget;
     if (num_lanes == 0 or num_lanes > 8) return error.InvalidStreams;
     const n = dag.nodes.items.len;
     if (n == 0 or dag.roots.items.len == 0) return error.InvalidGraph;
@@ -4873,14 +5012,41 @@ pub fn verifyMultiLaneDagScheduleStrictOrdered(
         if (m.lane_mask & (@as(u8, 1) << @as(u3, @intCast(lanes[u]))) == 0) return error.StreamMaskViolation;
         models[u] = minimumLaneModel(m, num_lanes);
         models[u].duration = m.onLane(lanes[u]);
+        if (config.transfers.active()) for (0..num_lanes) |src| for (0..num_lanes) |dst| {
+            _ = try config.transfers.transferLatency(@intCast(src), @intCast(dst), m.out_bytes);
+        };
     }
-    return verifyDagScheduleStrictImpl(L, CF, allocator, cf, dag, starts, finishes, lanes, order, num_lanes, null, models, true);
+    var ver = try verifyDagScheduleStrictImpl(L, CF, allocator, cf, dag, starts, finishes, lanes, order, num_lanes, null, models, true);
+    if (config.transfers.active()) {
+        var sum = multi_lane.ExactPositiveSum{};
+        var events: u64 = 0;
+        for (models, 0..) |m, u| {
+            try sum.add(m.duration);
+            const kids = dag.nodes.items[u].children();
+            for (kids, 0..) |c, i| {
+                if (std.mem.indexOfScalar(Id, kids[0..i], c) != null) continue;
+                const v = c.index();
+                const delay = try config.transfers.transferLatency(lanes[v], lanes[u], models[v].out_bytes);
+                if (!paretoIsDurationRepresentable(finishes[v], delay)) return error.InvalidSchedule;
+                if (starts[u] < finishes[v] + delay) return error.DependencyViolation;
+                if (lanes[v] != lanes[u]) events += 1;
+                try sum.add(delay);
+            }
+        }
+        ver.metrics.cost = try sum.finish();
+        ver.metrics.sync_events = std.math.cast(u32, events) orelse return error.InvalidGraph;
+        if (config.transfers.max_sync_events) |cap| if (events > cap) return error.InfeasibleBudget;
+    }
+    const tol = paretoScaledMkTol(n, @max(ver.metrics.makespan, config.makespan_budget));
+    if (ver.metrics.peak_bytes > config.memory_budget or ver.metrics.peak_regs > config.register_budget or ver.metrics.peak_live_values > config.max_live_values or
+        (std.math.isFinite(config.makespan_budget) and ver.metrics.makespan > config.makespan_budget + tol)) return error.InfeasibleBudget;
+    return ver;
 }
 
 /// Verify the complete proof-carrying point, including every claimed resource,
 /// exact cost/makespan bit pattern, and structural/dataflow root digest.
-pub fn verifyMultiLaneDagSchedulePoint(comptime L: type, comptime CF: type, allocator: Allocator, cf: *const CF, dag: *const lang.DagExpr(L), point: *const MultiLaneParetoPoint, num_lanes: u8) HwDagRefineError!HwDagVerifiedMetrics {
-    const ver = try verifyMultiLaneDagScheduleStrictOrdered(L, CF, allocator, cf, dag, point.start_times, point.end_times, point.lanes, point.order, num_lanes);
+pub fn verifyMultiLaneDagSchedulePoint(comptime L: type, comptime CF: type, allocator: Allocator, cf: *const CF, dag: *const lang.DagExpr(L), point: *const MultiLaneParetoPoint, request: anytype) HwDagRefineError!HwDagVerifiedMetrics {
+    const ver = try verifyMultiLaneDagScheduleStrictOrdered(L, CF, allocator, cf, dag, point.start_times, point.end_times, point.lanes, point.order, request);
     if (!point.witness_validated or !std.meta.eql(ver.metrics, point.metrics) or ver.semantic_digest != point.semantic_digest or
         @as(u64, @bitCast(ver.metrics.cost)) != @as(u64, @bitCast(point.metrics.cost)) or
         @as(u64, @bitCast(ver.metrics.makespan)) != @as(u64, @bitCast(point.metrics.makespan))) return error.InvalidSchedule;
@@ -4906,7 +5072,7 @@ pub fn refineMultiLaneDagParetoWithBaseOrder(
     if (config.max_vertices == 0 or dag.nodes.items.len > config.max_vertices) return error.GraphTooLarge;
     if (std.math.isNan(config.makespan_budget) or config.makespan_budget == -std.math.inf(f64)) return error.InvalidCost;
     if (config.makespan_budget < 0.0) return error.InfeasibleBudget;
-    const ver = try verifyMultiLaneDagScheduleStrictOrdered(L, CF, allocator, cf, dag, starts, finishes, lanes, order, config.num_lanes);
+    const ver = try verifyMultiLaneDagScheduleStrictOrdered(L, CF, allocator, cf, dag, starts, finishes, lanes, order, config);
     const tol = paretoScaledMkTol(dag.nodes.items.len, @max(ver.metrics.makespan, config.makespan_budget));
     if (ver.metrics.peak_bytes > config.memory_budget or ver.metrics.peak_regs > config.register_budget or ver.metrics.peak_live_values > config.max_live_values or
         (std.math.isFinite(config.makespan_budget) and ver.metrics.makespan > config.makespan_budget + tol)) return error.InfeasibleBudget;

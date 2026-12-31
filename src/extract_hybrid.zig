@@ -7265,7 +7265,8 @@ fn hwMetricsWeaklyDominates(a: hw_sched.HwScheduleMetrics, b: hw_sched.HwSchedul
         a.peak_bytes <= b.peak_bytes and
         a.peak_regs <= b.peak_regs and
         a.peak_live_values <= b.peak_live_values and
-        a.cost <= b.cost;
+        a.cost <= b.cost and
+        a.sync_events <= b.sync_events;
 }
 
 fn hwMetricsBetter(a: hw_sched.HwScheduleMetrics, b: hw_sched.HwScheduleMetrics) bool {
@@ -7273,7 +7274,8 @@ fn hwMetricsBetter(a: hw_sched.HwScheduleMetrics, b: hw_sched.HwScheduleMetrics)
     if (a.cost != b.cost) return a.cost < b.cost;
     if (a.peak_bytes != b.peak_bytes) return a.peak_bytes < b.peak_bytes;
     if (a.peak_regs != b.peak_regs) return a.peak_regs < b.peak_regs;
-    return a.peak_live_values < b.peak_live_values;
+    if (a.peak_live_values != b.peak_live_values) return a.peak_live_values < b.peak_live_values;
+    return a.sync_events < b.sync_events;
 }
 
 /// Zero-trust fail-closed verifier proving that `dag` is acyclic and evaluates bottom-up inside
@@ -7992,7 +7994,7 @@ pub noinline fn refineHybridHwCoSelect(
                 if (self.dominates(ex.metrics, metrics)) return;
             }
 
-            const strict_vm = if (self.multi_cfg != null) try hw_sched.verifyMultiLaneDagScheduleStrictOrdered(Language, HwCostFn, self.allocator, self.cost_fn, cand_dag_src, starts, finishes, streams, order, self.config.num_streams) else try hw_sched.verifyDagScheduleStrictOrdered(
+            const strict_vm = if (self.multi_cfg != null) try hw_sched.verifyMultiLaneDagScheduleStrictOrdered(Language, HwCostFn, self.allocator, self.cost_fn, cand_dag_src, starts, finishes, streams, order, self.multi_cfg.?) else try hw_sched.verifyDagScheduleStrictOrdered(
                 Language,
                 HwCostFn,
                 self.allocator,
@@ -8008,7 +8010,8 @@ pub noinline fn refineHybridHwCoSelect(
                 strict_vm.metrics.makespan != metrics.makespan or
                 strict_vm.metrics.peak_bytes != metrics.peak_bytes or
                 strict_vm.metrics.peak_regs != metrics.peak_regs or
-                strict_vm.metrics.peak_live_values != metrics.peak_live_values)
+                strict_vm.metrics.peak_live_values != metrics.peak_live_values or
+                strict_vm.metrics.sync_events != metrics.sync_events)
             {
                 return error.InvalidSchedule;
             }
@@ -8588,7 +8591,7 @@ fn multiLaneBaseline(comptime L: type, comptime CF: type, allocator: Allocator, 
         lanes[op.node_idx] = op.stream;
         order[pos] = op.node_idx;
     }
-    const ver = try hw_sched.verifyMultiLaneDagScheduleStrictOrdered(L, CF, allocator, cf, &baseline.dag, starts, finishes, lanes, order, config.num_streams);
+    const ver = try hw_sched.verifyMultiLaneDagScheduleStrictOrdered(L, CF, allocator, cf, &baseline.dag, starts, finishes, lanes, order, config.multi_lane_config.?);
     if (ver.metrics.peak_bytes > config.memory_budget or ver.metrics.peak_regs > config.register_budget or ver.metrics.peak_live_values > config.max_live_values or
         (std.math.isFinite(config.makespan_budget) and ver.metrics.makespan > config.makespan_budget)) return error.InfeasibleBudget;
     var dag = lang_mod.DagExpr(L){};

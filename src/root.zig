@@ -6,6 +6,12 @@
 pub const id = @import("id.zig");
 pub const language = @import("language.zig");
 pub const analysis = @import("analysis.zig");
+pub const known_bits_analysis = @import("known_bits_analysis.zig");
+pub const KnownBits64 = known_bits_analysis.KnownBits64;
+pub const IntRange64 = known_bits_analysis.IntRange64;
+pub const KnownBitsRange64 = known_bits_analysis.KnownBitsRange64;
+pub const KnownBitsAnalysis = known_bits_analysis.KnownBitsAnalysis;
+pub const KnownBitsOp = known_bits_analysis.Op;
 pub const egraph = @import("egraph.zig");
 pub const explain = @import("explain.zig");
 pub const machine = @import("machine.zig");
@@ -140,6 +146,7 @@ pub const paretoStrictlyDominates = extract_schedule.paretoStrictlyDominates;
 pub const solveFixedDagParetoSchedule = extract_schedule.solveFixedDagParetoSchedule;
 pub const refineDagHardwareParetoSchedule = extract_schedule.refineDagHardwareParetoSchedule;
 pub const MultiLaneNodeHwModel = extract_schedule.MultiLaneNodeHwModel;
+pub const MultiLaneSpec = extract_schedule.MultiLaneSpec;
 pub const MultiLaneParetoConfig = extract_schedule.MultiLaneParetoConfig;
 pub const MultiLaneParetoPoint = extract_schedule.MultiLaneParetoPoint;
 pub const MultiLaneParetoResult = extract_schedule.MultiLaneParetoResult;
@@ -461,4 +468,7 @@ test {
     _ = @import("tests_g33.zig");
     _ = @import("tests_g34.zig");
     _ = @import("tests_g35.zig");
+    _ = @import("tests_g36_analysis.zig");
+    _ = @import("tests_g36_schedule.zig");
+    _ = @import("tests_g36_regressions.zig");
 }

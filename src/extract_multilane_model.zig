@@ -64,6 +64,48 @@ pub const ExactPositiveSum = struct {
     }
 };
 
+/// G36: independent edge barriers (no lane occupation or shared-link contention).
+/// Each distinct cross-lane producer/consumer edge records one event when active.
+/// The all-zero/null default is exactly the G35 model, including zero event counts.
+pub const MultiLaneSpec = struct {
+    inter_lane_latency: [8][8]f64 = @splat(@splat(0.0)),
+    bytes_per_byte: f64 = 0.0,
+    max_sync_events: ?u32 = null,
+
+    pub fn validate(self: @This()) error{InvalidCost}!void {
+        if (!std.math.isFinite(self.bytes_per_byte) or self.bytes_per_byte < 0) return error.InvalidCost;
+        for (self.inter_lane_latency, 0..) |row, i| for (row, 0..) |v, j| {
+            if (!std.math.isFinite(v) or v < 0 or (i == j and v != 0)) return error.InvalidCost;
+        };
+    }
+    pub fn active(self: @This()) bool {
+        if (self.max_sync_events != null or self.bytes_per_byte != 0) return true;
+        for (self.inter_lane_latency) |row| for (row) |v| if (v != 0) return true;
+        return false;
+    }
+    pub fn transferLatency(self: @This(), src: u8, dst: u8, bytes: u64) error{InvalidCost}!f64 {
+        if (src >= 8 or dst >= 8) return error.InvalidCost;
+        if (src == dst) return 0;
+        const variable = self.bytes_per_byte * @as(f64, @floatFromInt(bytes));
+        const value = self.inter_lane_latency[src][dst] + variable;
+        if (!std.math.isFinite(value) or value < 0) return error.InvalidCost;
+        return value;
+    }
+    /// Strong pointwise equivalence, also fixing all past producer lane labels.
+    /// Every active spec tracks sync events, even without a cap. Local idle
+    /// permutations cannot rename fixed completed origins, so disable them.
+    pub fn equivalent(self: @This(), a: u8, b: u8, num_lanes: u8, bytes: u64) bool {
+        if (self.active()) return false;
+        for (0..num_lanes) |k_| {
+            const k: u8 = @intCast(k_);
+            if (self.inter_lane_latency[a][k] != self.inter_lane_latency[b][k] or self.inter_lane_latency[k][a] != self.inter_lane_latency[k][b]) return false;
+            if ((self.transferLatency(a, k, bytes) catch return false) != (self.transferLatency(b, k, bytes) catch return false) or
+                (self.transferLatency(k, a, bytes) catch return false) != (self.transferLatency(k, b, bytes) catch return false)) return false;
+        }
+        return self.inter_lane_latency[a][b] == self.inter_lane_latency[b][a] and self.inter_lane_latency[a][a] == 0 and self.inter_lane_latency[b][b] == 0;
+    }
+};
+
 pub fn exactPositiveCost(durations: []const f64) error{InvalidCost}!f64 {
     var sum = ExactPositiveSum{};
     for (durations) |d| try sum.add(d);
