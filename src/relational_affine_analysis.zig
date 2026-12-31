@@ -11,7 +11,8 @@
 //! Lattice height is strictly finite under cyclic E-Graphs:
 //! - Non-relational `scalar` uses G37's bounded merge (<= 649 transitions for 64-bit).
 //! - Relational `base` only moves from `invalid -> valid` or strictly decreases in
-//!   canonical `Id` (`base' < base`, maintaining `base <= self_id`).
+//!   canonical `Id` (`base' < base`; non-constant self-roots have `base == self_id`,
+//!   while merging a constant class with a higher-ID symbolic class can transiently carry `base > canon` before canonicalization).
 //! - For a fixed `base`, `scale` transitions at most once (non-1 -> 1), preventing
 //!   cyclic scale countdown, and `offset` uses G37's bounded merge (<= 649 steps).
 //! - Identical merges short-circuit with `DidMerge.none` (`a_changed == false`).
@@ -1088,7 +1089,8 @@ pub fn RelationalAffineAnalysisWidth(comptime width: u7, comptime Language: type
 
         /// Assigns canonical self-root `(base = canon, scale = 1, offset = 0)` to any
         /// non-constant base-free class and canonicalizes existing `base` IDs downward
-        /// after E-Class merges while strictly maintaining `base <= canon`.
+        /// after E-Class merges monotonically downward (non-constant self-roots have `base == canon`;
+        /// a constant class merged with a higher-ID symbolic class can carry `base > canon` while decreasing monotonically).
         pub fn modify(graph: anytype, id: Id) void {
             const canon = graph.find(id);
             const d = graph.classDataMut(canon);
