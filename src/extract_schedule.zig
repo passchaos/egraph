@@ -386,10 +386,12 @@ pub fn HardwareScheduleExtractor(comptime L: type, comptime A: type, comptime CF
 
         const Label = struct {
             time: f64,
+            // Canonical node-ID order, matching the running slots in the memo key.
+            fin: [8]f64,
+            running_len: usize,
             peak_bytes: u64,
             peak_regs: u32,
             peak_vals: u32,
-            cost: f64,
         };
 
         const KeyCtx = struct {
@@ -457,51 +459,32 @@ pub fn HardwareScheduleExtractor(comptime L: type, comptime A: type, comptime CF
         /// Exact dominance partial order over memo labels (prevents pruning faster states at sub-`1e-12` scales).
         fn labelDominates(a: Label, b: Label) bool {
             return a.time <= b.time and
+                runningFinishesDominate(a.fin[0..a.running_len], b.fin[0..b.running_len]) and
                 a.peak_bytes <= b.peak_bytes and
                 a.peak_regs <= b.peak_regs and
-                a.peak_vals <= b.peak_vals and
-                a.cost <= b.cost;
+                a.peak_vals <= b.peak_vals;
         }
 
         inline fn isDurationRepresentable(now: f64, d: f64) bool {
-            if (d == 0.0) return std.math.isFinite(now);
-            const fin = now + d;
-            if (!std.math.isFinite(fin) or fin <= now) return false;
-            return @abs((fin - now) - d) <= 1e-3 * d;
+            return paretoIsDurationRepresentable(now, d);
         }
 
         /// Error-free Knuth `TwoSum` downward-rounded addition: guarantees `result <= a + b` in R
         /// for finite non-negative `a, b` so lower bounds (`min_tail`, `rem_excl`) can never drift upward.
         inline fn f64AddDown(a: f64, b: f64) f64 {
-            const s = a + b;
-            if (!std.math.isFinite(s) or s == 0.0) return s;
-            const bb = s - a;
-            const err = (a - (s - bb)) + (b - bb);
-            return if (!std.math.isFinite(err) or err < 0.0) std.math.nextAfter(f64, s, -std.math.inf(f64)) else s;
+            return paretoF64AddDown(a, b);
         }
 
         /// Error-free Knuth `TwoSum` downward-rounded non-negative subtraction:
         /// guarantees `0 <= result <= max(0, a - b)` in R for finite non-negative `a, b`.
         inline fn f64SubDownNonNeg(a: f64, b: f64) f64 {
-            if (a <= b) return 0.0;
-            const s = a - b;
-            if (!std.math.isFinite(s) or s <= 0.0) return 0.0;
-            const neg_b = -b;
-            const bb = s - a;
-            const err = (a - (s - bb)) + (neg_b - bb);
-            if (!std.math.isFinite(err) or err < 0.0) {
-                const stepped = std.math.nextAfter(f64, s, -std.math.inf(f64));
-                return if (stepped > 0.0) stepped else 0.0;
-            }
-            return s;
+            return paretoF64SubDownNonNeg(a, b);
         }
 
         /// Vertex-count-scaled IEEE-754 summation rounding tolerance (min 64 ULPs, `4 * active_count` ULPs
         /// for large DAGs), strictly scale-relative down to subnormals and overflow-free up to `floatMax(f64)`.
         pub inline fn scaledMkTol(active_count: usize, scale: f64) f64 {
-            if (!std.math.isFinite(scale) or scale <= 0.0) return 0.0;
-            const n_f: f64 = @floatFromInt(@max(@as(usize, 1), active_count));
-            return (@max(64.0, 4.0 * n_f) * std.math.floatEps(f64)) * scale;
+            return paretoScaledMkTol(active_count, scale);
         }
 
         const Engine = struct {
@@ -522,6 +505,9 @@ pub fn HardwareScheduleExtractor(comptime L: type, comptime A: type, comptime CF
             min_tail_after: []f64,
             excl_stream: []u8, // `0..num_streams-1` if pinned to a single stream across all options, else `255`
             active_count: usize,
+            // Fixed jobs have an invariant node-index total cost. Variable-choice
+            // jobs sum the chosen nodes in that same order only at a full witness.
+            total_cost: ?f64,
 
             // Incremental O(1) dynamic state
             status: []u8, // 0=unstarted, 1=running, 2=finished
@@ -548,6 +534,15 @@ pub fn HardwareScheduleExtractor(comptime L: type, comptime A: type, comptime CF
             ready_scratch: std.ArrayList(u32) = .empty,
             undo_freed_stack: std.ArrayList(u32) = .empty,
             undo_unblocked_stack: std.ArrayList(u32) = .empty,
+
+            fn canonicalTotalCost(self: *const Engine) f64 {
+                if (self.total_cost) |cost| return cost;
+                var cost: f64 = 0.0;
+                for (self.job.active, 0..) |active, u| {
+                    if (active) cost += self.prob.candidates[self.choice[u]].cost;
+                }
+                return cost;
+            }
 
             inline fn options(self: *const Engine, u: usize) []const Candidate {
                 if (self.job.fixed[u] != invalid) return self.prob.candidates[self.job.fixed[u] .. self.job.fixed[u] + 1];
@@ -607,7 +602,8 @@ pub fn HardwareScheduleExtractor(comptime L: type, comptime A: type, comptime CF
                 return lb;
             }
 
-            fn buildFrontierKey(self: *Engine, completed: usize, now: f64) Allocator.Error![]const u64 {
+            fn buildFrontierKey(self: *Engine, completed: usize, now: f64, fin: *[8]f64) Allocator.Error![]const u64 {
+                fin.* = @splat(0.0);
                 self.key_scratch.clearRetainingCapacity();
                 try self.key_scratch.append(self.a, @intCast(completed));
                 try self.key_scratch.append(self.a, (@as(u64, @intCast(self.running_len)) << 32) | @as(u64, @intCast(self.ready_list.items.len)));
@@ -625,6 +621,8 @@ pub fn HardwareScheduleExtractor(comptime L: type, comptime A: type, comptime CF
                 for (0..self.running_len) |i| {
                     const u = act_ids[i];
                     const rem_t: f64 = @max(0.0, self.finishes[u] - now);
+                    // Rounded remainders can collide; retain exact timestamps too.
+                    fin[i] = self.finishes[u];
                     const meta: u64 = (@as(u64, u) << 32) | (@as(u64, self.choice[u]) << 8) | @as(u64, self.streams[u]) | (if (self.aliased[u]) @as(u64, 0x80) else 0);
                     try self.key_scratch.append(self.a, meta);
                     try self.key_scratch.append(self.a, @bitCast(rem_t));
@@ -644,12 +642,24 @@ pub fn HardwareScheduleExtractor(comptime L: type, comptime A: type, comptime CF
                     try self.key_scratch.append(self.a, (@as(u64, v) << 32) | (sig & 0xffff_ffff));
                 }
                 std.mem.sort(u64, self.key_scratch.items[lstart..], {}, std.sort.asc(u64));
+                // Distinct variable-choice histories can have different canonical
+                // costs. Keep them separate now that cost is not a memo label.
+                // Fixed jobs need no suffix because all their choices are invariant.
+                if (self.total_cost == null) {
+                    try self.key_scratch.append(self.a, 0xc057_0000_0000_0000);
+                    for (self.job.active, 0..) |active, u| {
+                        if (active and self.status[u] != 0 and self.job.fixed[u] == invalid) {
+                            try self.key_scratch.append(self.a, (@as(u64, @intCast(u)) << 32) | self.choice[u]);
+                        }
+                    }
+                }
                 return self.key_scratch.items;
             }
 
-            fn checkMemo(self: *Engine, completed: usize, now: f64, pb: u64, pr: u32, pv: u32, cost: f64) HwScheduleError!bool {
-                const key = try self.buildFrontierKey(completed, now);
-                const label = Label{ .time = now, .peak_bytes = pb, .peak_regs = pr, .peak_vals = pv, .cost = cost };
+            fn checkMemo(self: *Engine, completed: usize, now: f64, pb: u64, pr: u32, pv: u32) HwScheduleError!bool {
+                var fin: [8]f64 = undefined;
+                const key = try self.buildFrontierKey(completed, now, &fin);
+                const label = Label{ .time = now, .fin = fin, .running_len = self.running_len, .peak_bytes = pb, .peak_regs = pr, .peak_vals = pv };
                 if (self.memo.getPtr(key)) |list| {
                     for (list.items) |prev| {
                         if (labelDominates(prev, label)) return false;
@@ -819,13 +829,12 @@ pub fn HardwareScheduleExtractor(comptime L: type, comptime A: type, comptime CF
                 peak_b: u64,
                 peak_r: u32,
                 peak_v: u32,
-                cost: f64,
                 trace_idx: u32,
             ) HwScheduleError!void {
                 if (completed == self.active_count) {
                     return self.recordWitness(trace_idx, .{
                         .makespan = now,
-                        .cost = cost,
+                        .cost = self.canonicalTotalCost(),
                         .peak_bytes = peak_b,
                         .peak_regs = peak_r,
                         .peak_live_values = peak_v,
@@ -840,7 +849,7 @@ pub fn HardwareScheduleExtractor(comptime L: type, comptime A: type, comptime CF
                     if (lb > best_mk + lb_tol) return;
                 }
 
-                if (!try self.checkMemo(completed, now, peak_b, peak_r, peak_v, cost)) return;
+                if (!try self.checkMemo(completed, now, peak_b, peak_r, peak_v)) return;
 
                 // Gather ready nodes sorted by `min_tail` descending (critical path first!) on LIFO scratch stack.
                 const r_base = self.ready_scratch.items.len;
@@ -937,10 +946,10 @@ pub fn HardwareScheduleExtractor(comptime L: type, comptime A: type, comptime CF
 
                             if (cand.cost == 0.0) {
                                 const fundo = try self.finishNode(u);
-                                try self.dfs(now, completed + 1, next_pb, next_pr, next_pv, cost, tid);
+                                try self.dfs(now, completed + 1, next_pb, next_pr, next_pv, tid);
                                 try self.undoFinishNode(&fundo);
                             } else {
-                                try self.dfs(now, completed, next_pb, next_pr, next_pv, cost + cand.cost, tid);
+                                try self.dfs(now, completed, next_pb, next_pr, next_pv, tid);
                             }
 
                             // Undo start transition cleanly!
@@ -979,7 +988,7 @@ pub fn HardwareScheduleExtractor(comptime L: type, comptime A: type, comptime CF
                 for (0..fin_cnt) |i| {
                     undos[i] = try self.finishNode(fin_nodes[i]);
                 }
-                try self.dfs(next_t, completed + fin_cnt, peak_b, peak_r, peak_v, cost, trace_idx);
+                try self.dfs(next_t, completed + fin_cnt, peak_b, peak_r, peak_v, trace_idx);
                 var ui = fin_cnt;
                 while (ui > 0) : (ui -= 1) {
                     try self.undoFinishNode(&undos[ui - 1]);
@@ -997,6 +1006,7 @@ pub fn HardwareScheduleExtractor(comptime L: type, comptime A: type, comptime CF
             parents: []const std.ArrayList(u32),
             min_tail: []const f64,
             active_count: usize,
+            total_cost: f64,
             mem_relief_first: bool,
             res: *JobResult,
         ) Allocator.Error!void {
@@ -1034,7 +1044,6 @@ pub fn HardwareScheduleExtractor(comptime L: type, comptime A: type, comptime CF
             var peak_b: u64 = 0;
             var peak_r: u32 = 0;
             var peak_v: u32 = 0;
-            var cost: f64 = 0.0;
             var now: f64 = 0.0;
             var completed: usize = 0;
             const probe_steps = try pa.alloc(Step, active_count);
@@ -1181,7 +1190,6 @@ pub fn HardwareScheduleExtractor(comptime L: type, comptime A: type, comptime CF
                         peak_b = @max(peak_b, live_b);
                         peak_r = @max(peak_r, live_r);
                         peak_v = @max(peak_v, live_v);
-                        cost += cand.cost;
                         probe_steps[step_pos] = .{
                             .u = u,
                             .cand = cidx,
@@ -1231,7 +1239,7 @@ pub fn HardwareScheduleExtractor(comptime L: type, comptime A: type, comptime CF
             }
             const metrics = HwScheduleMetrics{
                 .makespan = now,
-                .cost = cost,
+                .cost = total_cost,
                 .peak_bytes = peak_b,
                 .peak_regs = peak_r,
                 .peak_live_values = peak_v,
@@ -1418,12 +1426,22 @@ pub fn HardwareScheduleExtractor(comptime L: type, comptime A: type, comptime CF
                 min_tail[u] = f64AddDown(min_dur[u], after);
             }
 
-            if (warm_start_fixed and active_count > 0) {
-                runGreedyFixedPass(owner_alloc, owner_cfg, makespan_ceiling, prob, job, deps, parents, min_tail, active_count, false, &res) catch |e| {
+            var total_cost: ?f64 = 0.0;
+            for (job.active, 0..) |active, u| {
+                if (!active) continue;
+                if (job.fixed[u] == invalid) {
+                    total_cost = null;
+                    break;
+                }
+                total_cost = total_cost.? + prob.candidates[job.fixed[u]].cost;
+            }
+
+            if (warm_start_fixed and active_count > 0 and total_cost != null) {
+                runGreedyFixedPass(owner_alloc, owner_cfg, makespan_ceiling, prob, job, deps, parents, min_tail, active_count, total_cost.?, false, &res) catch |e| {
                     res.err = e;
                     return res;
                 };
-                runGreedyFixedPass(owner_alloc, owner_cfg, makespan_ceiling, prob, job, deps, parents, min_tail, active_count, true, &res) catch |e| {
+                runGreedyFixedPass(owner_alloc, owner_cfg, makespan_ceiling, prob, job, deps, parents, min_tail, active_count, total_cost.?, true, &res) catch |e| {
                     res.err = e;
                     return res;
                 };
@@ -1495,6 +1513,7 @@ pub fn HardwareScheduleExtractor(comptime L: type, comptime A: type, comptime CF
                 .min_tail_after = min_tail_after,
                 .excl_stream = excl_stream,
                 .active_count = active_count,
+                .total_cost = total_cost,
                 .status = status,
                 .choice = choice,
                 .finishes = finishes,
@@ -1505,7 +1524,7 @@ pub fn HardwareScheduleExtractor(comptime L: type, comptime A: type, comptime CF
                 .ready_list = ready_list,
                 .rem_excl_work = rem_excl,
             };
-            eng.dfs(0.0, 0, 0, 0, 0, 0.0, invalid) catch |e| {
+            eng.dfs(0.0, 0, 0, 0, 0, invalid) catch |e| {
                 res.err = e;
             };
             return res;
@@ -3200,4 +3219,1460 @@ pub fn refineDagHardwareScheduleWithBaseOrder(
         .improved = false,
         .witness_validated = true,
     };
+}
+
+// ============================================================================
+// G34: True Multi-Objective (`makespan x peak_bytes [x peak_regs]`) Exact
+//      Single-DAG Pareto Branch-and-Bound Scheduler
+// ============================================================================
+
+pub const ParetoObjectives = enum {
+    /// 2D Pareto dominance over `(makespan, peak_bytes)` (breaking exact primary ties by
+    /// `(cost, peak_regs, peak_live_values)`).
+    makespan_scratch,
+    /// 3D Pareto dominance over `(makespan, peak_bytes, peak_regs)` (breaking exact primary ties by
+    /// `(cost, peak_live_values)`).
+    makespan_scratch_regs,
+};
+
+pub const ParetoScheduleConfig = struct {
+    /// Number of concurrent non-preemptive hardware streams (`1` or `2`).
+    num_streams: u8 = 2,
+    /// Hard ceiling on peak live bytes (`outputBytes + active scratchBytes`).
+    memory_budget: u64 = std.math.maxInt(u64),
+    /// Hard ceiling on peak live registers (`outputRegs + active scratchRegs`).
+    register_budget: u32 = std.math.maxInt(u32),
+    /// Hard ceiling on simultaneous live values.
+    max_live_values: u32 = std.math.maxInt(u32),
+    /// Hard ceiling on schedule makespan.
+    makespan_budget: f64 = std.math.inf(f64),
+    /// 2D `(makespan, peak_bytes)` or 3D `(makespan, peak_bytes, peak_regs)` Pareto dominance.
+    objectives: ParetoObjectives = .makespan_scratch,
+    /// Maximum frontier memo states expanded (`0` = unbounded exact search).
+    max_states: usize = 4096,
+    /// Maximum non-dominated Pareto points retained (`0` = unbounded).
+    max_frontier_points: usize = 32,
+    /// Maximum supported DAG vertex count.
+    max_vertices: usize = 4096,
+    /// Enable sound dominance-based branch-and-bound pruning against verified incumbent points.
+    enable_dominance_pruning: bool = true,
+};
+
+pub const ParetoSchedulePoint = struct {
+    metrics: HwScheduleMetrics,
+    semantic_digest: u64,
+    order: []u32,
+    lanes: []u8,
+    start_times: []f64,
+    end_times: []f64,
+    witness_validated: bool,
+
+    pub fn deinit(self: *ParetoSchedulePoint, allocator: Allocator) void {
+        if (self.order.len > 0) allocator.free(self.order);
+        if (self.lanes.len > 0) allocator.free(self.lanes);
+        if (self.start_times.len > 0) allocator.free(self.start_times);
+        if (self.end_times.len > 0) allocator.free(self.end_times);
+        self.* = undefined;
+    }
+};
+
+pub const ParetoScheduleResult = struct {
+    /// Pairwise mutually non-dominated verified Pareto schedules, sorted deterministically ascending
+    /// by `(makespan, cost, peak_bytes, peak_regs, peak_live_values)`.
+    points: []ParetoSchedulePoint = &.{},
+    /// True ONLY when `config.max_states == 0`, `!hit_limit`, `!precision_fallback`,
+    /// `!frontier_truncated`, and `config.num_streams <= 2`.
+    is_exact: bool = false,
+    /// Same strict completeness guarantee as `is_exact`.
+    search_complete: bool = false,
+    /// True when `max_states` or `max_frontier_points` truncated search.
+    hit_limit: bool = false,
+    /// True when IEEE-754 `f64` dynamic-range cancellation caused a candidate launch/witness skip.
+    precision_fallback: bool = false,
+    /// True when `max_frontier_points` evicted one or more verified non-dominated Pareto points.
+    frontier_truncated: bool = false,
+    /// Total frontier memo states expanded during B&B search.
+    search_states: usize = 0,
+    /// Partial states pruned by verified incumbent Pareto dominance bounds.
+    pruned_dominated: usize = 0,
+    /// Partial states or transitions pruned by hard resource/makespan budgets.
+    pruned_budget: usize = 0,
+
+    pub fn deinit(self: *ParetoScheduleResult, allocator: Allocator) void {
+        for (self.points) |*pt| pt.deinit(allocator);
+        if (self.points.len > 0) allocator.free(self.points);
+        self.* = undefined;
+    }
+};
+
+pub fn paretoBetterMetrics(a: HwScheduleMetrics, b: HwScheduleMetrics) bool {
+    if (a.makespan != b.makespan) return a.makespan < b.makespan;
+    if (a.cost != b.cost) return a.cost < b.cost;
+    if (a.peak_bytes != b.peak_bytes) return a.peak_bytes < b.peak_bytes;
+    if (a.peak_regs != b.peak_regs) return a.peak_regs < b.peak_regs;
+    return a.peak_live_values < b.peak_live_values;
+}
+
+pub fn paretoPrimaryEqual(objectives: ParetoObjectives, a: HwScheduleMetrics, b: HwScheduleMetrics) bool {
+    return switch (objectives) {
+        .makespan_scratch => a.makespan == b.makespan and a.peak_bytes == b.peak_bytes,
+        .makespan_scratch_regs => a.makespan == b.makespan and a.peak_bytes == b.peak_bytes and a.peak_regs == b.peak_regs,
+    };
+}
+
+pub fn paretoWeaklyDominates(objectives: ParetoObjectives, a: HwScheduleMetrics, b: HwScheduleMetrics) bool {
+    return switch (objectives) {
+        .makespan_scratch => a.makespan <= b.makespan and a.peak_bytes <= b.peak_bytes,
+        .makespan_scratch_regs => a.makespan <= b.makespan and a.peak_bytes <= b.peak_bytes and a.peak_regs <= b.peak_regs,
+    };
+}
+
+pub fn paretoStrictlyDominates(objectives: ParetoObjectives, a: HwScheduleMetrics, b: HwScheduleMetrics) bool {
+    return paretoWeaklyDominates(objectives, a, b) and !paretoPrimaryEqual(objectives, a, b);
+}
+
+/// Returns true iff `a` suppresses `b` on a Pareto frontier: either `a` strictly dominates `b`
+/// on primary objectives, or `a` and `b` tie on primary objectives and `b` is not strictly better
+/// on secondary tie-breakers `(cost, peak_regs, peak_live_values)`.
+pub fn paretoDominatesOrWinsTie(objectives: ParetoObjectives, a: HwScheduleMetrics, b: HwScheduleMetrics) bool {
+    if (!paretoWeaklyDominates(objectives, a, b)) return false;
+    if (!paretoPrimaryEqual(objectives, a, b)) return true;
+    return !paretoBetterMetrics(b, a);
+}
+
+/// Compare exact running finishes in the same canonical node/lane slots as the
+/// memo key. Equal rounded `finish - now` values alone do not prove dominance.
+fn runningFinishesDominate(x: []const f64, y: []const f64) bool {
+    if (x.len != y.len) return false;
+    for (x, y) |xf, yf| if (!(xf <= yf)) return false;
+    return true;
+}
+
+test "G34 exact running-finish dominance: rounded collisions, equality and different running lengths" {
+    const lo: f64 = 3.8;
+    const hi = std.math.nextAfter(f64, lo, std.math.inf(f64));
+    try std.testing.expectEqual(lo - 1.3, hi - 1.3);
+    try std.testing.expect(runningFinishesDominate(&.{lo}, &.{hi}));
+    try std.testing.expect(!runningFinishesDominate(&.{hi}, &.{lo}));
+    try std.testing.expect(runningFinishesDominate(&.{ lo, hi }, &.{ lo, hi }));
+    try std.testing.expect(!runningFinishesDominate(&.{ hi, lo }, &.{ lo, hi }));
+    try std.testing.expect(!runningFinishesDominate(&.{lo}, &.{ lo, hi }));
+    try std.testing.expect(!runningFinishesDominate(&.{ lo, hi }, &.{lo}));
+    try std.testing.expect(runningFinishesDominate(&.{}, &.{}));
+    // The legacy engine retains its existing eight-stream capacity.
+    try std.testing.expect(runningFinishesDominate(&.{ lo, lo, lo, lo, lo, lo, lo, lo }, &.{ hi, hi, hi, hi, hi, hi, hi, hi }));
+}
+
+// Shared G33/G34 arithmetic: the legacy extractor delegates to these same
+// downward-safe helpers, keeping both schedulers' exactness boundaries identical.
+inline fn paretoF64AddDown(a: f64, b: f64) f64 {
+    const s = a + b;
+    if (!std.math.isFinite(s) or s == 0.0) return s;
+    const bb = s - a;
+    const err = (a - (s - bb)) + (b - bb);
+    return if (!std.math.isFinite(err) or err < 0.0) std.math.nextAfter(f64, s, -std.math.inf(f64)) else s;
+}
+
+inline fn paretoF64SubDownNonNeg(a: f64, b: f64) f64 {
+    if (a <= b) return 0.0;
+    const s = a - b;
+    if (!std.math.isFinite(s) or s <= 0.0) return 0.0;
+    const neg_b = -b;
+    const bb = s - a;
+    const err = (a - (s - bb)) + (neg_b - bb);
+    if (!std.math.isFinite(err) or err < 0.0) {
+        const stepped = std.math.nextAfter(f64, s, -std.math.inf(f64));
+        return if (stepped > 0.0) stepped else 0.0;
+    }
+    return s;
+}
+
+inline fn paretoScaledMkTol(active_count: usize, scale: f64) f64 {
+    if (!std.math.isFinite(scale) or scale <= 0.0) return 0.0;
+    const n_f: f64 = @floatFromInt(@max(@as(usize, 1), active_count));
+    return (@max(64.0, 4.0 * n_f) * std.math.floatEps(f64)) * scale;
+}
+
+inline fn paretoIsDurationRepresentable(now: f64, d: f64) bool {
+    if (d == 0.0) return std.math.isFinite(now);
+    const fin = now + d;
+    if (!std.math.isFinite(fin) or fin <= now) return false;
+    return @abs((fin - now) - d) <= 1e-3 * d;
+}
+
+const BaselineSeed = struct {
+    starts: []const f64,
+    finishes: []const f64,
+    streams: []const u8,
+    order: []const u32,
+    ver: HwDagVerifiedMetrics,
+};
+
+fn solveFixedDagParetoScheduleImpl(
+    comptime L: type,
+    comptime CF: type,
+    allocator: Allocator,
+    dag: *const lang.DagExpr(L),
+    cf: *const CF,
+    config: ParetoScheduleConfig,
+    baseline_seed: ?BaselineSeed,
+) HwDagRefineError!ParetoScheduleResult {
+    if (config.num_streams == 0 or config.num_streams > 2) return error.InvalidStreams;
+    const n = dag.nodes.items.len;
+    if (n == 0 or dag.roots.items.len == 0) return error.InvalidGraph;
+    if (config.max_vertices == 0 or n > config.max_vertices) return error.GraphTooLarge;
+    if (std.math.isNan(config.makespan_budget) or config.makespan_budget == -std.math.inf(f64)) return error.InvalidCost;
+    if (config.makespan_budget < 0.0) return error.InfeasibleBudget;
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 1. Validate nodes, roots, hardware attributes, and Kahn topological acyclicity fail-closed.
+    const pinned = try a.alloc(bool, n);
+    @memset(pinned, false);
+    for (dag.roots.items) |r| {
+        if (!r.isValid() or r.index() >= n) return error.InvalidGraph;
+        pinned[r.index()] = true;
+    }
+
+    const models = try a.alloc(StrictNodeHwModel, n);
+    const deps = try a.alloc([]const u32, n);
+    const parents = try a.alloc(std.ArrayList(u32), n);
+    for (parents) |*p| p.* = .empty;
+    const indeg = try a.alloc(u32, n);
+    @memset(indeg, 0);
+
+    var total_cost: f64 = 0.0;
+    for (dag.nodes.items, 0..) |*node, u| {
+        const m = try readStrictNodeHwModel(CF, cf, node, config.num_streams);
+        models[u] = m;
+        total_cost += m.duration;
+
+        var uniq: std.ArrayList(u32) = .empty;
+        for (node.children()) |c| {
+            if (!c.isValid() or c.index() >= n) return error.InvalidGraph;
+            if (c.index() == u) return error.CycleDetected;
+            const ci: u32 = @intCast(c.index());
+            if (std.mem.indexOfScalar(u32, uniq.items, ci) == null) {
+                try uniq.append(a, ci);
+                try parents[ci].append(a, @intCast(u));
+            }
+        }
+        deps[u] = uniq.items;
+        indeg[u] = @intCast(uniq.items.len);
+    }
+    if (!std.math.isFinite(total_cost)) return error.InvalidCost;
+
+    const topo = try a.alloc(u32, n);
+    var head: usize = 0;
+    var tail: usize = 0;
+    for (0..n) |u| {
+        if (indeg[u] == 0) {
+            topo[tail] = @intCast(u);
+            tail += 1;
+        }
+    }
+    while (head < tail) : (head += 1) {
+        const u = topo[head];
+        for (parents[u].items) |p| {
+            indeg[p] -= 1;
+            if (indeg[p] == 0) {
+                topo[tail] = p;
+                tail += 1;
+            }
+        }
+    }
+    if (tail != n) return error.CycleDetected;
+
+    // 2. Precompute exact static resource & downward-safe makespan lower bounds.
+    var final_root_bytes: u128 = 0;
+    var final_root_regs: u64 = 0;
+    var final_root_vals: u32 = 0;
+    for (0..n) |u| {
+        if (pinned[u]) {
+            final_root_bytes += models[u].out_bytes;
+            final_root_regs += models[u].out_regs;
+            final_root_vals += 1;
+        }
+    }
+
+    const req_b = try a.alloc(u128, n);
+    const req_nr_b = try a.alloc(u128, n);
+    const req_r = try a.alloc(u64, n);
+    const req_nr_r = try a.alloc(u64, n);
+    const excl_stream = try a.alloc(u8, n);
+    @memset(excl_stream, 255);
+    var init_rem_excl: [2]f64 = .{ 0.0, 0.0 };
+
+    var max_req_b: u128 = final_root_bytes;
+    var max_req_r: u64 = final_root_regs;
+    for (0..n) |u| {
+        var dep_b: u128 = 0;
+        var nr_dep_b: u128 = 0;
+        var dep_r: u64 = 0;
+        var nr_dep_r: u64 = 0;
+        for (deps[u]) |c| {
+            dep_b += models[c].out_bytes;
+            dep_r += models[c].out_regs;
+            if (!pinned[c]) {
+                nr_dep_b += models[c].out_bytes;
+                nr_dep_r += models[c].out_regs;
+            }
+        }
+        const own_b: u128 = @as(u128, models[u].out_bytes) + models[u].scr_bytes;
+        const own_r: u64 = @as(u64, models[u].out_regs) + models[u].scr_regs;
+        req_b[u] = own_b + dep_b;
+        req_nr_b[u] = own_b + nr_dep_b;
+        req_r[u] = own_r + dep_r;
+        req_nr_r[u] = own_r + nr_dep_r;
+        max_req_b = @max(max_req_b, req_b[u]);
+        max_req_r = @max(max_req_r, req_r[u]);
+
+        if (@popCount(models[u].stream_mask) == 1) {
+            const s: u8 = @intCast(@ctz(models[u].stream_mask));
+            excl_stream[u] = s;
+            init_rem_excl[s] = paretoF64AddDown(init_rem_excl[s], models[u].duration);
+        }
+    }
+
+    const min_tail = try a.alloc(f64, n);
+    const min_tail_after = try a.alloc(f64, n);
+    var ti = n;
+    while (ti > 0) : (ti -= 1) {
+        const u = topo[ti - 1];
+        var after: f64 = 0.0;
+        for (parents[u].items) |p| after = @max(after, min_tail[p]);
+        min_tail_after[u] = after;
+        min_tail[u] = paretoF64AddDown(models[u].duration, after);
+    }
+
+    var root_lb_mk: f64 = 0.0;
+    for (0..n) |u| {
+        if (deps[u].len == 0) root_lb_mk = @max(root_lb_mk, min_tail[u]);
+    }
+    for (0..config.num_streams) |s| root_lb_mk = @max(root_lb_mk, init_rem_excl[s]);
+
+    // Fast exact infeasibility detection before allocating search structures.
+    const root_mk_tol = paretoScaledMkTol(n, @max(config.makespan_budget, root_lb_mk));
+    if (baseline_seed == null and (max_req_b > config.memory_budget or
+        max_req_r > config.register_budget or
+        final_root_vals > config.max_live_values or
+        (std.math.isFinite(config.makespan_budget) and root_lb_mk - root_mk_tol > config.makespan_budget)))
+    {
+        const exact_empty = (config.max_states == 0) and config.num_streams <= 2;
+        return .{
+            .points = &.{},
+            .is_exact = exact_empty,
+            .search_complete = exact_empty,
+            .pruned_budget = 1,
+        };
+    }
+
+    // Pre-sort 4 static vertex-order tables descending by resource requirements for O(1)-typical LB queries.
+    const order_req_b = try a.alloc(u32, n);
+    const order_req_nr_b = try a.alloc(u32, n);
+    const order_req_r = try a.alloc(u32, n);
+    const order_req_nr_r = try a.alloc(u32, n);
+    for (0..n) |u| {
+        order_req_b[u] = @intCast(u);
+        order_req_nr_b[u] = @intCast(u);
+        order_req_r[u] = @intCast(u);
+        order_req_nr_r[u] = @intCast(u);
+    }
+    const DescU128 = struct {
+        vals: []const u128,
+        fn lt(ctx: @This(), x: u32, y: u32) bool {
+            if (ctx.vals[x] != ctx.vals[y]) return ctx.vals[x] > ctx.vals[y];
+            return x < y;
+        }
+    };
+    const DescU64 = struct {
+        vals: []const u64,
+        fn lt(ctx: @This(), x: u32, y: u32) bool {
+            if (ctx.vals[x] != ctx.vals[y]) return ctx.vals[x] > ctx.vals[y];
+            return x < y;
+        }
+    };
+    std.mem.sort(u32, order_req_b, DescU128{ .vals = req_b }, DescU128.lt);
+    std.mem.sort(u32, order_req_nr_b, DescU128{ .vals = req_nr_b }, DescU128.lt);
+    std.mem.sort(u32, order_req_r, DescU64{ .vals = req_r }, DescU64.lt);
+    std.mem.sort(u32, order_req_nr_r, DescU64{ .vals = req_nr_r }, DescU64.lt);
+
+    const ParetoLabel = struct {
+        time: f64,
+        peak_bytes: u64,
+        peak_regs: u32,
+        peak_vals: u32,
+        fin: [2]f64,
+        running_len: usize,
+
+        fn dominates(x: @This(), y: @This()) bool {
+            return x.time <= y.time and
+                runningFinishesDominate(x.fin[0..x.running_len], y.fin[0..y.running_len]) and
+                x.peak_bytes <= y.peak_bytes and
+                x.peak_regs <= y.peak_regs and
+                x.peak_vals <= y.peak_vals;
+        }
+    };
+
+    const KeyCtx = struct {
+        pub fn hash(_: @This(), k: []const u64) u64 {
+            return std.hash.Wyhash.hash(0x6734_5041_5245_544f, std.mem.sliceAsBytes(k));
+        }
+        pub fn eql(_: @This(), x: []const u64, y: []const u64) bool {
+            return std.mem.eql(u64, x, y);
+        }
+    };
+    const MemoMap = std.HashMapUnmanaged([]const u64, std.ArrayList(ParetoLabel), KeyCtx, 80);
+
+    const StepRec = struct {
+        u: u32,
+        start: f64,
+        finish: f64,
+        stream: u8,
+    };
+    const TraceNode = struct {
+        prev: u32,
+        step: StepRec,
+    };
+    const FinishUndo = struct {
+        u: u32,
+        u_added_to_live: bool,
+        freed_base: usize,
+        unblocked_base: usize,
+        prev_bytes: u64,
+        prev_regs: u32,
+        prev_vals: u32,
+    };
+
+    var frontier: std.ArrayList(ParetoSchedulePoint) = .empty;
+    errdefer {
+        for (frontier.items) |*pt| pt.deinit(allocator);
+        frontier.deinit(allocator);
+    }
+
+    const ParetoEngine = struct {
+        allocator: Allocator,
+        a: Allocator,
+        dag: *const lang.DagExpr(L),
+        cf: *const CF,
+        config: ParetoScheduleConfig,
+        n: usize,
+        total_cost: f64,
+        models: []const StrictNodeHwModel,
+        pinned: []const bool,
+        deps: []const []const u32,
+        parents: []const std.ArrayList(u32),
+        min_tail: []const f64,
+        min_tail_after: []const f64,
+        excl_stream: []const u8,
+        final_root_bytes: u128,
+        final_root_regs: u64,
+        req_b: []const u128,
+        req_nr_b: []const u128,
+        req_r: []const u64,
+        req_nr_r: []const u64,
+        order_req_b: []const u32,
+        order_req_nr_b: []const u32,
+        order_req_r: []const u32,
+        order_req_nr_r: []const u32,
+
+        // Dynamic DFS state
+        status: []u8,
+        finishes: []f64,
+        streams: []u8,
+        rem_deps: []u32,
+        rem_uses: []u32,
+        occupied: [2]u32 = .{ invalid, invalid },
+        running_list: [2]u32 = .{ invalid, invalid },
+        running_len: usize = 0,
+        ready_list: std.ArrayList(u32) = .empty,
+        live_list: std.ArrayList(u32) = .empty,
+        rem_excl_work: [2]f64 = .{ 0.0, 0.0 },
+        live_bytes: u64 = 0,
+        live_regs: u32 = 0,
+        live_vals: u32 = 0,
+        pinned_live_bytes: u128 = 0,
+        pinned_live_regs: u64 = 0,
+
+        // Scratch & memo
+        memo: MemoMap = .empty,
+        key_scratch: std.ArrayList(u64) = .empty,
+        ready_scratch: std.ArrayList(u32) = .empty,
+        undo_freed_stack: std.ArrayList(u32) = .empty,
+        undo_unblocked_stack: std.ArrayList(u32) = .empty,
+        traces: std.ArrayList(TraceNode) = .empty,
+        tmp_starts: []f64,
+        tmp_finishes: []f64,
+        tmp_streams: []u8,
+        tmp_order: []u32,
+        tmp_pos: []u32,
+
+        // Verified Pareto frontier & diagnostics
+        frontier: *std.ArrayList(ParetoSchedulePoint),
+        search_states: usize = 0,
+        hit_limit: bool = false,
+        precision_fallback: bool = false,
+        frontier_truncated: bool = false,
+        pruned_dominated: usize = 0,
+        pruned_budget: usize = 0,
+
+        inline fn addRunning(self: *@This(), u: u32) void {
+            self.running_list[self.running_len] = u;
+            self.running_len += 1;
+        }
+        inline fn removeRunning(self: *@This(), u: u32) void {
+            for (0..self.running_len) |i| {
+                if (self.running_list[i] == u) {
+                    self.running_len -= 1;
+                    self.running_list[i] = self.running_list[self.running_len];
+                    self.running_list[self.running_len] = invalid;
+                    return;
+                }
+            }
+            unreachable;
+        }
+        inline fn removeReady(self: *@This(), u: u32) void {
+            for (self.ready_list.items, 0..) |v, i| {
+                if (v == u) {
+                    _ = self.ready_list.swapRemove(i);
+                    return;
+                }
+            }
+            unreachable;
+        }
+        inline fn removeLive(self: *@This(), u: u32) void {
+            for (self.live_list.items, 0..) |v, i| {
+                if (v == u) {
+                    _ = self.live_list.swapRemove(i);
+                    return;
+                }
+            }
+            unreachable;
+        }
+
+        fn computeMakespanLB(self: *const @This(), now: f64) f64 {
+            var lb = now;
+            for (self.ready_list.items) |r| {
+                lb = @max(lb, paretoF64AddDown(now, self.min_tail[r]));
+            }
+            var stream_avail: [2]f64 = .{ now, now };
+            for (0..self.running_len) |i| {
+                const u = self.running_list[i];
+                lb = @max(lb, paretoF64AddDown(self.finishes[u], self.min_tail_after[u]));
+                stream_avail[self.streams[u]] = @max(stream_avail[self.streams[u]], self.finishes[u]);
+            }
+            for (0..self.config.num_streams) |s| {
+                lb = @max(lb, paretoF64AddDown(stream_avail[s], self.rem_excl_work[s]));
+            }
+            return lb;
+        }
+
+        fn computePeakBytesLB(self: *const @This(), peak_b: u64) u128 {
+            var lb: u128 = @max(@as(u128, peak_b), self.final_root_bytes);
+            for (self.order_req_b) |u| {
+                if (self.status[u] == 0) {
+                    lb = @max(lb, self.req_b[u]);
+                    break;
+                }
+            }
+            if (self.pinned_live_bytes > 0) {
+                for (self.order_req_nr_b) |u| {
+                    if (self.status[u] == 0) {
+                        lb = @max(lb, self.pinned_live_bytes + self.req_nr_b[u]);
+                        break;
+                    }
+                }
+            }
+            return lb;
+        }
+
+        fn computePeakRegsLB(self: *const @This(), peak_r: u32) u64 {
+            var lb: u64 = @max(@as(u64, peak_r), self.final_root_regs);
+            for (self.order_req_r) |u| {
+                if (self.status[u] == 0) {
+                    lb = @max(lb, self.req_r[u]);
+                    break;
+                }
+            }
+            if (self.pinned_live_regs > 0) {
+                for (self.order_req_nr_r) |u| {
+                    if (self.status[u] == 0) {
+                        lb = @max(lb, self.pinned_live_regs + self.req_nr_r[u]);
+                        break;
+                    }
+                }
+            }
+            return lb;
+        }
+
+        /// Sound strict-dominance check against verified incumbent frontier points ONLY.
+        /// Never prunes exact primary ties so secondary tie-breaking remains 100% exact.
+        fn isDominatedByFrontier(self: *const @This(), lb_mk: f64, lb_b: u128, lb_r: u64) bool {
+            if (!self.config.enable_dominance_pruning) return false;
+            for (self.frontier.items) |*pt| {
+                const pm = pt.metrics;
+                if (@as(u128, pm.peak_bytes) > lb_b) continue;
+                if (self.config.objectives == .makespan_scratch_regs and @as(u64, pm.peak_regs) > lb_r) continue;
+                const lb_tol = paretoScaledMkTol(self.n, @max(pm.makespan, lb_mk));
+                const lb_minus_tol = lb_mk - lb_tol;
+                if (pm.makespan < lb_minus_tol) return true;
+                if (pm.makespan <= lb_minus_tol) {
+                    const strict_res = switch (self.config.objectives) {
+                        .makespan_scratch => @as(u128, pm.peak_bytes) < lb_b,
+                        .makespan_scratch_regs => @as(u128, pm.peak_bytes) < lb_b or @as(u64, pm.peak_regs) < lb_r,
+                    };
+                    if (strict_res) return true;
+                }
+            }
+            return false;
+        }
+
+        fn buildFrontierKey(self: *@This(), completed: usize, now: f64, fin: *[2]f64) Allocator.Error![]const u64 {
+            fin.* = @splat(0.0);
+            self.key_scratch.clearRetainingCapacity();
+            try self.key_scratch.append(self.a, @intCast(completed));
+            try self.key_scratch.append(self.a, (@as(u64, @intCast(self.running_len)) << 32) | @as(u64, @intCast(self.ready_list.items.len)));
+
+            var act_ids: [2]u32 = undefined;
+            for (0..self.running_len) |i| act_ids[i] = self.running_list[i];
+            if (self.running_len == 2 and act_ids[0] > act_ids[1]) {
+                const tmp = act_ids[0];
+                act_ids[0] = act_ids[1];
+                act_ids[1] = tmp;
+            }
+            for (0..self.running_len) |i| {
+                const u = act_ids[i];
+                const rem_t: f64 = @max(0.0, self.finishes[u] - now);
+                fin[i] = self.finishes[u];
+                const meta: u64 = (@as(u64, u) << 32) | @as(u64, self.streams[u]);
+                try self.key_scratch.append(self.a, meta);
+                try self.key_scratch.append(self.a, @bitCast(rem_t));
+            }
+
+            const rstart = self.key_scratch.items.len;
+            for (self.ready_list.items) |r| try self.key_scratch.append(self.a, r);
+            std.mem.sort(u64, self.key_scratch.items[rstart..], {}, std.sort.asc(u64));
+
+            try self.key_scratch.append(self.a, @as(u64, 0xfeed_0000_0000_0000) | @as(u64, @intCast(self.live_list.items.len)));
+            const lstart = self.key_scratch.items.len;
+            for (self.live_list.items) |v| try self.key_scratch.append(self.a, v);
+            std.mem.sort(u64, self.key_scratch.items[lstart..], {}, std.sort.asc(u64));
+            return self.key_scratch.items;
+        }
+
+        fn checkMemo(self: *@This(), completed: usize, now: f64, pb: u64, pr: u32, pv: u32) Allocator.Error!bool {
+            var fin: [2]f64 = undefined;
+            const key = try self.buildFrontierKey(completed, now, &fin);
+            const label = ParetoLabel{ .time = now, .fin = fin, .running_len = self.running_len, .peak_bytes = pb, .peak_regs = pr, .peak_vals = pv };
+            if (self.memo.getPtr(key)) |list| {
+                for (list.items) |prev| {
+                    if (ParetoLabel.dominates(prev, label)) return false;
+                }
+                if (self.config.max_states != 0 and self.search_states >= self.config.max_states) {
+                    self.hit_limit = true;
+                    return false;
+                }
+                var keep: usize = 0;
+                for (list.items) |prev| {
+                    if (!ParetoLabel.dominates(label, prev)) {
+                        list.items[keep] = prev;
+                        keep += 1;
+                    }
+                }
+                list.items.len = keep;
+                try list.append(self.a, label);
+                self.search_states += 1;
+                return true;
+            }
+            if (self.config.max_states != 0 and self.search_states >= self.config.max_states) {
+                self.hit_limit = true;
+                return false;
+            }
+            const owned = try self.a.dupe(u64, key);
+            var list: std.ArrayList(ParetoLabel) = .empty;
+            try list.append(self.a, label);
+            try self.memo.put(self.a, owned, list);
+            self.search_states += 1;
+            return true;
+        }
+
+        fn tryInsertVerifiedWitness(
+            self: *@This(),
+            starts: []const f64,
+            finishes: []const f64,
+            streams: []const u8,
+            order: []const u32,
+            approx_metrics: HwScheduleMetrics,
+            preverified: ?HwDagVerifiedMetrics,
+        ) HwDagRefineError!void {
+            // Fast-path skip if already dominated by an existing verified frontier point.
+            for (self.frontier.items) |*ex| {
+                if (paretoDominatesOrWinsTie(self.config.objectives, ex.metrics, approx_metrics)) return;
+            }
+
+            const mk_tol = paretoScaledMkTol(self.n, @max(self.config.makespan_budget, approx_metrics.makespan));
+            if (approx_metrics.peak_bytes > self.config.memory_budget or
+                approx_metrics.peak_regs > self.config.register_budget or
+                approx_metrics.peak_live_values > self.config.max_live_values or
+                (std.math.isFinite(self.config.makespan_budget) and approx_metrics.makespan > self.config.makespan_budget + mk_tol))
+            {
+                return;
+            }
+
+            const ver: HwDagVerifiedMetrics = if (preverified) |pv| pv else (verifyDagScheduleStrictOrdered(
+                L,
+                CF,
+                self.allocator,
+                self.cf,
+                self.dag,
+                starts,
+                finishes,
+                streams,
+                order,
+                self.config.num_streams,
+            ) catch |err| switch (err) {
+                // Extreme f64 dynamic-range cancellation on reordered launches: fail closed cleanly!
+                error.InvalidSchedule => {
+                    self.precision_fallback = true;
+                    return;
+                },
+                else => return err,
+            });
+
+            const ver_mk_tol = paretoScaledMkTol(self.n, @max(self.config.makespan_budget, ver.metrics.makespan));
+            if (ver.metrics.peak_bytes > self.config.memory_budget or
+                ver.metrics.peak_regs > self.config.register_budget or
+                ver.metrics.peak_live_values > self.config.max_live_values)
+            {
+                return error.InvalidSchedule;
+            }
+            if (std.math.isFinite(self.config.makespan_budget) and ver.metrics.makespan > self.config.makespan_budget + ver_mk_tol) {
+                self.precision_fallback = true;
+                return;
+            }
+
+            for (self.frontier.items) |*ex| {
+                if (paretoDominatesOrWinsTie(self.config.objectives, ex.metrics, ver.metrics)) return;
+            }
+
+            // Allocate owned slices AND reserve frontier capacity BEFORE mutating frontier (100% OOM-safe!).
+            const out_order = try self.allocator.dupe(u32, order);
+            var order_owned = true;
+            errdefer if (order_owned) self.allocator.free(out_order);
+
+            const out_lanes = try self.allocator.dupe(u8, streams);
+            var lanes_owned = true;
+            errdefer if (lanes_owned) self.allocator.free(out_lanes);
+
+            const out_starts = try self.allocator.dupe(f64, starts);
+            var starts_owned = true;
+            errdefer if (starts_owned) self.allocator.free(out_starts);
+
+            const out_ends = try self.allocator.dupe(f64, finishes);
+            var ends_owned = true;
+            errdefer if (ends_owned) self.allocator.free(out_ends);
+
+            try self.frontier.ensureUnusedCapacity(self.allocator, 1);
+
+            var keep: usize = 0;
+            for (self.frontier.items) |*ex| {
+                if (paretoDominatesOrWinsTie(self.config.objectives, ver.metrics, ex.metrics)) {
+                    ex.deinit(self.allocator);
+                } else {
+                    self.frontier.items[keep] = ex.*;
+                    keep += 1;
+                }
+            }
+            self.frontier.items.len = keep;
+
+            order_owned = false;
+            lanes_owned = false;
+            starts_owned = false;
+            ends_owned = false;
+            self.frontier.appendAssumeCapacity(.{
+                .metrics = ver.metrics,
+                .semantic_digest = ver.semantic_digest,
+                .order = out_order,
+                .lanes = out_lanes,
+                .start_times = out_starts,
+                .end_times = out_ends,
+                .witness_validated = true,
+            });
+
+            if (self.config.max_frontier_points != 0 and self.frontier.items.len > self.config.max_frontier_points) {
+                self.frontier_truncated = true;
+                std.mem.sort(ParetoSchedulePoint, self.frontier.items, {}, struct {
+                    fn lt(_: void, x: ParetoSchedulePoint, y: ParetoSchedulePoint) bool {
+                        return paretoBetterMetrics(x.metrics, y.metrics);
+                    }
+                }.lt);
+                for (self.frontier.items[self.config.max_frontier_points..]) |*dropped| {
+                    dropped.deinit(self.allocator);
+                }
+                self.frontier.items.len = self.config.max_frontier_points;
+            }
+        }
+
+        fn canonicalizeTmpOrder(self: *@This()) void {
+            for (self.tmp_order, 0..) |u, pos| self.tmp_pos[u] = @intCast(pos);
+            const OrderSort = struct {
+                st: []const f64,
+                fn_t: []const f64,
+                pos: []const u32,
+                fn lt(ctx: @This(), x: u32, y: u32) bool {
+                    if (ctx.st[x] != ctx.st[y]) return ctx.st[x] < ctx.st[y];
+                    const xz = ctx.fn_t[x] == ctx.st[x];
+                    const yz = ctx.fn_t[y] == ctx.st[y];
+                    if (xz != yz) return xz;
+                    return ctx.pos[x] < ctx.pos[y];
+                }
+            };
+            std.mem.sort(u32, self.tmp_order, OrderSort{ .st = self.tmp_starts, .fn_t = self.tmp_finishes, .pos = self.tmp_pos }, OrderSort.lt);
+        }
+
+        fn recordTraceWitness(self: *@This(), trace_idx: u32, metrics: HwScheduleMetrics) HwDagRefineError!void {
+            // Fast pre-check before walking trace.
+            for (self.frontier.items) |*ex| {
+                if (paretoDominatesOrWinsTie(self.config.objectives, ex.metrics, metrics)) return;
+            }
+            var cur = trace_idx;
+            var pos = self.n;
+            while (cur != invalid) {
+                pos -= 1;
+                const st = self.traces.items[cur].step;
+                self.tmp_starts[st.u] = st.start;
+                self.tmp_finishes[st.u] = st.finish;
+                self.tmp_streams[st.u] = st.stream;
+                self.tmp_order[pos] = st.u;
+                cur = self.traces.items[cur].prev;
+            }
+            std.debug.assert(pos == 0);
+            self.canonicalizeTmpOrder();
+            try self.tryInsertVerifiedWitness(self.tmp_starts, self.tmp_finishes, self.tmp_streams, self.tmp_order, metrics, null);
+        }
+
+        fn finishNode(self: *@This(), u: u32) Allocator.Error!FinishUndo {
+            var undo = FinishUndo{
+                .u = u,
+                .u_added_to_live = false,
+                .freed_base = self.undo_freed_stack.items.len,
+                .unblocked_base = self.undo_unblocked_stack.items.len,
+                .prev_bytes = self.live_bytes,
+                .prev_regs = self.live_regs,
+                .prev_vals = self.live_vals,
+            };
+
+            self.removeRunning(u);
+            self.occupied[self.streams[u]] = invalid;
+            self.status[u] = 2;
+
+            const mu = self.models[u];
+            self.live_bytes -= mu.scr_bytes;
+            self.live_regs -= mu.scr_regs;
+
+            for (self.deps[u]) |c| {
+                self.rem_uses[c] -= 1;
+                if (self.rem_uses[c] == 0 and !self.pinned[c]) {
+                    self.live_bytes -= self.models[c].out_bytes;
+                    self.live_regs -= self.models[c].out_regs;
+                    self.live_vals -= 1;
+                    self.removeLive(c);
+                    try self.undo_freed_stack.append(self.a, c);
+                }
+            }
+
+            if (self.rem_uses[u] == 0 and !self.pinned[u]) {
+                self.live_bytes -= mu.out_bytes;
+                self.live_regs -= mu.out_regs;
+                self.live_vals -= 1;
+            } else {
+                try self.live_list.append(self.a, u);
+                undo.u_added_to_live = true;
+            }
+
+            for (self.parents[u].items) |p| {
+                self.rem_deps[p] -= 1;
+                if (self.rem_deps[p] == 0) {
+                    try self.ready_list.append(self.a, p);
+                    try self.undo_unblocked_stack.append(self.a, p);
+                }
+            }
+            return undo;
+        }
+
+        fn undoFinishNode(self: *@This(), undo: *const FinishUndo) Allocator.Error!void {
+            const u = undo.u;
+            var ui = self.undo_unblocked_stack.items.len;
+            while (ui > undo.unblocked_base) {
+                ui -= 1;
+                self.removeReady(self.undo_unblocked_stack.items[ui]);
+            }
+            self.undo_unblocked_stack.items.len = undo.unblocked_base;
+            for (self.parents[u].items) |p| self.rem_deps[p] += 1;
+
+            if (undo.u_added_to_live) self.removeLive(u);
+
+            var fi = self.undo_freed_stack.items.len;
+            while (fi > undo.freed_base) {
+                fi -= 1;
+                try self.live_list.append(self.a, self.undo_freed_stack.items[fi]);
+            }
+            self.undo_freed_stack.items.len = undo.freed_base;
+            for (self.deps[u]) |c| self.rem_uses[c] += 1;
+
+            self.live_bytes = undo.prev_bytes;
+            self.live_regs = undo.prev_regs;
+            self.live_vals = undo.prev_vals;
+            self.status[u] = 1;
+            self.occupied[self.streams[u]] = u;
+            self.addRunning(u);
+        }
+
+        fn dfs(self: *@This(), now: f64, completed: usize, peak_b: u64, peak_r: u32, peak_v: u32, trace_idx: u32) HwDagRefineError!void {
+            if (completed == self.n) {
+                return self.recordTraceWitness(trace_idx, .{
+                    .makespan = now,
+                    .cost = self.total_cost,
+                    .peak_bytes = peak_b,
+                    .peak_regs = peak_r,
+                    .peak_live_values = peak_v,
+                });
+            }
+
+            // 1. Sound hard-budget lower-bound pruning.
+            const lb_mk = self.computeMakespanLB(now);
+            const lb_b = self.computePeakBytesLB(peak_b);
+            const lb_r = self.computePeakRegsLB(peak_r);
+
+            const b_mk_tol = paretoScaledMkTol(self.n, @max(self.config.makespan_budget, lb_mk));
+            if (lb_b > self.config.memory_budget or
+                lb_r > self.config.register_budget or
+                (std.math.isFinite(self.config.makespan_budget) and lb_mk - b_mk_tol > self.config.makespan_budget))
+            {
+                self.pruned_budget += 1;
+                return;
+            }
+
+            // 2. Sound strict-dominance branch-and-bound pruning against verified incumbent frontier!
+            if (self.isDominatedByFrontier(lb_mk, lb_b, lb_r)) {
+                self.pruned_dominated += 1;
+                return;
+            }
+
+            // 3. Birkhoff frontier memoization.
+            if (!try self.checkMemo(completed, now, peak_b, peak_r, peak_v)) return;
+
+            // Gather ready nodes sorted deterministically by `min_tail` descending.
+            const r_base = self.ready_scratch.items.len;
+            defer self.ready_scratch.items.len = r_base;
+            const r_len = self.ready_list.items.len;
+            try self.ready_scratch.appendSlice(self.a, self.ready_list.items);
+            const SortCtx = struct {
+                tail: []const f64,
+                fn lt(ctx: @This(), x: u32, y: u32) bool {
+                    if (ctx.tail[x] != ctx.tail[y]) return ctx.tail[x] > ctx.tail[y];
+                    return x < y;
+                }
+            };
+            std.mem.sort(u32, self.ready_scratch.items[r_base .. r_base + r_len], SortCtx{ .tail = self.min_tail }, SortCtx.lt);
+
+            var free_mask: u8 = 0;
+            for (0..self.config.num_streams) |s| {
+                if (self.occupied[s] == invalid) free_mask |= (@as(u8, 1) << @as(u3, @intCast(s)));
+            }
+
+            // Branch A: launch any ready node on any permitted free stream.
+            if (free_mask != 0) {
+                for (0..r_len) |ri| {
+                    const u = self.ready_scratch.items[r_base + ri];
+                    const mu = self.models[u];
+                    const allowed_free = mu.stream_mask & free_mask;
+                    if (allowed_free == 0) continue;
+
+                    const new_b_128: u128 = @as(u128, self.live_bytes) + mu.scr_bytes + mu.out_bytes;
+                    if (new_b_128 > self.config.memory_budget) {
+                        self.pruned_budget += 1;
+                        continue;
+                    }
+                    const new_r_64: u64 = @as(u64, self.live_regs) + mu.scr_regs + mu.out_regs;
+                    if (new_r_64 > self.config.register_budget) {
+                        self.pruned_budget += 1;
+                        continue;
+                    }
+                    const new_v: u32 = self.live_vals + 1;
+                    if (new_v > self.config.max_live_values) {
+                        self.pruned_budget += 1;
+                        continue;
+                    }
+                    if (!paretoIsDurationRepresentable(now, mu.duration)) {
+                        self.precision_fallback = true;
+                        continue;
+                    }
+
+                    const s: u8 = @intCast(@ctz(allowed_free));
+                    const fin = now + mu.duration;
+                    const excl_s = self.excl_stream[u];
+
+                    self.removeReady(u);
+                    self.status[u] = 1;
+                    self.finishes[u] = fin;
+                    self.streams[u] = s;
+                    self.occupied[s] = u;
+                    self.addRunning(u);
+                    const prev_excl = if (excl_s < 2) self.rem_excl_work[excl_s] else 0.0;
+                    if (excl_s < 2) self.rem_excl_work[excl_s] = paretoF64SubDownNonNeg(prev_excl, mu.duration);
+
+                    const prev_b = self.live_bytes;
+                    const prev_r = self.live_regs;
+                    const prev_v = self.live_vals;
+                    const prev_pin_b = self.pinned_live_bytes;
+                    const prev_pin_r = self.pinned_live_regs;
+                    self.live_bytes = @intCast(new_b_128);
+                    self.live_regs = @intCast(new_r_64);
+                    self.live_vals = new_v;
+                    if (self.pinned[u]) {
+                        self.pinned_live_bytes += mu.out_bytes;
+                        self.pinned_live_regs += mu.out_regs;
+                    }
+
+                    const next_pb = @max(peak_b, self.live_bytes);
+                    const next_pr = @max(peak_r, self.live_regs);
+                    const next_pv = @max(peak_v, self.live_vals);
+
+                    const tid: u32 = @intCast(self.traces.items.len);
+                    try self.traces.append(self.a, .{
+                        .prev = trace_idx,
+                        .step = .{ .u = u, .start = now, .finish = fin, .stream = s },
+                    });
+
+                    if (mu.duration == 0.0) {
+                        const fundo = try self.finishNode(u);
+                        try self.dfs(now, completed + 1, next_pb, next_pr, next_pv, tid);
+                        try self.undoFinishNode(&fundo);
+                    } else {
+                        try self.dfs(now, completed, next_pb, next_pr, next_pv, tid);
+                    }
+
+                    // Restore exact state on backtrack.
+                    self.pinned_live_bytes = prev_pin_b;
+                    self.pinned_live_regs = prev_pin_r;
+                    self.live_bytes = prev_b;
+                    self.live_regs = prev_r;
+                    self.live_vals = prev_v;
+                    if (excl_s < 2) self.rem_excl_work[excl_s] = prev_excl;
+                    self.removeRunning(u);
+                    self.occupied[s] = invalid;
+                    self.status[u] = 0;
+                    try self.ready_list.append(self.a, u);
+                }
+            }
+
+            // Branch B: advance simulation clock to earliest running finish (deliberate idling supported!).
+            if (self.running_len > 0) {
+                var next_t = std.math.inf(f64);
+                for (0..self.running_len) |i| {
+                    const f_t = self.finishes[self.running_list[i]];
+                    if (f_t < next_t) next_t = f_t;
+                }
+                var fin_nodes: [2]u32 = undefined;
+                var fin_len: usize = 0;
+                for (0..self.running_len) |i| {
+                    const u = self.running_list[i];
+                    if (self.finishes[u] == next_t) {
+                        fin_nodes[fin_len] = u;
+                        fin_len += 1;
+                    }
+                }
+                if (fin_len == 2 and fin_nodes[0] > fin_nodes[1]) {
+                    const tmp = fin_nodes[0];
+                    fin_nodes[0] = fin_nodes[1];
+                    fin_nodes[1] = tmp;
+                }
+                var undos: [2]FinishUndo = undefined;
+                for (0..fin_len) |i| undos[i] = try self.finishNode(fin_nodes[i]);
+                try self.dfs(next_t, completed + fin_len, peak_b, peak_r, peak_v, trace_idx);
+                var ui = fin_len;
+                while (ui > 0) {
+                    ui -= 1;
+                    try self.undoFinishNode(&undos[ui]);
+                }
+            }
+        }
+
+        const WarmMode = enum { critical_path, mem_relief, reg_relief };
+
+        fn runWarmStartPass(self: *@This(), mode: WarmMode) HwDagRefineError!void {
+            const g_status = try self.a.alloc(u8, self.n);
+            @memset(g_status, 0);
+            const g_rem_deps = try self.a.alloc(u32, self.n);
+            const g_rem_uses = try self.a.alloc(u32, self.n);
+            var g_ready: std.ArrayList(u32) = .empty;
+            for (0..self.n) |u| {
+                g_rem_deps[u] = @intCast(self.deps[u].len);
+                g_rem_uses[u] = @intCast(self.parents[u].items.len);
+                if (g_rem_deps[u] == 0) try g_ready.append(self.a, @intCast(u));
+            }
+            var g_occ: [2]u32 = .{ invalid, invalid };
+            var g_run: [2]u32 = .{ invalid, invalid };
+            var g_run_len: usize = 0;
+
+            var now: f64 = 0.0;
+            var live_b: u64 = 0;
+            var live_r: u32 = 0;
+            var live_v: u32 = 0;
+            var peak_b: u64 = 0;
+            var peak_r: u32 = 0;
+            var peak_v: u32 = 0;
+            var step_pos: usize = 0;
+
+            const finishGreedy = struct {
+                fn run(
+                    eng: anytype,
+                    u: u32,
+                    st: []u8,
+                    rd: []u32,
+                    ru: []u32,
+                    rdy: *std.ArrayList(u32),
+                    occ: *[2]u32,
+                    rn: *[2]u32,
+                    rn_len: *usize,
+                    lb: *u64,
+                    lr: *u32,
+                    lv: *u32,
+                ) Allocator.Error!void {
+                    for (0..rn_len.*) |i| {
+                        if (rn[i] == u) {
+                            rn_len.* -= 1;
+                            rn[i] = rn[rn_len.*];
+                            rn[rn_len.*] = invalid;
+                            break;
+                        }
+                    }
+                    occ[eng.tmp_streams[u]] = invalid;
+                    st[u] = 2;
+                    const mu = eng.models[u];
+                    lb.* -= mu.scr_bytes;
+                    lr.* -= mu.scr_regs;
+                    for (eng.deps[u]) |c| {
+                        ru[c] -= 1;
+                        if (ru[c] == 0 and !eng.pinned[c]) {
+                            lb.* -= eng.models[c].out_bytes;
+                            lr.* -= eng.models[c].out_regs;
+                            lv.* -= 1;
+                        }
+                    }
+                    if (ru[u] == 0 and !eng.pinned[u]) {
+                        lb.* -= mu.out_bytes;
+                        lr.* -= mu.out_regs;
+                        lv.* -= 1;
+                    }
+                    for (eng.parents[u].items) |p| {
+                        rd[p] -= 1;
+                        if (rd[p] == 0) try rdy.append(eng.a, p);
+                    }
+                }
+            }.run;
+
+            while (step_pos < self.n or g_run_len > 0) {
+                var free_mask: u8 = 0;
+                for (0..self.config.num_streams) |s| {
+                    if (g_occ[s] == invalid) free_mask |= (@as(u8, 1) << @as(u3, @intCast(s)));
+                }
+                var launched = false;
+                if (free_mask != 0 and g_ready.items.len > 0) {
+                    var best_ri: ?usize = null;
+                    var best_score_i128: i128 = std.math.maxInt(i128);
+                    var best_tail: f64 = -1.0;
+                    for (g_ready.items, 0..) |u, ri| {
+                        const mu = self.models[u];
+                        if ((mu.stream_mask & free_mask) == 0) continue;
+                        if (!paretoIsDurationRepresentable(now, mu.duration)) continue;
+                        const nb: u128 = @as(u128, live_b) + mu.scr_bytes + mu.out_bytes;
+                        const nr: u64 = @as(u64, live_r) + mu.scr_regs + mu.out_regs;
+                        if (nb > self.config.memory_budget or nr > self.config.register_budget or live_v + 1 > self.config.max_live_values) continue;
+
+                        if (std.math.isFinite(self.config.makespan_budget)) {
+                            const est = paretoF64AddDown(now, self.min_tail[u]);
+                            const est_tol = paretoScaledMkTol(self.n, @max(self.config.makespan_budget, est));
+                            if (est - est_tol > self.config.makespan_budget) continue;
+                        }
+
+                        var freed_b: i128 = 0;
+                        var freed_r: i128 = 0;
+                        for (self.deps[u]) |c| {
+                            if (g_rem_uses[c] == 1 and !self.pinned[c]) {
+                                freed_b += @intCast(self.models[c].out_bytes);
+                                freed_r += @intCast(self.models[c].out_regs);
+                            }
+                        }
+                        const score: i128 = switch (mode) {
+                            .critical_path => 0,
+                            .mem_relief => @as(i128, mu.scr_bytes) + @as(i128, mu.out_bytes) - freed_b,
+                            .reg_relief => @as(i128, mu.scr_regs) + @as(i128, mu.out_regs) - freed_r,
+                        };
+                        const better = switch (mode) {
+                            .critical_path => (best_ri == null or self.min_tail[u] > best_tail),
+                            .mem_relief, .reg_relief => (best_ri == null or score < best_score_i128 or (score == best_score_i128 and self.min_tail[u] > best_tail)),
+                        };
+                        if (better) {
+                            best_ri = ri;
+                            best_score_i128 = score;
+                            best_tail = self.min_tail[u];
+                        }
+                    }
+
+                    if (best_ri) |ri| {
+                        const u = g_ready.swapRemove(ri);
+                        const mu = self.models[u];
+                        const s: u8 = @intCast(@ctz(mu.stream_mask & free_mask));
+                        const fin = now + mu.duration;
+                        self.tmp_starts[u] = now;
+                        self.tmp_finishes[u] = fin;
+                        self.tmp_streams[u] = s;
+                        self.tmp_order[step_pos] = u;
+                        step_pos += 1;
+
+                        g_status[u] = 1;
+                        g_occ[s] = u;
+                        g_run[g_run_len] = u;
+                        g_run_len += 1;
+                        live_b += mu.scr_bytes + mu.out_bytes;
+                        live_r += mu.scr_regs + mu.out_regs;
+                        live_v += 1;
+                        peak_b = @max(peak_b, live_b);
+                        peak_r = @max(peak_r, live_r);
+                        peak_v = @max(peak_v, live_v);
+
+                        if (mu.duration == 0.0) {
+                            try finishGreedy(self, u, g_status, g_rem_deps, g_rem_uses, &g_ready, &g_occ, &g_run, &g_run_len, &live_b, &live_r, &live_v);
+                        }
+                        launched = true;
+                    }
+                }
+                if (launched) continue;
+                if (g_run_len == 0) return;
+
+                var next_t = std.math.inf(f64);
+                for (0..g_run_len) |i| next_t = @min(next_t, self.tmp_finishes[g_run[i]]);
+                now = next_t;
+                var fin_nodes: [2]u32 = undefined;
+                var fin_len: usize = 0;
+                for (0..g_run_len) |i| {
+                    if (self.tmp_finishes[g_run[i]] == next_t) {
+                        fin_nodes[fin_len] = g_run[i];
+                        fin_len += 1;
+                    }
+                }
+                if (fin_len == 2 and fin_nodes[0] > fin_nodes[1]) {
+                    const tmp = fin_nodes[0];
+                    fin_nodes[0] = fin_nodes[1];
+                    fin_nodes[1] = tmp;
+                }
+                for (0..fin_len) |i| {
+                    try finishGreedy(self, fin_nodes[i], g_status, g_rem_deps, g_rem_uses, &g_ready, &g_occ, &g_run, &g_run_len, &live_b, &live_r, &live_v);
+                }
+            }
+
+            if (step_pos != self.n) return;
+            self.canonicalizeTmpOrder();
+            try self.tryInsertVerifiedWitness(self.tmp_starts, self.tmp_finishes, self.tmp_streams, self.tmp_order, .{
+                .makespan = now,
+                .cost = self.total_cost,
+                .peak_bytes = peak_b,
+                .peak_regs = peak_r,
+                .peak_live_values = peak_v,
+            }, null);
+        }
+    };
+
+    const status = try a.alloc(u8, n);
+    @memset(status, 0);
+    const finishes = try a.alloc(f64, n);
+    @memset(finishes, 0.0);
+    const streams = try a.alloc(u8, n);
+    @memset(streams, 0);
+    const rem_deps = try a.alloc(u32, n);
+    const rem_uses = try a.alloc(u32, n);
+
+    var eng = ParetoEngine{
+        .allocator = allocator,
+        .a = a,
+        .dag = dag,
+        .cf = cf,
+        .config = config,
+        .n = n,
+        .total_cost = total_cost,
+        .models = models,
+        .pinned = pinned,
+        .deps = deps,
+        .parents = parents,
+        .min_tail = min_tail,
+        .min_tail_after = min_tail_after,
+        .excl_stream = excl_stream,
+        .final_root_bytes = final_root_bytes,
+        .final_root_regs = final_root_regs,
+        .req_b = req_b,
+        .req_nr_b = req_nr_b,
+        .req_r = req_r,
+        .req_nr_r = req_nr_r,
+        .order_req_b = order_req_b,
+        .order_req_nr_b = order_req_nr_b,
+        .order_req_r = order_req_r,
+        .order_req_nr_r = order_req_nr_r,
+        .status = status,
+        .finishes = finishes,
+        .streams = streams,
+        .rem_deps = rem_deps,
+        .rem_uses = rem_uses,
+        .rem_excl_work = init_rem_excl,
+        .tmp_starts = try a.alloc(f64, n),
+        .tmp_finishes = try a.alloc(f64, n),
+        .tmp_streams = try a.alloc(u8, n),
+        .tmp_order = try a.alloc(u32, n),
+        .tmp_pos = try a.alloc(u32, n),
+        .frontier = &frontier,
+    };
+
+    for (0..n) |u| {
+        rem_deps[u] = @intCast(deps[u].len);
+        rem_uses[u] = @intCast(parents[u].items.len);
+        if (rem_deps[u] == 0) try eng.ready_list.append(a, @intCast(u));
+    }
+
+    // 3. Seed verified baseline (if provided), then warm-start corner passes to accelerate dominance pruning.
+    if (baseline_seed) |bs| {
+        try eng.tryInsertVerifiedWitness(bs.starts, bs.finishes, bs.streams, bs.order, bs.ver.metrics, bs.ver);
+    }
+    try eng.runWarmStartPass(.critical_path);
+    try eng.runWarmStartPass(.mem_relief);
+    if (config.objectives == .makespan_scratch_regs) {
+        try eng.runWarmStartPass(.reg_relief);
+    }
+
+    // 4. Exact / bounded multi-objective Birkhoff-frontier Pareto branch-and-bound DFS!
+    try eng.dfs(0.0, 0, 0, 0, 0, invalid);
+
+    // 5. Deterministically sort verified pairwise non-dominated frontier ascending.
+    std.mem.sort(ParetoSchedulePoint, frontier.items, {}, struct {
+        fn lt(_: void, x: ParetoSchedulePoint, y: ParetoSchedulePoint) bool {
+            return paretoBetterMetrics(x.metrics, y.metrics);
+        }
+    }.lt);
+
+    const any_hit = eng.hit_limit or eng.frontier_truncated;
+    const exact = (config.max_states == 0) and
+        !any_hit and
+        !eng.precision_fallback and
+        !eng.frontier_truncated and
+        config.num_streams <= 2;
+
+    const owned_points = try frontier.toOwnedSlice(allocator);
+    return .{
+        .points = owned_points,
+        .is_exact = exact,
+        .search_complete = exact,
+        .hit_limit = any_hit,
+        .precision_fallback = eng.precision_fallback,
+        .frontier_truncated = eng.frontier_truncated,
+        .search_states = eng.search_states,
+        .pruned_dominated = eng.pruned_dominated,
+        .pruned_budget = eng.pruned_budget,
+    };
+}
+
+/// Computes the strictly verified non-dominated multi-objective Pareto schedule frontier
+/// over `(makespan, peak_bytes)` (2D) or `(makespan, peak_bytes, peak_regs)` (3D) for a fixed
+/// `DagExpr(L)` using sound dominance-based branch-and-bound with Knuth `TwoSum` downward-safe
+/// makespan lower bounds and resource lower bounds.
+pub fn solveFixedDagParetoSchedule(
+    comptime L: type,
+    comptime CF: type,
+    allocator: Allocator,
+    dag: *const lang.DagExpr(L),
+    cf: *const CF,
+    config: ParetoScheduleConfig,
+) HwDagRefineError!ParetoScheduleResult {
+    return solveFixedDagParetoScheduleImpl(L, CF, allocator, dag, cf, config, null);
+}
+
+/// Strictly verifies a caller-provided baseline schedule fail-closed (`verifyDagScheduleStrict`),
+/// seeds the incumbent frontier with it (guaranteeing monotonic non-worsening), and enumerates
+/// the verified non-dominated multi-objective Pareto frontier for `dag` under `config`.
+pub fn refineDagHardwareParetoSchedule(
+    comptime L: type,
+    comptime CF: type,
+    allocator: Allocator,
+    dag: *const lang.DagExpr(L),
+    cf: *const CF,
+    base_starts: []const f64,
+    base_finishes: []const f64,
+    base_streams: []const u8,
+    config: ParetoScheduleConfig,
+) HwDagRefineError!ParetoScheduleResult {
+    return refineDagHardwareParetoScheduleWithBaseOrder(
+        L,
+        CF,
+        allocator,
+        dag,
+        cf,
+        base_starts,
+        base_finishes,
+        base_streams,
+        null,
+        config,
+    );
+}
+
+pub fn refineDagHardwareParetoScheduleWithBaseOrder(
+    comptime L: type,
+    comptime CF: type,
+    allocator: Allocator,
+    dag: *const lang.DagExpr(L),
+    cf: *const CF,
+    base_starts: []const f64,
+    base_finishes: []const f64,
+    base_streams: []const u8,
+    base_order_hint: ?[]const u32,
+    config: ParetoScheduleConfig,
+) HwDagRefineError!ParetoScheduleResult {
+    if (config.num_streams == 0 or config.num_streams > 2) return error.InvalidStreams;
+    const n = dag.nodes.items.len;
+    if (n == 0 or dag.roots.items.len == 0) return error.InvalidGraph;
+    if (config.max_vertices == 0 or n > config.max_vertices) return error.GraphTooLarge;
+    if (std.math.isNan(config.makespan_budget) or config.makespan_budget == -std.math.inf(f64)) return error.InvalidCost;
+    if (config.makespan_budget < 0.0) return error.InfeasibleBudget;
+
+    const base_order = try allocator.alloc(u32, n);
+    defer allocator.free(base_order);
+    const base_ver = try verifyDagScheduleStrictImpl(
+        L,
+        CF,
+        allocator,
+        cf,
+        dag,
+        base_starts,
+        base_finishes,
+        base_streams,
+        base_order_hint,
+        config.num_streams,
+        base_order,
+    );
+    const budget_tol = paretoScaledMkTol(n, @max(config.makespan_budget, base_ver.metrics.makespan));
+    if (base_ver.metrics.peak_bytes > config.memory_budget or
+        base_ver.metrics.peak_regs > config.register_budget or
+        base_ver.metrics.peak_live_values > config.max_live_values or
+        (std.math.isFinite(config.makespan_budget) and base_ver.metrics.makespan > config.makespan_budget + budget_tol))
+    {
+        return error.InfeasibleBudget;
+    }
+
+    return solveFixedDagParetoScheduleImpl(L, CF, allocator, dag, cf, config, .{
+        .starts = base_starts,
+        .finishes = base_finishes,
+        .streams = base_streams,
+        .order = base_order,
+        .ver = base_ver,
+    });
 }

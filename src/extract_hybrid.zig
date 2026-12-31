@@ -7121,6 +7121,14 @@ pub const HybridHwCoSelectError = HybridHwRefineError || error{
     EGraphNotClean,
 };
 
+pub const HybridHwParetoMode = enum {
+    /// G33 default: compute the single optimal-makespan schedule per candidate DAG.
+    per_dag_min_makespan,
+    /// G34 true multi-objective: compute the full non-dominated Pareto schedule frontier
+    /// per candidate DAG (including the baseline DAG) and merge into the global frontier.
+    full_multi_objective,
+};
+
 pub const HybridHwCoSelectConfig = struct {
     /// Number of concurrent non-preemptive hardware streams (`1` or `2`).
     num_streams: u8 = 2,
@@ -7150,6 +7158,18 @@ pub const HybridHwCoSelectConfig = struct {
     max_frontier_points: usize = 32,
     /// Maximum supported DAG vertex count per candidate.
     max_vertices: usize = 4096,
+    /// Per-DAG scheduling mode: G33 `.per_dag_min_makespan` (default) or G34 `.full_multi_objective`.
+    pareto_mode: HybridHwParetoMode = .per_dag_min_makespan,
+    /// Pareto dominance axes used when `pareto_mode == .full_multi_objective`.
+    pareto_objectives: hw_sched.ParetoObjectives = .makespan_scratch,
+    /// Maximum non-dominated Pareto schedules retained per candidate DAG in `.full_multi_objective`
+    /// (`0` = unbounded per candidate DAG).
+    per_dag_max_frontier_points: usize = 32,
+    /// Optional override for per-candidate state budget in `.full_multi_objective`
+    /// (`null` = inherit `max_states_per_candidate`; `0` = unbounded exact search).
+    per_dag_max_states: ?usize = null,
+    /// Enable sound dominance-based B&B pruning in `.full_multi_objective` per-DAG search.
+    enable_dominance_pruning: bool = true,
 };
 
 pub fn HybridHwCoSelectPoint(comptime Language: type) type {
@@ -7199,11 +7219,12 @@ pub fn HybridHwCoSelectResult(comptime Language: type) type {
         total_search_states: usize,
         /// True ONLY when the ENTIRE reachable shared-DAG acyclic choice space of `egraph` was
         /// exhaustively enumerated (no choice-class, candidate, vertex, alias, or frontier truncation)
-        /// AND EVERY candidate's fixed-DAG schedule search ran unbounded (`max_states_per_candidate == 0`)
-        /// without hitting a state limit or `f64` precision fallback.
-        /// When true, `points[0]` (`best_metrics`) is certified globally optimal over all reachable
-        /// shared acyclic DAG × `1..2`-stream non-preemptive out-of-place schedules under the effective
-        /// hard resource budgets.
+        /// AND EVERY candidate's fixed-DAG schedule search ran unbounded (`max_states_per_candidate == 0`,
+        /// or the effective `per_dag_max_states == 0` in full mode) without a state limit or `f64` fallback.
+        /// In default mode, this certifies the globally optimal `points[0]` (`best_metrics`) and a frontier
+        /// over per-DAG minimum-makespan schedules. In full mode, it certifies the complete Pareto frontier
+        /// on the selected objectives over all reachable shared acyclic DAG × `1..2`-stream non-preemptive
+        /// out-of-place schedules under the effective hard resource budgets.
         is_exact: bool,
         /// Same strict global completeness guarantee as `is_exact`.
         search_complete: bool,
@@ -7220,6 +7241,14 @@ pub fn HybridHwCoSelectResult(comptime Language: type) type {
         switched_choice: bool,
         /// Always true on returned results (fail-closed verification on baseline and every emitted point).
         witness_validated: bool,
+        /// True when either a per-DAG or global Pareto frontier hit its point cap and evicted points.
+        frontier_truncated: bool = false,
+        /// True when any candidate schedule encountered IEEE-754 `f64` dynamic-range fallback.
+        precision_fallback: bool = false,
+        /// Total partial states pruned by incumbent Pareto dominance in `.full_multi_objective` mode.
+        pruned_dominated: usize = 0,
+        /// Total partial states/transitions pruned by hard budgets in `.full_multi_objective` mode.
+        pruned_budget: usize = 0,
 
         pub fn deinit(self: *@This(), allocator: Allocator) void {
             for (self.points) |*pt| pt.deinit(allocator);
@@ -7419,6 +7448,11 @@ pub noinline fn refineHybridHwCoSelect(
         base_node_enode_pos,
     );
 
+    const eff_dag_states = if (config.pareto_mode == .full_multi_objective)
+        (config.per_dag_max_states orelse config.max_states_per_candidate)
+    else
+        config.max_states_per_candidate;
+
     // 2. Strictly verify & refine the single-DAG baseline via G32 under the exact same budgets.
     var g32_base = try refineHybridHwSchedule(Language, HwCostFn, allocator, baseline, cost_fn, .{
         .num_streams = config.num_streams,
@@ -7427,7 +7461,7 @@ pub noinline fn refineHybridHwCoSelect(
         .max_live_values = config.max_live_values,
         .makespan_budget = config.makespan_budget,
         .cap_to_incumbent_peaks = config.cap_to_incumbent_peaks,
-        .max_states = config.max_states_per_candidate,
+        .max_states = eff_dag_states,
         .max_vertices = config.max_vertices,
     });
     var g32_base_owned = true;
@@ -7720,23 +7754,146 @@ pub noinline fn refineHybridHwCoSelect(
         is_active_choice[dm.cls] = true;
     }
 
-    // 8. Seed verified Pareto frontier with `g32_base` (transfers ownership of `g32_base.point`).
+    const cloneDag = struct {
+        fn run(alloc: Allocator, src: *const lang_mod.DagExpr(Language)) Allocator.Error!lang_mod.DagExpr(Language) {
+            var d = lang_mod.DagExpr(Language){};
+            errdefer d.deinit(alloc);
+            try d.nodes.ensureTotalCapacity(alloc, src.nodes.items.len);
+            for (src.nodes.items) |nd| {
+                const cp = try lang_mod.cloneNode(Language, nd, alloc);
+                d.nodes.appendAssumeCapacity(cp);
+            }
+            try d.roots.appendSlice(alloc, src.roots.items);
+            return d;
+        }
+    }.run;
+
+    const pareto_cfg = hw_sched.ParetoScheduleConfig{
+        .num_streams = config.num_streams,
+        .memory_budget = eff_mem,
+        .register_budget = eff_reg,
+        .max_live_values = eff_val,
+        .makespan_budget = config.makespan_budget,
+        .objectives = config.pareto_objectives,
+        .max_states = eff_dag_states,
+        .max_frontier_points = config.per_dag_max_frontier_points,
+        .max_vertices = config.max_vertices,
+        .enable_dominance_pruning = config.enable_dominance_pruning,
+    };
+
+    // 8. Seed verified Pareto frontier from the baseline DAG.
     var frontier: std.ArrayList(HybridHwCoSelectPoint(Language)) = .empty;
     errdefer {
         for (frontier.items) |*pt| pt.deinit(allocator);
         frontier.deinit(allocator);
     }
-    try frontier.ensureTotalCapacity(allocator, 4);
-    frontier.appendAssumeCapacity(.{
-        .point = g32_base.point,
-        .metrics = g32_base.refined_metrics,
-        .semantic_digest = g32_base.semantic_digest,
-        .switched_choice = false,
-        .fixed_dag_exact = g32_base.fixed_dag_exact,
-        .witness_validated = true,
-    });
-    // Ownership moved into `frontier[0]`; prevent double-free by `errdefer g32_base.deinit`.
-    g32_base_owned = false;
+
+    var init_search_states: usize = g32_base.search_states;
+    var init_all_exact: bool = g32_base.fixed_dag_exact;
+    var init_hit_limit: bool = g32_base.hit_limit;
+    var init_frontier_truncated: bool = false;
+    var init_precision_fallback: bool = (eff_dag_states == 0) and !g32_base.hit_limit and !g32_base.fixed_dag_exact;
+    var init_pruned_dominated: usize = 0;
+    var init_pruned_budget: usize = 0;
+
+    if (config.pareto_mode == .per_dag_min_makespan) {
+        try frontier.ensureTotalCapacity(allocator, 4);
+        frontier.appendAssumeCapacity(.{
+            .point = g32_base.point,
+            .metrics = g32_base.refined_metrics,
+            .semantic_digest = g32_base.semantic_digest,
+            .switched_choice = false,
+            .fixed_dag_exact = g32_base.fixed_dag_exact,
+            .witness_validated = true,
+        });
+        g32_base_owned = false;
+    } else {
+        // G34 `.full_multi_objective`: compute the full multi-objective Pareto schedule frontier
+        // of `baseline.dag` (seeded with `g32_base`'s verified schedule) so secondary lower-scratch /
+        // lower-reg schedules on the baseline DAG itself are never missed!
+        const b_s = try aa.alloc(f64, base_n);
+        const b_f = try aa.alloc(f64, base_n);
+        const b_l = try aa.alloc(u8, base_n);
+        const b_ord = try aa.alloc(u32, base_n);
+        for (g32_base.point.schedule, 0..) |op, pos| {
+            b_s[op.node_idx] = op.start_time;
+            b_f[op.node_idx] = op.end_time;
+            b_l[op.node_idx] = op.stream;
+            b_ord[pos] = op.node_idx;
+        }
+        var base_pareto = try hw_sched.refineDagHardwareParetoScheduleWithBaseOrder(
+            Language,
+            HwCostFn,
+            allocator,
+            &g32_base.point.dag,
+            cost_fn,
+            b_s,
+            b_f,
+            b_l,
+            b_ord,
+            pareto_cfg,
+        );
+        defer base_pareto.deinit(allocator);
+
+        init_search_states = base_pareto.search_states;
+        init_all_exact = base_pareto.is_exact;
+        init_hit_limit = base_pareto.hit_limit;
+        init_frontier_truncated = base_pareto.frontier_truncated;
+        init_precision_fallback = base_pareto.precision_fallback;
+        init_pruned_dominated = base_pareto.pruned_dominated;
+        init_pruned_budget = base_pareto.pruned_budget;
+
+        try frontier.ensureTotalCapacity(allocator, @max(@as(usize, 4), base_pareto.points.len));
+        for (base_pareto.points) |*bp| {
+            var dag_cp = try cloneDag(allocator, &g32_base.point.dag);
+            var dag_cp_owned = true;
+            errdefer if (dag_cp_owned) dag_cp.deinit(allocator);
+
+            const sched_cp = try allocator.alloc(HybridHwOp, base_n);
+            var sched_cp_owned = true;
+            errdefer if (sched_cp_owned) allocator.free(sched_cp);
+            for (bp.order, 0..) |u, pos| {
+                sched_cp[pos] = .{
+                    .node_idx = u,
+                    .stream = bp.lanes[u],
+                    .start_time = bp.start_times[u],
+                    .end_time = bp.end_times[u],
+                };
+            }
+            try frontier.ensureUnusedCapacity(allocator, 1);
+            dag_cp_owned = false;
+            sched_cp_owned = false;
+            frontier.appendAssumeCapacity(.{
+                .point = .{
+                    .dag = dag_cp,
+                    .schedule = sched_cp,
+                    .cost = bp.metrics.cost,
+                    .peak_bytes = bp.metrics.peak_bytes,
+                    .makespan = bp.metrics.makespan,
+                },
+                .metrics = bp.metrics,
+                .semantic_digest = bp.semantic_digest,
+                .switched_choice = false,
+                .fixed_dag_exact = base_pareto.is_exact,
+                .witness_validated = true,
+            });
+        }
+        g32_base_owned = false;
+        g32_base.deinit(allocator);
+
+        if (config.max_frontier_points != 0 and frontier.items.len > config.max_frontier_points) {
+            init_frontier_truncated = true;
+            std.mem.sort(HybridHwCoSelectPoint(Language), frontier.items, {}, struct {
+                fn lt(_: void, x: HybridHwCoSelectPoint(Language), y: HybridHwCoSelectPoint(Language)) bool {
+                    return hwMetricsBetter(x.metrics, y.metrics);
+                }
+            }.lt);
+            for (frontier.items[config.max_frontier_points..]) |*dropped| {
+                dropped.deinit(allocator);
+            }
+            frontier.items.len = config.max_frontier_points;
+        }
+    }
 
     const SigCtx = struct {
         pub fn hash(_: @This(), k: []const u64) u64 {
@@ -7764,6 +7921,7 @@ pub noinline fn refineHybridHwCoSelect(
         cost_fn: *const HwCostFn,
         config: HybridHwCoSelectConfig,
         solve_cfg: hw_sched.HwDagRefineConfig,
+        pareto_cfg: hw_sched.ParetoScheduleConfig,
 
         // Mutable search state
         chosen: []u32,
@@ -7778,18 +7936,125 @@ pub noinline fn refineHybridHwCoSelect(
 
         // Owned Pareto frontier & stats
         frontier: *std.ArrayList(HybridHwCoSelectPoint(Language)),
-        candidates_evaluated: usize = 1, // baseline DAG already evaluated via `g32_base`
+        candidates_evaluated: usize = 1, // baseline DAG already evaluated
         total_search_states: usize,
         all_candidates_exact: bool,
         any_hit_limit: bool,
+        any_precision_fallback: bool,
         candidates_truncated: bool = false,
         skipped_too_large: bool = false,
         frontier_truncated: bool = false,
+        pruned_dominated: usize = 0,
+        pruned_budget: usize = 0,
 
         fn lockedChoice(self: *const @This(), ci: u32) u32 {
             const b = self.base_choice[ci];
             if (b != invalid_u32 and self.flat_nodes[b].usable and self.flat_nodes[b].acyclic_feasible) return b;
             return self.default_enode[ci];
+        }
+
+        inline fn dominates(self: *const @This(), a: hw_sched.HwScheduleMetrics, b: hw_sched.HwScheduleMetrics) bool {
+            return switch (self.config.pareto_mode) {
+                .per_dag_min_makespan => hwMetricsWeaklyDominates(a, b),
+                .full_multi_objective => hw_sched.paretoDominatesOrWinsTie(self.config.pareto_objectives, a, b),
+            };
+        }
+
+        fn mergeCandidateSchedule(
+            self: *@This(),
+            cand_dag_src: *const lang_mod.DagExpr(Language),
+            starts: []const f64,
+            finishes: []const f64,
+            streams: []const u8,
+            order: []const u32,
+            metrics: hw_sched.HwScheduleMetrics,
+            semantic_digest: u64,
+            fixed_dag_exact: bool,
+        ) HybridHwCoSelectError!void {
+            for (self.frontier.items) |*ex| {
+                if (self.dominates(ex.metrics, metrics)) return;
+            }
+
+            const strict_vm = try hw_sched.verifyDagScheduleStrictOrdered(
+                Language,
+                HwCostFn,
+                self.allocator,
+                self.cost_fn,
+                cand_dag_src,
+                starts,
+                finishes,
+                streams,
+                order,
+                self.config.num_streams,
+            );
+            if (strict_vm.semantic_digest != semantic_digest or
+                strict_vm.metrics.makespan != metrics.makespan or
+                strict_vm.metrics.peak_bytes != metrics.peak_bytes or
+                strict_vm.metrics.peak_regs != metrics.peak_regs or
+                strict_vm.metrics.peak_live_values != metrics.peak_live_values)
+            {
+                return error.InvalidSchedule;
+            }
+
+            var owned_dag = try cloneDag(self.allocator, cand_dag_src);
+            var owned_dag_live = true;
+            errdefer if (owned_dag_live) owned_dag.deinit(self.allocator);
+
+            const k = cand_dag_src.nodes.items.len;
+            const out_sched = try self.allocator.alloc(HybridHwOp, k);
+            var out_sched_live = true;
+            errdefer if (out_sched_live) self.allocator.free(out_sched);
+            for (order, 0..) |u, pos| {
+                out_sched[pos] = .{
+                    .node_idx = u,
+                    .stream = streams[u],
+                    .start_time = starts[u],
+                    .end_time = finishes[u],
+                };
+            }
+
+            try self.frontier.ensureUnusedCapacity(self.allocator, 1);
+
+            var keep: usize = 0;
+            for (self.frontier.items) |*ex| {
+                if (self.dominates(strict_vm.metrics, ex.metrics)) {
+                    ex.deinit(self.allocator);
+                } else {
+                    self.frontier.items[keep] = ex.*;
+                    keep += 1;
+                }
+            }
+            self.frontier.items.len = keep;
+
+            owned_dag_live = false;
+            out_sched_live = false;
+            self.frontier.appendAssumeCapacity(.{
+                .point = .{
+                    .dag = owned_dag,
+                    .schedule = out_sched,
+                    .cost = strict_vm.metrics.cost,
+                    .peak_bytes = strict_vm.metrics.peak_bytes,
+                    .makespan = strict_vm.metrics.makespan,
+                },
+                .metrics = strict_vm.metrics,
+                .semantic_digest = strict_vm.semantic_digest,
+                .switched_choice = true,
+                .fixed_dag_exact = fixed_dag_exact,
+                .witness_validated = true,
+            });
+
+            if (self.config.max_frontier_points != 0 and self.frontier.items.len > self.config.max_frontier_points) {
+                self.frontier_truncated = true;
+                std.mem.sort(HybridHwCoSelectPoint(Language), self.frontier.items, {}, struct {
+                    fn lt(_: void, x: HybridHwCoSelectPoint(Language), y: HybridHwCoSelectPoint(Language)) bool {
+                        return hwMetricsBetter(x.metrics, y.metrics);
+                    }
+                }.lt);
+                for (self.frontier.items[self.config.max_frontier_points..]) |*dropped| {
+                    dropped.deinit(self.allocator);
+                }
+                self.frontier.items.len = self.config.max_frontier_points;
+            }
         }
 
         fn createsCycle(self: *@This(), c: u32, ei: u32) bool {
@@ -7915,8 +8180,7 @@ pub noinline fn refineHybridHwCoSelect(
             @memset(cls_to_dag, invalid_u32);
 
             var cand_dag = lang_mod.DagExpr(Language){};
-            var cand_dag_owned = true;
-            errdefer if (cand_dag_owned) cand_dag.deinit(self.allocator);
+            defer cand_dag.deinit(self.allocator);
             try cand_dag.nodes.ensureTotalCapacity(self.allocator, k);
             try cand_dag.roots.ensureTotalCapacity(self.allocator, self.root_cls.len);
 
@@ -7940,114 +8204,65 @@ pub noinline fn refineHybridHwCoSelect(
             // Fail-closed zero-trust e-graph root-equivalence check on candidate DAG.
             try verifyDagEGraphEquivalence(Language, Analysis, self.allocator, self.egraph, self.roots, &cand_dag);
 
-            // Solve async hardware schedule for this candidate DAG under the effective hard budgets.
-            var sol = try hw_sched.solveFixedDagSchedule(
-                Language,
-                HwCostFn,
-                self.allocator,
-                &cand_dag,
-                self.cost_fn,
-                self.solve_cfg,
-                self.config.makespan_budget,
-            );
-            defer sol.deinit(self.allocator);
+            if (self.config.pareto_mode == .per_dag_min_makespan) {
+                var sol = try hw_sched.solveFixedDagSchedule(
+                    Language,
+                    HwCostFn,
+                    self.allocator,
+                    &cand_dag,
+                    self.cost_fn,
+                    self.solve_cfg,
+                    self.config.makespan_budget,
+                );
+                defer sol.deinit(self.allocator);
 
-            self.total_search_states += sol.search_states;
-            if (sol.hit_limit) self.any_hit_limit = true;
-            if (!sol.is_exact) self.all_candidates_exact = false;
+                self.total_search_states += sol.search_states;
+                if (sol.hit_limit) self.any_hit_limit = true;
+                if (sol.precision_fallback) self.any_precision_fallback = true;
+                if (!sol.is_exact) self.all_candidates_exact = false;
+                if (!sol.found) return;
 
-            if (!sol.found) {
-                cand_dag_owned = false;
-                cand_dag.deinit(self.allocator);
-                return;
-            }
+                try self.mergeCandidateSchedule(
+                    &cand_dag,
+                    sol.starts,
+                    sol.finishes,
+                    sol.streams,
+                    sol.order,
+                    sol.metrics,
+                    sol.semantic_digest,
+                    sol.is_exact,
+                );
+            } else {
+                var psol = try hw_sched.solveFixedDagParetoSchedule(
+                    Language,
+                    HwCostFn,
+                    self.allocator,
+                    &cand_dag,
+                    self.cost_fn,
+                    self.pareto_cfg,
+                );
+                defer psol.deinit(self.allocator);
 
-            // Fast-path Pareto dominance check against existing frontier (exact ties keep incumbent/earlier point).
-            for (self.frontier.items) |*ex| {
-                if (hwMetricsWeaklyDominates(ex.metrics, sol.metrics)) {
-                    cand_dag_owned = false;
-                    cand_dag.deinit(self.allocator);
-                    return;
+                self.total_search_states += psol.search_states;
+                self.pruned_dominated += psol.pruned_dominated;
+                self.pruned_budget += psol.pruned_budget;
+                if (psol.hit_limit) self.any_hit_limit = true;
+                if (psol.precision_fallback) self.any_precision_fallback = true;
+                if (psol.frontier_truncated) self.frontier_truncated = true;
+                if (!psol.is_exact) self.all_candidates_exact = false;
+
+                for (psol.points) |*pt| {
+                    try self.mergeCandidateSchedule(
+                        &cand_dag,
+                        pt.start_times,
+                        pt.end_times,
+                        pt.lanes,
+                        pt.order,
+                        pt.metrics,
+                        pt.semantic_digest,
+                        psol.is_exact,
+                    );
                 }
-            }
-
-            // Emit owned `HybridHwOp` schedule in verified canonical causal order and re-verify fail-closed.
-            const out_sched = try self.allocator.alloc(HybridHwOp, k);
-            var out_sched_owned = true;
-            errdefer if (out_sched_owned) self.allocator.free(out_sched);
-            for (sol.order, 0..) |u, pos| {
-                out_sched[pos] = .{
-                    .node_idx = u,
-                    .stream = sol.streams[u],
-                    .start_time = sol.starts[u],
-                    .end_time = sol.finishes[u],
-                };
-            }
-
-            const strict_vm = try hw_sched.verifyDagScheduleStrictOrdered(
-                Language,
-                HwCostFn,
-                self.allocator,
-                self.cost_fn,
-                &cand_dag,
-                sol.starts,
-                sol.finishes,
-                sol.streams,
-                sol.order,
-                self.config.num_streams,
-            );
-            if (strict_vm.semantic_digest != sol.semantic_digest or
-                strict_vm.metrics.makespan != sol.metrics.makespan or
-                strict_vm.metrics.peak_bytes != sol.metrics.peak_bytes or
-                strict_vm.metrics.peak_regs != sol.metrics.peak_regs or
-                strict_vm.metrics.peak_live_values != sol.metrics.peak_live_values)
-            {
-                return error.InvalidSchedule;
-            }
-
-            // Reserve capacity BEFORE mutating `frontier` so OOM never drops existing verified points!
-            try self.frontier.ensureUnusedCapacity(self.allocator, 1);
-
-            var keep: usize = 0;
-            for (self.frontier.items) |*ex| {
-                if (hwMetricsWeaklyDominates(strict_vm.metrics, ex.metrics)) {
-                    ex.deinit(self.allocator);
-                } else {
-                    self.frontier.items[keep] = ex.*;
-                    keep += 1;
-                }
-            }
-            self.frontier.items.len = keep;
-
-            cand_dag_owned = false;
-            out_sched_owned = false;
-            self.frontier.appendAssumeCapacity(.{
-                .point = .{
-                    .dag = cand_dag,
-                    .schedule = out_sched,
-                    .cost = strict_vm.metrics.cost,
-                    .peak_bytes = strict_vm.metrics.peak_bytes,
-                    .makespan = strict_vm.metrics.makespan,
-                },
-                .metrics = strict_vm.metrics,
-                .semantic_digest = strict_vm.semantic_digest,
-                .switched_choice = true,
-                .fixed_dag_exact = sol.is_exact,
-                .witness_validated = true,
-            });
-            // Ownership of `cand_dag` and `out_sched` transferred to `self.frontier`.
-
-            if (self.config.max_frontier_points != 0 and self.frontier.items.len > self.config.max_frontier_points) {
-                self.frontier_truncated = true;
-                std.mem.sort(HybridHwCoSelectPoint(Language), self.frontier.items, {}, struct {
-                    fn lt(_: void, x: HybridHwCoSelectPoint(Language), y: HybridHwCoSelectPoint(Language)) bool {
-                        return hwMetricsBetter(x.metrics, y.metrics);
-                    }
-                }.lt);
-                for (self.frontier.items[self.config.max_frontier_points..]) |*dropped| {
-                    dropped.deinit(self.allocator);
-                }
-                self.frontier.items.len = self.config.max_frontier_points;
             }
         }
 
@@ -8169,9 +8384,10 @@ pub noinline fn refineHybridHwCoSelect(
             .max_live_values = eff_val,
             .makespan_budget = config.makespan_budget,
             .cap_to_incumbent_peaks = false,
-            .max_states = config.max_states_per_candidate,
+            .max_states = eff_dag_states,
             .max_vertices = config.max_vertices,
         },
+        .pareto_cfg = pareto_cfg,
         .chosen = chosen,
         .demanded = demanded,
         .demand = demand_list,
@@ -8180,9 +8396,13 @@ pub noinline fn refineHybridHwCoSelect(
         .sig_scratch = sig_scratch,
         .use_dedup = (config.max_candidates != 0),
         .frontier = &frontier,
-        .total_search_states = g32_base.search_states,
-        .all_candidates_exact = g32_base.fixed_dag_exact,
-        .any_hit_limit = g32_base.hit_limit,
+        .total_search_states = init_search_states,
+        .all_candidates_exact = init_all_exact,
+        .any_hit_limit = init_hit_limit,
+        .any_precision_fallback = init_precision_fallback,
+        .frontier_truncated = init_frontier_truncated,
+        .pruned_dominated = init_pruned_dominated,
+        .pruned_budget = init_pruned_budget,
     };
 
     // Wave 1 (bounded mode): evaluate single-class alternatives in priority order first so large
@@ -8233,8 +8453,10 @@ pub noinline fn refineHybridHwCoSelect(
         runner.frontier_truncated;
     const peaks_capped_below_budget = config.cap_to_incumbent_peaks and
         (eff_mem < config.memory_budget or eff_reg < config.register_budget or eff_val < config.max_live_values);
-    const exact_global = (config.max_states_per_candidate == 0) and
+    const exact_global = (eff_dag_states == 0) and
         !hit_limit and
+        !runner.frontier_truncated and
+        !runner.any_precision_fallback and
         !skipped_alias_enode and
         !peaks_capped_below_budget and
         runner.all_candidates_exact and
@@ -8260,5 +8482,27 @@ pub noinline fn refineHybridHwCoSelect(
         .improved = improved_over_raw,
         .switched_choice = switched_choice,
         .witness_validated = true,
+        .frontier_truncated = runner.frontier_truncated,
+        .precision_fallback = runner.any_precision_fallback,
+        .pruned_dominated = runner.pruned_dominated,
+        .pruned_budget = runner.pruned_budget,
     };
+}
+
+/// Convenience entry point for G34 true multi-objective (`makespan x peak_bytes [x peak_regs]`)
+/// E-Graph + async hardware-schedule Pareto co-selection (`pareto_mode = .full_multi_objective`).
+pub fn refineHybridHwTruePareto(
+    comptime Language: type,
+    comptime Analysis: type,
+    comptime HwCostFn: type,
+    allocator: Allocator,
+    egraph: *const egraph_mod.EGraph(Language, Analysis),
+    roots: []const Id,
+    baseline: *const HybridHwParetoPoint(Language),
+    cost_fn: *const HwCostFn,
+    config: HybridHwCoSelectConfig,
+) HybridHwCoSelectError!HybridHwCoSelectResult(Language) {
+    var cfg = config;
+    cfg.pareto_mode = .full_multi_objective;
+    return refineHybridHwCoSelect(Language, Analysis, HwCostFn, allocator, egraph, roots, baseline, cost_fn, cfg);
 }
