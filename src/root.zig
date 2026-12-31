@@ -7,6 +7,18 @@ pub const id = @import("id.zig");
 pub const language = @import("language.zig");
 pub const analysis = @import("analysis.zig");
 pub const known_bits_analysis = @import("known_bits_analysis.zig");
+pub const modular_stride_analysis = @import("modular_stride_analysis.zig");
+pub const extract_remat = @import("extract_remat.zig");
+pub const RematScheduleConfig = extract_remat.RematScheduleConfig;
+pub const RematScheduleWitness = extract_remat.RematScheduleWitness;
+pub const RematParetoResult = extract_remat.RematParetoResult;
+pub const verifyRematScheduleStrict = extract_remat.verifyRematScheduleStrict;
+pub const extractRematParetoOptimal = extract_remat.extractRematParetoOptimal;
+pub const HybridHwRematParetoConfig = extract_hybrid.HybridHwRematParetoConfig;
+pub const refineHybridHwRematPareto = extract_hybrid.refineHybridHwRematPareto;
+pub const ModularStride64 = modular_stride_analysis.ModularStride64;
+pub const ModularStrideRange64 = modular_stride_analysis.ModularStrideRange64;
+pub const ModularStrideAnalysis = modular_stride_analysis.ModularStrideAnalysis;
 pub const KnownBits64 = known_bits_analysis.KnownBits64;
 pub const IntRange64 = known_bits_analysis.IntRange64;
 pub const KnownBitsRange64 = known_bits_analysis.KnownBitsRange64;
@@ -471,4 +483,6 @@ test {
     _ = @import("tests_g36_analysis.zig");
     _ = @import("tests_g36_schedule.zig");
     _ = @import("tests_g36_regressions.zig");
+    _ = @import("tests_g37_modular.zig");
+    _ = @import("tests_g37_remat.zig");
 }

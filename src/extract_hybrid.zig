@@ -7418,6 +7418,21 @@ pub noinline fn refineHybridHwCoSelect(
     cost_fn: *const HwCostFn,
     config: HybridHwCoSelectConfig,
 ) HybridHwCoSelectError!HybridHwCoSelectResult(Language) {
+    return refineHybridHwCoSelectImpl(Language, Analysis, HwCostFn, allocator, egraph, roots, baseline, cost_fn, config, null);
+}
+
+noinline fn refineHybridHwCoSelectImpl(
+    comptime Language: type,
+    comptime Analysis: type,
+    comptime HwCostFn: type,
+    allocator: Allocator,
+    egraph: *const egraph_mod.EGraph(Language, Analysis),
+    roots: []const Id,
+    baseline: *const HybridHwParetoPoint(Language),
+    cost_fn: *const HwCostFn,
+    config: HybridHwCoSelectConfig,
+    visitor: anytype,
+) HybridHwCoSelectError!HybridHwCoSelectResult(Language) {
     if (!egraph.clean) return error.EGraphNotClean;
     if (config.num_streams == 0 or config.num_streams > (if (config.multi_lane_config != null) @as(u8, 8) else @as(u8, 2))) return error.InvalidStreams;
     if (config.multi_lane_config) |mc| if (mc.num_lanes != config.num_streams or config.pareto_mode != .full_multi_objective) return error.InvalidStreams;
@@ -7452,6 +7467,8 @@ pub noinline fn refineHybridHwCoSelect(
         base_node_cls,
         base_node_enode_pos,
     );
+
+    if (comptime @TypeOf(visitor) != @TypeOf(null)) try visitor.visit(&baseline.dag);
 
     const eff_dag_states = if (config.pareto_mode == .full_multi_objective)
         (config.per_dag_max_states orelse config.max_states_per_candidate)
@@ -7923,6 +7940,7 @@ pub noinline fn refineHybridHwCoSelect(
     };
 
     const CoRunner = struct {
+        visitor: if (@TypeOf(visitor) == @TypeOf(null)) void else @TypeOf(visitor),
         allocator: Allocator,
         aa: Allocator,
         egraph: *const egraph_mod.EGraph(Language, Analysis),
@@ -8223,6 +8241,10 @@ pub noinline fn refineHybridHwCoSelect(
 
             // Fail-closed zero-trust e-graph root-equivalence check on candidate DAG.
             try verifyDagEGraphEquivalence(Language, Analysis, self.allocator, self.egraph, self.roots, &cand_dag);
+            if (comptime @TypeOf(visitor) != @TypeOf(null)) {
+                try self.visitor.visit(&cand_dag);
+                return;
+            }
 
             if (self.config.pareto_mode == .per_dag_min_makespan) {
                 var sol = try hw_sched.solveFixedDagSchedule(
@@ -8382,6 +8404,7 @@ pub noinline fn refineHybridHwCoSelect(
     try sig_scratch.ensureTotalCapacity(aa, num_classes);
 
     var runner = CoRunner{
+        .visitor = if (@TypeOf(visitor) == @TypeOf(null)) {} else visitor,
         .allocator = allocator,
         .aa = aa,
         .egraph = egraph,
@@ -8454,6 +8477,8 @@ pub noinline fn refineHybridHwCoSelect(
         }
         try runner.dfs(0);
     }
+
+    if (comptime @TypeOf(visitor) != @TypeOf(null)) visitor.complete(!choice_classes_truncated and !runner.candidates_truncated and !runner.skipped_too_large and !skipped_alias_enode);
 
     // Sort verified Pareto frontier ascending by `(makespan, cost, peak_bytes, peak_regs, peak_live_values)`.
     std.mem.sort(HybridHwCoSelectPoint(Language), frontier.items, {}, struct {
@@ -8604,4 +8629,142 @@ fn multiLaneBaseline(comptime L: type, comptime CF: type, allocator: Allocator, 
     try dag.roots.appendSlice(allocator, baseline.dag.roots.items);
     const schedule = try allocator.dupe(HybridHwOp, baseline.schedule);
     return .{ .point = .{ .dag = dag, .schedule = schedule, .cost = ver.metrics.cost, .makespan = ver.metrics.makespan, .peak_bytes = ver.metrics.peak_bytes }, .baseline_metrics = ver.metrics, .refined_metrics = ver.metrics, .semantic_digest = ver.semantic_digest, .search_states = 0, .is_exact = false, .search_complete = false, .fixed_dag_exact = false, .hit_limit = false, .kept_incumbent = true, .improved = false, .witness_validated = true };
+}
+
+// G37 collects every valid acyclic choice DAG before any schedule/frontier
+// filtering, then solves exact recomputation plans under the requested budgets.
+const remat_sched = @import("extract_remat.zig");
+pub const HybridHwRematParetoConfig = struct {
+    scheduling: remat_sched.RematScheduleConfig = .{},
+    max_choice_classes: usize = 6,
+    max_candidates: usize = 32,
+    max_frontier_points: usize = 32,
+};
+pub fn refineHybridHwRematPareto(
+    comptime L: type,
+    comptime Analysis: type,
+    comptime CF: type,
+    allocator: Allocator,
+    graph: *const egraph_mod.EGraph(L, Analysis),
+    roots: []const Id,
+    baseline: *const HybridHwParetoPoint(L),
+    cf: *const CF,
+    config: HybridHwRematParetoConfig,
+) (HybridHwCoSelectError || remat_sched.Error)!remat_sched.RematParetoResult(L) {
+    const Collector = struct {
+        a: Allocator,
+        dags: std.ArrayList(lang_mod.DagExpr(L)) = .empty,
+        complete_space: bool = false,
+        fn visit(self: *@This(), dag: *const lang_mod.DagExpr(L)) Allocator.Error!void {
+            var cloned = lang_mod.DagExpr(L){};
+            errdefer cloned.deinit(self.a);
+            try cloned.nodes.ensureTotalCapacity(self.a, dag.nodes.items.len);
+            for (dag.nodes.items) |node| cloned.nodes.appendAssumeCapacity(try lang_mod.cloneNode(L, node, self.a));
+            try cloned.roots.appendSlice(self.a, dag.roots.items);
+            try self.dags.append(self.a, cloned);
+        }
+        fn complete(self: *@This(), value: bool) void {
+            self.complete_space = value;
+        }
+        fn deinit(self: *@This()) void {
+            for (self.dags.items) |*d| d.deinit(self.a);
+            self.dags.deinit(self.a);
+        }
+    };
+    var collector = Collector{ .a = allocator };
+    defer collector.deinit();
+    // Enumeration must not reject a raw non-remat seed that violates the tighter
+    // remat budgets. Relax resource/event budgets ONLY for this verified collector.
+    var relaxed = config.scheduling.scheduling;
+    relaxed.memory_budget = std.math.maxInt(u64);
+    relaxed.register_budget = std.math.maxInt(u32);
+    relaxed.max_live_values = std.math.maxInt(u32);
+    relaxed.makespan_budget = std.math.inf(f64);
+    relaxed.transfers.max_sync_events = null;
+    relaxed.max_states = 1;
+    relaxed.max_frontier_points = 1;
+    var enumeration = try refineHybridHwCoSelectImpl(L, Analysis, CF, allocator, graph, roots, baseline, cf, .{
+        .num_streams = relaxed.num_lanes,
+        .max_choice_classes = config.max_choice_classes,
+        .max_candidates = config.max_candidates,
+        .max_frontier_points = 1,
+        .max_states_per_candidate = 1,
+        .per_dag_max_states = 1,
+        .per_dag_max_frontier_points = 1,
+        .max_vertices = config.scheduling.max_original_vertices,
+        .pareto_mode = .full_multi_objective,
+        .multi_lane_config = relaxed,
+        .pareto_objectives = relaxed.objectives,
+    }, &collector);
+    defer enumeration.deinit(allocator);
+    var points: std.ArrayList(remat_sched.RematScheduleWitness(L)) = .empty;
+    errdefer {
+        for (points.items) |*p| p.deinit(allocator);
+        points.deinit(allocator);
+    }
+    var hit = !collector.complete_space;
+    var trunc = false;
+    var precision = false;
+    var all_exact = true;
+    var states: usize = 0;
+    var plans: usize = 0;
+    var pb: usize = 0;
+    var pd: usize = 0;
+    for (collector.dags.items) |*dag| {
+        var result = try remat_sched.extractRematParetoOptimal(L, CF, allocator, dag, cf, config.scheduling);
+        hit = hit or result.hit_limit;
+        trunc = trunc or result.frontier_truncated;
+        precision = precision or result.precision_fallback;
+        all_exact = all_exact and result.is_exact;
+        states += result.search_states;
+        plans += result.expansions_evaluated;
+        pb += result.pruned_budget;
+        pd += result.pruned_dominated;
+        var consumed: usize = 0;
+        defer {
+            for (result.points[consumed..]) |*p| p.deinit(allocator);
+            allocator.free(result.points);
+        }
+        for (result.points) |*p| {
+            try verifyDagEGraphEquivalence(L, Analysis, allocator, graph, roots, &p.source);
+            var dominated = false;
+            for (points.items) |q| if (hw_sched.paretoDominatesOrWinsTie(config.scheduling.scheduling.objectives, q.metrics, p.metrics)) {
+                dominated = true;
+                break;
+            };
+            if (dominated) {
+                p.deinit(allocator);
+                consumed += 1;
+                continue;
+            }
+            try points.ensureUnusedCapacity(allocator, 1);
+            var keep: usize = 0;
+            for (points.items) |*q| {
+                if (hw_sched.paretoDominatesOrWinsTie(config.scheduling.scheduling.objectives, p.metrics, q.metrics)) q.deinit(allocator) else {
+                    points.items[keep] = q.*;
+                    keep += 1;
+                }
+            }
+            points.items.len = keep;
+            points.appendAssumeCapacity(p.*);
+            consumed += 1;
+            if (config.max_frontier_points != 0 and points.items.len > config.max_frontier_points) {
+                trunc = true;
+                std.mem.sort(remat_sched.RematScheduleWitness(L), points.items, {}, struct {
+                    fn lt(_: void, x: remat_sched.RematScheduleWitness(L), y: remat_sched.RematScheduleWitness(L)) bool {
+                        return hw_sched.paretoBetterMetrics(x.metrics, y.metrics);
+                    }
+                }.lt);
+                for (points.items[config.max_frontier_points..]) |*q| q.deinit(allocator);
+                points.items.len = config.max_frontier_points;
+            }
+        }
+    }
+    std.mem.sort(remat_sched.RematScheduleWitness(L), points.items, {}, struct {
+        fn lt(_: void, x: remat_sched.RematScheduleWitness(L), y: remat_sched.RematScheduleWitness(L)) bool {
+            return hw_sched.paretoBetterMetrics(x.metrics, y.metrics);
+        }
+    }.lt);
+    const exact = collector.complete_space and all_exact and !hit and !trunc and !precision;
+    return .{ .points = try points.toOwnedSlice(allocator), .is_exact = exact, .search_complete = exact, .hit_limit = hit, .frontier_truncated = trunc, .precision_fallback = precision, .expansions_evaluated = plans, .search_states = states, .pruned_budget = pb, .pruned_dominated = pd, .candidates_evaluated = collector.dags.items.len, .choice_space_complete = collector.complete_space };
 }

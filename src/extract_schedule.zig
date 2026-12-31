@@ -5078,3 +5078,14 @@ pub fn refineMultiLaneDagParetoWithBaseOrder(
         (std.math.isFinite(config.makespan_budget) and ver.metrics.makespan > config.makespan_budget + tol)) return error.InfeasibleBudget;
     return solveFixedDagParetoScheduleImpl(L, CF, allocator, dag, cf, config.scheduleConfig(), .{ .starts = starts, .finishes = finishes, .streams = lanes, .order = order, .ver = ver }, config);
 }
+
+// G37 exact event timestamp interoperability; legacy event engines remain f64.
+pub const ExactHardwareTime = u2176;
+pub fn exactHardwareTimeUnits(value: f64) error{InvalidCost}!ExactHardwareTime {
+    var sum = multi_lane.ExactPositiveSum{};
+    try sum.add(value);
+    return sum.units;
+}
+pub fn exactHardwareTimeFloat(value: ExactHardwareTime) error{InvalidCost}!f64 {
+    return (multi_lane.ExactPositiveSum{ .units = value }).finish();
+}

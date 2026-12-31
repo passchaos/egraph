@@ -63,6 +63,15 @@ pub fn ReducedProduct(comptime width: u7) type {
         pub fn knownNonZero(self: Self) bool {
             return !self.is_bottom and !self.contains(0);
         }
+        /// Canonical low-bit prefix for congruence/alignment reduced products.
+        pub fn fixedLowBits(self: Self) struct { count: u7, residue: u64 } {
+            if (self.is_bottom) return .{ .count = 0, .residue = 0 };
+            const known = self.bits.zeros | self.bits.ones;
+            var count: u7 = 0;
+            while (count < width and known & (@as(u64, 1) << @as(u6, @intCast(count))) != 0) : (count += 1) {}
+            const low: u64 = if (count == 64) std.math.maxInt(u64) else (@as(u64, 1) << @as(u6, @intCast(count))) - 1;
+            return .{ .count = count, .residue = self.bits.ones & low };
+        }
         pub fn isAligned(self: Self, alignment: u64) bool {
             return !self.is_bottom and alignment != 0 and std.math.isPowerOfTwo(alignment) and self.bits.zeros & (alignment - 1) == alignment - 1;
         }
