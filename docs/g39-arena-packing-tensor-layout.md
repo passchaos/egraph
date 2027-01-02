@@ -6,7 +6,7 @@ G39 adds two opt-in compiler-grade capabilities directly upgrading `egraph` beyo
 
 Real GPU/NPU arenas allocate **contiguous aligned byte ranges `[offset, offset + aligned_size)`** with power-of-two alignments (e.g., `16B` `LDG.E.128`, `128B` cacheline, `1024B`/`4096B` Blackwell TMA swizzle), where 2D interval-graph fragmentation can strictly exceed scalar `peak_live_bytes`, and elementwise/pointwise/residual operations with explicit `in_place_input_mask` can zero-copy overwrite a dying input buffer (`offset_out == offset_in`) without allocating new arena space.
 
-`src/extract_arena.zig` (wired into `src/extract_hybrid.zig` via `refineHybridHwArenaPareto` and exported from `src/root.zig`) implements exact bounded Pareto Branch-and-Bound over scheduled (`placeArenaFixedSchedule`) and co-scheduled (`extractArenaParetoOptimal`) multi-lane DAGs (`M = 1..8`).
+`src/extract_arena.zig` (wired into `src/extract_hybrid.zig` via `refineHybridHwArenaPareto` and exported from `src/root.zig`) implements exact bounded Pareto Branch-and-Bound over scheduled (`extractArenaPlacementForSchedule`) and co-scheduled (`extractArenaParetoOptimal`) multi-lane DAGs (`M = 1..8`).
 
 ### Hardware & placement contract
 

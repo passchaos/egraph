@@ -9091,3 +9091,175 @@ pub fn refineHybridHwArenaPareto(
         .choice_space_complete = collector.complete_space,
     };
 }
+
+// G40 collects every valid acyclic choice DAG before schedule/frontier filtering,
+// then solves exact multi-stage asynchronous software-pipelined producer-consumer
+// Pareto B&B (`S = 1..8`, `M = 1..8`, exact `u2560` RNE superaccumulator, circular
+// `(iter % S)` stage buffers, mbarrier token/phase conservation, and `d >= 0` deps).
+const pipeline_sched = @import("extract_pipeline.zig");
+pub const HybridHwPipelineParetoConfig = struct {
+    pipeline: pipeline_sched.PipelineScheduleConfig = .{},
+    max_choice_classes: usize = 6,
+    max_candidates: usize = 32,
+    max_frontier_points: usize = 32,
+};
+pub fn refineHybridHwPipelinePareto(
+    comptime L: type,
+    comptime Analysis: type,
+    comptime CF: type,
+    allocator: Allocator,
+    graph: *const egraph_mod.EGraph(L, Analysis),
+    roots: []const Id,
+    baseline: *const HybridHwParetoPoint(L),
+    cf: *const CF,
+    config: HybridHwPipelineParetoConfig,
+) (HybridHwCoSelectError || pipeline_sched.PipelineError)!pipeline_sched.PipelineParetoResult(L) {
+    try config.pipeline.validate();
+    const Collector = struct {
+        a: Allocator,
+        dags: std.ArrayList(lang_mod.DagExpr(L)) = .empty,
+        complete_space: bool = false,
+        fn visit(self: *@This(), dag: *const lang_mod.DagExpr(L)) Allocator.Error!void {
+            var cloned = lang_mod.DagExpr(L){};
+            errdefer cloned.deinit(self.a);
+            try cloned.nodes.ensureTotalCapacity(self.a, dag.nodes.items.len);
+            for (dag.nodes.items) |node| cloned.nodes.appendAssumeCapacity(try lang_mod.cloneNode(L, node, self.a));
+            try cloned.roots.appendSlice(self.a, dag.roots.items);
+            try self.dags.append(self.a, cloned);
+        }
+        fn complete(self: *@This(), value: bool) void {
+            self.complete_space = value;
+        }
+        fn deinit(self: *@This()) void {
+            for (self.dags.items) |*d| d.deinit(self.a);
+            self.dags.deinit(self.a);
+        }
+    };
+    var collector = Collector{ .a = allocator };
+    defer collector.deinit();
+
+    var relaxed = hw_sched.MultiLaneParetoConfig{
+        .num_lanes = config.pipeline.num_lanes,
+        .transfers = config.pipeline.transfers,
+        .memory_budget = std.math.maxInt(u64),
+        .register_budget = std.math.maxInt(u32),
+        .max_live_values = std.math.maxInt(u32),
+        .makespan_budget = std.math.inf(f64),
+        .objectives = .makespan_scratch,
+        .max_states = 1,
+        .max_frontier_points = 1,
+        .max_vertices = config.pipeline.max_vertices,
+    };
+    relaxed.transfers.max_sync_events = null;
+    var enumeration = try refineHybridHwCoSelectImpl(L, Analysis, CF, allocator, graph, roots, baseline, cf, .{
+        .num_streams = relaxed.num_lanes,
+        .max_choice_classes = config.max_choice_classes,
+        .max_candidates = config.max_candidates,
+        .max_frontier_points = 1,
+        .max_states_per_candidate = 1,
+        .per_dag_max_states = 1,
+        .per_dag_max_frontier_points = 1,
+        .max_vertices = config.pipeline.max_vertices,
+        .pareto_mode = .full_multi_objective,
+        .multi_lane_config = relaxed,
+        .pareto_objectives = relaxed.objectives,
+    }, &collector);
+    defer enumeration.deinit(allocator);
+
+    var points: std.ArrayList(pipeline_sched.PipelineScheduleWitness(L)) = .empty;
+    errdefer {
+        for (points.items) |*p| p.deinit(allocator);
+        points.deinit(allocator);
+    }
+    var hit = !collector.complete_space;
+    var plan_hit = false;
+    var global_hit = !collector.complete_space;
+    var trunc = false;
+    var precision = false;
+    var all_exact = true;
+    var states: usize = 0;
+    var bf_solves: usize = 0;
+    var plans: usize = 0;
+    var pb: usize = 0;
+    var pd: usize = 0;
+
+    for (collector.dags.items) |*dag| {
+        var result = try pipeline_sched.extractPipelineParetoOptimal(L, CF, allocator, dag, cf, config.pipeline);
+        hit = hit or result.hit_limit;
+        plan_hit = plan_hit or result.plan_hit_limit;
+        global_hit = global_hit or result.global_hit_limit;
+        trunc = trunc or result.frontier_truncated;
+        precision = precision or result.precision_fallback;
+        all_exact = all_exact and result.is_exact;
+        states += result.search_states;
+        bf_solves += result.bf_solves;
+        plans += result.expansions_evaluated;
+        pb += result.pruned_budget;
+        pd += result.pruned_dominated;
+        var consumed: usize = 0;
+        defer {
+            for (result.points[consumed..]) |*p| p.deinit(allocator);
+            allocator.free(result.points);
+        }
+        for (result.points) |*p| {
+            try verifyDagEGraphEquivalence(L, Analysis, allocator, graph, roots, &p.source);
+            var dominated = false;
+            for (points.items) |q| if (pipeline_sched.pipelineDominatesOrWinsTie(config.pipeline.objectives, q.metrics, p.metrics)) {
+                dominated = true;
+                break;
+            };
+            if (dominated) {
+                p.deinit(allocator);
+                consumed += 1;
+                continue;
+            }
+            try points.ensureUnusedCapacity(allocator, 1);
+            var keep: usize = 0;
+            for (points.items) |*q| {
+                if (pipeline_sched.pipelineDominatesOrWinsTie(config.pipeline.objectives, p.metrics, q.metrics)) {
+                    q.deinit(allocator);
+                } else {
+                    points.items[keep] = q.*;
+                    keep += 1;
+                }
+            }
+            points.items.len = keep;
+            points.appendAssumeCapacity(p.*);
+            consumed += 1;
+            if (config.max_frontier_points != 0 and points.items.len > config.max_frontier_points) {
+                trunc = true;
+                std.mem.sort(pipeline_sched.PipelineScheduleWitness(L), points.items, {}, struct {
+                    fn lt(_: void, x: pipeline_sched.PipelineScheduleWitness(L), y: pipeline_sched.PipelineScheduleWitness(L)) bool {
+                        return pipeline_sched.pipelineBetterMetrics(x.metrics, y.metrics);
+                    }
+                }.lt);
+                for (points.items[config.max_frontier_points..]) |*q| q.deinit(allocator);
+                points.items.len = config.max_frontier_points;
+            }
+        }
+    }
+    std.mem.sort(pipeline_sched.PipelineScheduleWitness(L), points.items, {}, struct {
+        fn lt(_: void, x: pipeline_sched.PipelineScheduleWitness(L), y: pipeline_sched.PipelineScheduleWitness(L)) bool {
+            return pipeline_sched.pipelineBetterMetrics(x.metrics, y.metrics);
+        }
+    }.lt);
+    const exact = collector.complete_space and all_exact and !hit and !trunc and !precision and
+        config.pipeline.max_plan_states == 0 and config.pipeline.max_total_states == 0;
+    return .{
+        .points = try points.toOwnedSlice(allocator),
+        .is_exact = exact,
+        .search_complete = exact,
+        .hit_limit = hit,
+        .plan_hit_limit = plan_hit,
+        .global_hit_limit = global_hit,
+        .frontier_truncated = trunc,
+        .precision_fallback = precision,
+        .expansions_evaluated = plans,
+        .search_states = states,
+        .bf_solves = bf_solves,
+        .pruned_budget = pb,
+        .pruned_dominated = pd,
+        .candidates_evaluated = collector.dags.items.len,
+        .choice_space_complete = collector.complete_space,
+    };
+}
