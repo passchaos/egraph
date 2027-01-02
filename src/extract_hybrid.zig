@@ -9263,3 +9263,235 @@ pub fn refineHybridHwPipelinePareto(
         .choice_space_complete = collector.complete_space,
     };
 }
+
+// G41 collects every valid acyclic choice DAG before schedule/frontier filtering,
+// then solves exact register-pressure & instruction-selection Pareto B&B over
+// multi-register-class budgets (`MAX_REG_CLASSES = 8`), pipelined multi-issue
+// lanes (`M = 1..8`), tied-input register reuse, optional local spilling, exact
+// `u2560` RNE superaccumulator costs, and Sethi-Ullman / min-cut lower bounds.
+const isel_sched = @import("extract_isel.zig");
+pub const HybridHwIselParetoConfig = struct {
+    isel: isel_sched.IselScheduleConfig = .{},
+    max_choice_classes: usize = 6,
+    max_candidates: usize = 32,
+    max_frontier_points: usize = 32,
+};
+
+pub fn refineHybridHwIselPareto(
+    comptime L: type,
+    comptime Analysis: type,
+    comptime CF: type,
+    allocator: Allocator,
+    graph: *const egraph_mod.EGraph(L, Analysis),
+    roots: []const Id,
+    baseline: *const HybridHwParetoPoint(L),
+    cf: *const CF,
+    config: HybridHwIselParetoConfig,
+) (HybridHwCoSelectError || isel_sched.IselError)!isel_sched.IselParetoResult(L) {
+    try config.isel.validate();
+    const Collector = struct {
+        a: Allocator,
+        dags: std.ArrayList(lang_mod.DagExpr(L)) = .empty,
+        complete_space: bool = false,
+        fn visit(self: *@This(), dag: *const lang_mod.DagExpr(L)) Allocator.Error!void {
+            var cloned = lang_mod.DagExpr(L){};
+            errdefer cloned.deinit(self.a);
+            try cloned.nodes.ensureTotalCapacity(self.a, dag.nodes.items.len);
+            for (dag.nodes.items) |node| cloned.nodes.appendAssumeCapacity(try lang_mod.cloneNode(L, node, self.a));
+            try cloned.roots.appendSlice(self.a, dag.roots.items);
+            try self.dags.append(self.a, cloned);
+        }
+        fn complete(self: *@This(), value: bool) void {
+            self.complete_space = value;
+        }
+        fn deinit(self: *@This()) void {
+            for (self.dags.items) |*d| d.deinit(self.a);
+            self.dags.deinit(self.a);
+        }
+    };
+    var collector = Collector{ .a = allocator };
+    defer collector.deinit();
+
+    // Seamless adapter allowing callers to provide either a rich `iselNodeModel` CF
+    // or a standard G35 multi-lane CF without duplicating boilerplate.
+    const EnumAdapter = struct {
+        inner: *const CF,
+        num_lanes: u8,
+        num_classes: u8,
+        pub const Cost = f64;
+        fn readModel(self: *const @This(), node: *const L) isel_sched.IselNodeModel {
+            if (comptime @hasDecl(CF, "iselNodeModel")) {
+                const ret = self.inner.iselNodeModel(node);
+                return if (@typeInfo(@TypeOf(ret)) == .error_union) (ret catch .{ .latency = std.math.nan(f64) }) else ret;
+            } else if (comptime @hasDecl(L, "iselNodeModel")) {
+                const ret = node.iselNodeModel();
+                return if (@typeInfo(@TypeOf(ret)) == .error_union) (ret catch .{ .latency = std.math.nan(f64) }) else ret;
+            } else unreachable;
+        }
+        pub fn nodeCost(self: *const @This(), node: *const L) f64 {
+            return self.readModel(node).latency;
+        }
+        pub fn laneMask(self: *const @This(), node: *const L) u8 {
+            return self.readModel(node).issue_mask;
+        }
+        pub fn laneDurations(self: *const @This(), node: *const L) ?[8]f64 {
+            return self.readModel(node).lane_latencies;
+        }
+        pub fn outputBytes(self: *const @This(), node: *const L) u64 {
+            return self.readModel(node).out_bytes;
+        }
+        pub fn scratchBytes(self: *const @This(), node: *const L) u64 {
+            return self.readModel(node).scr_bytes;
+        }
+        pub fn outputRegs(self: *const @This(), node: *const L) u32 {
+            const s = self.readModel(node).totalOutRegs(self.num_classes);
+            return @intCast(@min(s, std.math.maxInt(u32)));
+        }
+        pub fn scratchRegs(self: *const @This(), node: *const L) u32 {
+            const m = self.readModel(node);
+            var s: u64 = 0;
+            for (0..self.num_classes) |c| s += m.clobber_regs[c];
+            return @intCast(@min(s, std.math.maxInt(u32)));
+        }
+    };
+
+    var relaxed = hw_sched.MultiLaneParetoConfig{
+        .num_lanes = config.isel.num_issue_lanes,
+        .memory_budget = std.math.maxInt(u64),
+        .register_budget = std.math.maxInt(u32),
+        .max_live_values = std.math.maxInt(u32),
+        .makespan_budget = std.math.inf(f64),
+        .objectives = .makespan_scratch,
+        .max_states = 1,
+        .max_frontier_points = 1,
+        .max_vertices = config.isel.max_vertices,
+    };
+    relaxed.transfers.max_sync_events = null;
+    const enum_cfg = HybridHwCoSelectConfig{
+        .num_streams = relaxed.num_lanes,
+        .max_choice_classes = config.max_choice_classes,
+        .max_candidates = config.max_candidates,
+        .max_frontier_points = 1,
+        .max_states_per_candidate = 1,
+        .per_dag_max_states = 1,
+        .per_dag_max_frontier_points = 1,
+        .max_vertices = config.isel.max_vertices,
+        .pareto_mode = .full_multi_objective,
+        .multi_lane_config = relaxed,
+        .pareto_objectives = relaxed.objectives,
+    };
+    const use_adapter = comptime (@hasDecl(CF, "iselNodeModel") or @hasDecl(L, "iselNodeModel"));
+    if (use_adapter) {
+        const adapter = EnumAdapter{
+            .inner = cf,
+            .num_lanes = config.isel.num_issue_lanes,
+            .num_classes = config.isel.num_reg_classes,
+        };
+        var enumeration = try refineHybridHwCoSelectImpl(L, Analysis, EnumAdapter, allocator, graph, roots, baseline, &adapter, enum_cfg, &collector);
+        enumeration.deinit(allocator);
+    } else {
+        var enumeration = try refineHybridHwCoSelectImpl(L, Analysis, CF, allocator, graph, roots, baseline, cf, enum_cfg, &collector);
+        enumeration.deinit(allocator);
+    }
+
+    var points: std.ArrayList(isel_sched.IselScheduleWitness(L)) = .empty;
+    errdefer {
+        for (points.items) |*p| p.deinit(allocator);
+        points.deinit(allocator);
+    }
+    var hit = !collector.complete_space;
+    var plan_hit = false;
+    var global_hit = !collector.complete_space;
+    var trunc = false;
+    var precision = false;
+    var all_exact = true;
+    var states: usize = 0;
+    var plans: usize = 0;
+    var pr: usize = 0;
+    var pl: usize = 0;
+    var pb: usize = 0;
+    var pd: usize = 0;
+    const nc = config.isel.num_reg_classes;
+    const SortCtx = struct {
+        nc: u8,
+        fn lt(ctx: @This(), x: isel_sched.IselScheduleWitness(L), y: isel_sched.IselScheduleWitness(L)) bool {
+            if (isel_sched.iselBetterMetrics(x.metrics, y.metrics, ctx.nc)) return true;
+            if (isel_sched.iselBetterMetrics(y.metrics, x.metrics, ctx.nc)) return false;
+            return x.metrics.digest < y.metrics.digest;
+        }
+    };
+
+    for (collector.dags.items) |*dag| {
+        var result = try isel_sched.extractIselParetoOptimal(L, CF, allocator, dag, cf, config.isel);
+        hit = hit or result.hit_limit;
+        plan_hit = plan_hit or result.plan_hit_limit;
+        global_hit = global_hit or result.global_hit_limit;
+        trunc = trunc or result.frontier_truncated;
+        precision = precision or result.precision_fallback;
+        all_exact = all_exact and result.is_exact;
+        states += result.search_states;
+        plans += result.expansions_evaluated;
+        pr += result.pruned_reg_bound;
+        pl += result.pruned_latency_bound;
+        pb += result.pruned_budget;
+        pd += result.pruned_dominated;
+        var consumed: usize = 0;
+        defer {
+            for (result.points[consumed..]) |*p| p.deinit(allocator);
+            allocator.free(result.points);
+        }
+        for (result.points) |*p| {
+            try verifyDagEGraphEquivalence(L, Analysis, allocator, graph, roots, &p.source);
+            var dominated = false;
+            for (points.items) |q| if (isel_sched.iselDominatesOrWinsTie(config.isel.objectives, q.metrics, p.metrics, nc)) {
+                dominated = true;
+                break;
+            };
+            if (dominated) {
+                p.deinit(allocator);
+                consumed += 1;
+                continue;
+            }
+            try points.ensureUnusedCapacity(allocator, 1);
+            var keep: usize = 0;
+            for (points.items) |*q| {
+                if (isel_sched.iselDominatesOrWinsTie(config.isel.objectives, p.metrics, q.metrics, nc)) {
+                    q.deinit(allocator);
+                } else {
+                    points.items[keep] = q.*;
+                    keep += 1;
+                }
+            }
+            points.items.len = keep;
+            points.appendAssumeCapacity(p.*);
+            consumed += 1;
+            if (config.max_frontier_points != 0 and points.items.len > config.max_frontier_points) {
+                trunc = true;
+                std.sort.insertion(isel_sched.IselScheduleWitness(L), points.items, SortCtx{ .nc = nc }, SortCtx.lt);
+                for (points.items[config.max_frontier_points..]) |*q| q.deinit(allocator);
+                points.items.len = config.max_frontier_points;
+            }
+        }
+    }
+    std.sort.insertion(isel_sched.IselScheduleWitness(L), points.items, SortCtx{ .nc = nc }, SortCtx.lt);
+    const exact = collector.complete_space and all_exact and !hit and !trunc and !precision and
+        config.isel.max_plan_states == 0 and config.isel.max_total_states == 0;
+    return .{
+        .points = try points.toOwnedSlice(allocator),
+        .is_exact = exact,
+        .search_complete = exact,
+        .hit_limit = hit,
+        .plan_hit_limit = plan_hit,
+        .global_hit_limit = global_hit,
+        .frontier_truncated = trunc,
+        .precision_fallback = precision,
+        .expansions_evaluated = plans,
+        .search_states = states,
+        .pruned_reg_bound = pr,
+        .pruned_latency_bound = pl,
+        .pruned_budget = pb,
+        .pruned_dominated = pd,
+        .candidates_evaluated = collector.dags.items.len,
+        .choice_space_complete = collector.complete_space,
+    };
+}
