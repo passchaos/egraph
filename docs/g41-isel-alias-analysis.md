@@ -10,7 +10,7 @@ G41 upgrades `egraph` with two pure-Zig, zero-dependency compiler backend engine
 
 - **Multi-register-class hardware presets & model (`RegClassBudgetPreset`, `PtxRegClass`, `CpuRegClass`, `IselNodeModel`, `IselSpillConfig`, `IselScheduleConfig`)**:
   - Supports up to `MAX_REG_CLASSES = 8` independent register files simultaneously with hard per-class live-register ceilings (`reg_caps: [8]u32`, where `0` enforces a hard cap of `0` registers and `std.math.maxInt(u32)` is uncapped):
-    - **PTX GPU preset (`RegClassBudgetPreset.ptx_gpu`)**: 8 register classes (`pred`, `u32_gpr`, `f32`, `f64`, `vec`, `smem_desc`, `tmem`, `mbarrier`, matching `PtxRegClass`), enabling `0B` local-memory spill guarantees by construction.
+    - **PTX GPU preset (`RegClassBudgetPreset.ptx_gpu`)**: 8 register classes (`pred`, `u32_gpr`, `f32`, `f64`, `vec`, `smem_desc`, `tmem`, `mbarrier`, matching `PtxRegClass`), enforcing the declared abstract register budgets. This is not a measured hardware zero-spill guarantee: lowering, register allocation and backend resource reports must separately validate actual local-memory use.
     - **CPU presets (`RegClassBudgetPreset.cpu_aarch64`, `RegClassBudgetPreset.cpu_x86_avx2`)**: 3 register classes (`gpr`, `simd`, `flags`, matching `CpuRegClass`).
     - **Custom**: arbitrary `1..8` register classes and `1..8` pipelined issue lanes (`num_issue_lanes`).
   - Graph capacity validation (fail-closed in `readIselNodeModels`): `n <= config.max_vertices <= max_original_vertices` (`16`), every node arity `node.children().len <= max_original_vertices` (`16`), and total edges `<= 256` (`error.GraphTooLarge` on overflow; zero OOB panics).
